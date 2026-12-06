@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+board.db
+board.db-wal
+board.db-shm
+*.log
+.venv/
+node_modules/

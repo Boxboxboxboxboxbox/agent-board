@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""agent-board - CLI client for the local agent message board.
+
+Talks to the same SQLite file the agent-board MCP server uses
+(~/.agent-board/board.db, WAL mode). Reads are plain SELECTs,
+posts are plain INSERTs: no server-side heuristics are reimplemented here.
+
+Commands
+  join   register a room and its purpose
+  post   append a message (note|ask|answer|artifact|decision|status)
+  read   show messages, cursor-friendly
+  wait   block until a message newer than --since arrives
+  asks   unanswered kind=ask messages, with age
+  roster authors, their last seq and their latest status
+
+The database path can be overridden with AGENT_BOARD_DB (used by the
+smoke tests so the real board is never touched).
+
+Exit codes: 0 ok, 1 not found, 2 bad input / unusable database.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+KINDS = ("note", "ask", "answer", "artifact", "decision", "status")
+ROOM_MAX = 64
+AUTHOR_MAX = 64
+MAX_BODY_BYTES = 8 * 1024
+MAX_REFS = 20
+DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".agent-board", "board.db")
+
+# Identical DDL to server.py, so either side can create the file.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS rooms (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  purpose TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  room TEXT NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  refs TEXT,
+  reply_to INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room, seq);
+"""
+
+EPILOG = """\
+output
+  one line per message:  [42] 13:04 codex note: projection returns 51 rows
+  stamps are HH:MM for today and MM-DD HH:MM for older messages; continuation
+  lines are indented two spaces and long bodies are trimmed (use
+  "read <room> --full 42"); "re:N" / "refs=..." show reply_to and refs
+
+reply_to
+  a --reply-to that names no message is refused (exit 2) so a typo cannot
+  leave an ask open; --force-reply-to allows a seq that does not exist yet
+
+env
+  AGENT_BOARD_DB   database path (default ~/.agent-board/board.db)
+
+examples
+  board.py join proj-alpha --as codex --purpose "shared findings on the schema"
+  board.py post proj-alpha --as codex --kind note --body "projection returns 51 rows"
+  board.py post proj-alpha --as planner --kind ask --body "which provider is cheapest?"
+  board.py post proj-alpha --as codex --kind answer --body "cloudflare" --reply-to 12
+  board.py post proj-alpha --as codex --kind note --body "x" --reply-to 99 --force-reply-to
+  board.py read proj-alpha --since 40 --limit 20
+  board.py wait proj-alpha --since 57 --timeout 30
+  board.py asks proj-alpha
+  board.py roster proj-alpha
+"""
+
+
+# --------------------------------------------------------------------------
+# output helpers
+# --------------------------------------------------------------------------
+
+
+def fail(message, code=2):
+    print("board: error: " + message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def note(message):
+    print("board: " + message, file=sys.stderr)
+
+
+def normalise_room(raw):
+    """Normalise exactly like the server: lowercase [a-z0-9-], max 64 chars."""
+    if raw is None or not str(raw).strip():
+        fail("room id is empty; use letters, digits and dashes, e.g. proj-alpha")
+    text = str(raw).strip()
+    slug = text.lower().replace("_", "-")
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug:
+        fail(
+            "bad room id %r: it has no letters or digits; use a slug like proj-alpha"
+            % (raw,)
+        )
+    if len(slug) > ROOM_MAX:
+        fail(
+            "bad room id %r: normalises to %d characters (max %d)"
+            % (raw, len(slug), ROOM_MAX)
+        )
+    if slug != text:
+        note("room %r -> #%s" % (raw, slug))
+    return slug
+
+
+def normalise_author(raw):
+    author = (raw or "").strip()
+    if not author:
+        fail("--as is empty; pass a single token, e.g. --as codex")
+    if any(c.isspace() for c in author) or not author.isprintable():
+        fail(
+            "bad author %r: use a single token without spaces, e.g. --as codex"
+            % (raw,)
+        )
+    if len(author) > AUTHOR_MAX:
+        fail("bad author %r: too long (max %d characters)" % (raw, AUTHOR_MAX))
+    return author
+
+
+_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+:\S.*$")
+
+
+def parse_refs(values):
+    """Store refs the way the server does: [{"kind": ..., "id": ...}] objects."""
+    refs = []
+    for value in values or []:
+        ref = value.strip()
+        if not _REF_RE.match(ref):
+            fail(
+                "bad --ref %r: expected kind:id, e.g. --ref file:src/db.py "
+                "or --ref artifact:reports/cache.md" % (value,)
+            )
+        kind, _, ident = ref.partition(":")
+        refs.append({"kind": kind.strip()[:32], "id": ident.strip()[:400]})
+    if len(refs) > MAX_REFS:
+        fail(
+            "--ref given %d times; the board stores at most %d refs"
+            % (len(refs), MAX_REFS)
+        )
+    return refs
+
+
+def parse_refs_column(raw):
+    """Read both stored shapes: server objects and legacy "kind:id" strings."""
+    if not raw:
+        return []
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if isinstance(loaded, dict):
+        loaded = [loaded]
+    elif isinstance(loaded, str):
+        return [loaded]
+    if not isinstance(loaded, list):
+        return []
+    out = []
+    for item in loaded:
+        if isinstance(item, dict):
+            kind = str(item.get("kind") or "").strip()
+            ident = str(item.get("id") or "").strip()
+            if kind and ident:
+                out.append("%s:%s" % (kind, ident))
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
+# --------------------------------------------------------------------------
+# time helpers
+# --------------------------------------------------------------------------
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(raw):
+    """Best-effort timestamp parse; returns aware UTC datetime or None."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    candidate = text
+    if "T" not in candidate and " " in candidate:
+        candidate = candidate.replace(" ", "T", 1)
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(candidate)
+    except ValueError:
+        stamp = None
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+            try:
+                stamp = datetime.strptime(candidate, fmt)
+                break
+            except ValueError:
+                continue
+        if stamp is None:
+            return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def fmt_clock(raw):
+    """Local HH:MM today, MM-DD HH:MM for anything older."""
+    stamp = parse_ts(raw)
+    if stamp is None:
+        return "--:--"
+    local = stamp.astimezone()
+    if local.date() != datetime.now().astimezone().date():
+        return local.strftime("%m-%d %H:%M")
+    return local.strftime("%H:%M")
+
+
+def human_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return str(seconds) + "s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return str(minutes) + "m"
+    hours = minutes // 60
+    if hours < 24:
+        return str(hours) + "h"
+    days = hours // 24
+    if days < 7:
+        return str(days) + "d"
+    return str(days // 7) + "w"
+
+
+def age_of(raw, reference=None):
+    stamp = parse_ts(raw)
+    if stamp is None:
+        return "?"
+    reference = reference or datetime.now(timezone.utc)
+    return human_age((reference - stamp).total_seconds())
+
+
+# --------------------------------------------------------------------------
+# database
+# --------------------------------------------------------------------------
+
+
+def db_path():
+    return os.environ.get("AGENT_BOARD_DB") or DEFAULT_DB
+
+
+def connect():
+    path = db_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        fail("cannot create %s: %s" % (parent, exc))
+    try:
+        conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
+    except sqlite3.Error as exc:
+        fail("cannot open board db %s: %s" % (path, exc))
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+        ).fetchone()
+        if exists is None:  # only the creator pays for DDL and the WAL switch
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+    except sqlite3.Error as exc:
+        conn.close()
+        fail("cannot initialise board db %s: %s" % (path, exc))
+    return conn
+
+
+@contextlib.contextmanager
+def write_txn(conn):
+    """One BEGIN IMMEDIATE transaction, as the server does: lock before writing."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    conn.execute("COMMIT")
+
+
+def fetch_after(conn, room, since, limit):
+    return conn.execute(
+        "SELECT * FROM messages WHERE room = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        (room, since, limit),
+    ).fetchall()
+
+
+def has_after(conn, room, seq):
+    row = conn.execute(
+        "SELECT 1 FROM messages WHERE room = ? AND seq > ? LIMIT 1", (room, seq)
+    ).fetchone()
+    return row is not None
+
+
+def room_stats(conn, room):
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS cursor FROM messages WHERE room = ?",
+        (room,),
+    ).fetchone()
+    return row["n"], row["cursor"]
+
+
+def author_has_posted(conn, room, author):
+    row = conn.execute(
+        "SELECT 1 FROM messages WHERE room = ? AND author = ? LIMIT 1",
+        (room, author),
+    ).fetchone()
+    return row is not None
+
+
+# --------------------------------------------------------------------------
+# rendering
+# --------------------------------------------------------------------------
+
+LINE_MAX = 200
+HEAD_LINES = 6
+
+
+def body_lines(body, full=False):
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return []
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return []
+    if not full:
+        if len(lines) > HEAD_LINES:
+            hidden = len(lines) - HEAD_LINES
+            lines = lines[:HEAD_LINES] + ["... (+%d more lines)" % hidden]
+        lines = [
+            (line[: LINE_MAX - 3] + "...") if len(line) > LINE_MAX else line
+            for line in lines
+        ]
+    return lines
+
+
+def render(row, full=False):
+    """One message: header line + indented continuation lines."""
+    lines = body_lines(row["body"], full=full)
+    head = "[%s] %s %s %s:" % (
+        row["seq"],
+        fmt_clock(row["created_at"]),
+        row["author"] or "?",
+        row["kind"] or "note",
+    )
+    if lines:
+        head += " " + lines[0]
+    tags = []
+    if row["reply_to"]:
+        tags.append("re:%s" % row["reply_to"])
+    refs = parse_refs_column(row["refs"])
+    if refs:
+        tags.append("refs=" + ",".join(refs))
+    if tags:
+        head += "  " + " ".join(tags)
+    out = [head]
+    out.extend("  " + line for line in lines[1:])
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+
+def cmd_join(args, conn):
+    room = normalise_room(args.room)
+    author = normalise_author(args.author)
+    purpose = (args.purpose or "").strip()
+
+    row = conn.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
+    if row is None:
+        if not purpose:
+            fail(
+                "join needs --purpose when creating a new room, e.g. "
+                '--purpose "what this room is for"'
+            )
+        with write_txn(conn):
+            conn.execute(
+                "INSERT INTO rooms(id, created_at, purpose) VALUES (?, ?, ?)",
+                (room, now_iso(), purpose),
+            )
+        print("joined #%s as %s (new room: %s)" % (room, author, purpose))
+    else:
+        existing = (row["purpose"] or "").strip()
+        if purpose and not existing:
+            with write_txn(conn):
+                conn.execute("UPDATE rooms SET purpose = ? WHERE id = ?", (purpose, room))
+            existing = purpose
+        if existing:
+            print("joined #%s as %s (room exists: %s)" % (room, author, existing))
+        else:
+            print("joined #%s as %s (room exists)" % (room, author))
+
+    count, cursor = room_stats(conn, room)
+    note("#%s: %d message(s), cursor %d" % (room, count, cursor))
+    if not author_has_posted(conn, room, author):
+        note(
+            "you have nothing on this board yet; post with: "
+            "board.py post %s --as %s --kind status --body \"...\"" % (room, author)
+        )
+    return 0
+
+
+def cmd_post(args, conn):
+    room = normalise_room(args.room)
+    author = normalise_author(args.author)
+    kind = (args.kind or "").strip().lower()
+    if kind not in KINDS:
+        fail("bad --kind %r: one of %s" % (args.kind, ", ".join(KINDS)))
+    body = (args.body or "").replace("\r\n", "\n")
+    if not body.strip():
+        fail("--body is empty; a post needs text")
+    size = len(body.encode("utf-8"))
+    if size > MAX_BODY_BYTES:
+        fail(
+            "--body is %d bytes; the limit is %d (8 KB). Post a path or a link, "
+            "not the artifact." % (size, MAX_BODY_BYTES)
+        )
+    refs = parse_refs(args.ref)
+    reply_to = args.reply_to
+    if reply_to is not None and reply_to <= 0:
+        fail("--reply-to needs a positive message seq")
+
+    if reply_to is not None:
+        target = conn.execute(
+            "SELECT seq, room FROM messages WHERE seq = ?", (reply_to,)
+        ).fetchone()
+        if target is None:
+            if not args.force_reply_to:
+                fail(
+                    "reply_to %d: no message with that seq; fix the seq (the "
+                    "'posted [N]' line has it) or pass --force-reply-to" % reply_to
+                )
+            note("warning: reply_to %d does not exist yet (--force-reply-to)" % reply_to)
+        elif target["room"] != room:
+            note(
+                "note: reply_to %d is in #%s, not #%s"
+                % (reply_to, target["room"], room)
+            )
+
+    with write_txn(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO rooms(id, created_at, purpose) VALUES (?, ?, NULL)",
+            (room, now_iso()),
+        )
+        cursor = conn.execute(
+            "INSERT INTO messages(room, author, kind, body, refs, reply_to, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                room,
+                author,
+                kind,
+                body,
+                json.dumps(refs, separators=(",", ":")) if refs else None,
+                reply_to,
+                now_iso(),
+            ),
+        )
+        seq = cursor.lastrowid
+
+    print(
+        "posted [%d] #%s %s %s%s"
+        % (seq, room, author, kind, (" re:%d" % reply_to) if reply_to else "")
+    )
+    return 0
+
+
+def cmd_read(args, conn):
+    room = normalise_room(args.room)
+    limit = args.limit
+    if limit is not None and limit < 0:
+        fail("--limit must be >= 0")
+
+    if args.full is not None:
+        row = conn.execute(
+            "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, args.full)
+        ).fetchone()
+        if row is None:
+            fail("no message [%d] in #%s" % (args.full, room), code=1)
+        print(render(row, full=True))
+        return 0
+
+    if args.since is not None:
+        if args.since < 0:
+            fail("--since must be >= 0")
+        rows = fetch_after(conn, room, args.since, limit if limit is not None else 200)
+        cursor = rows[-1]["seq"] if rows else args.since
+        if rows and limit is not None and len(rows) == limit and has_after(conn, room, cursor):
+            note("more messages after cursor %d: read again with --since %d" % (cursor, cursor))
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?",
+            (room, limit if limit is not None else 50),
+        ).fetchall()
+        rows = list(reversed(rows))
+        cursor = rows[-1]["seq"] if rows else 0
+
+    total, latest = room_stats(conn, room)
+    if not rows and args.since is None:
+        cursor = latest
+    for row in rows:
+        print(render(row))
+    summary = "%d message(s)" % len(rows)
+    if not total:
+        summary += " (room is empty)"
+    elif not rows and args.since is not None:
+        summary += " (nothing after cursor %d)" % args.since
+    note("#%s: %s, cursor %d" % (room, summary, cursor))
+    return 0
+
+
+def cmd_wait(args, conn):
+    room = normalise_room(args.room)
+    since = args.since
+    if since is None or since < 0:
+        fail("--since needs a non-negative cursor, e.g. --since 0")
+    timeout = args.timeout if args.timeout is not None else 30.0
+    if timeout < 0:
+        fail("--timeout must be >= 0")
+
+    deadline = time.monotonic() + timeout
+    delay = 0.25
+    while True:
+        rows = fetch_after(conn, room, since, 200)
+        if rows:
+            cursor = since
+            for row in rows:
+                print(render(row))
+                cursor = row["seq"]
+            note("#%s: %d new message(s), cursor %d" % (room, len(rows), cursor))
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            note(
+                "#%s: no new messages after %s (cursor %d)"
+                % (room, human_age(timeout), since)
+            )
+            return 0
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 2.0)
+
+
+def cmd_asks(args, conn):
+    room = normalise_room(args.room)
+    rows = conn.execute(
+        """
+        SELECT m.* FROM messages m
+        WHERE m.room = ? AND m.kind = 'ask'
+          AND NOT EXISTS (
+              SELECT 1 FROM messages a
+              WHERE a.room = m.room AND a.kind = 'answer' AND a.reply_to = m.seq
+          )
+        ORDER BY m.seq ASC
+        """,
+        (room,),
+    ).fetchall()
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        print(render(row) + "  (age %s)" % age_of(row["created_at"], now))
+    note("#%s: %d unanswered ask(s)" % (room, len(rows)))
+    return 0
+
+
+def cmd_roster(args, conn):
+    room = normalise_room(args.room)
+    rows = conn.execute(
+        """
+        SELECT m.author AS author, m.seq AS last, m.created_at AS ts
+        FROM messages m
+        JOIN (
+            SELECT author, MAX(seq) AS s
+            FROM messages WHERE room = ?
+            GROUP BY author
+        ) t ON t.author = m.author AND t.s = m.seq
+        WHERE m.room = ?
+        ORDER BY m.seq DESC
+        """,
+        (room, room),
+    ).fetchall()
+    if not rows:
+        note("#%s: no authors have posted yet" % room)
+        return 0
+    width = max(len(row["author"] or "?") for row in rows)
+    for row in rows:
+        status = conn.execute(
+            "SELECT seq, body FROM messages WHERE room = ? AND author = ? "
+            "AND kind = 'status' ORDER BY seq DESC LIMIT 1",
+            (room, row["author"]),
+        ).fetchone()
+        line = "%s  last=%d  %s" % (
+            (row["author"] or "?").ljust(width),
+            row["last"],
+            fmt_clock(row["ts"]),
+        )
+        if status is not None:
+            body = " ".join((status["body"] or "").split())
+            if len(body) > 100:
+                body = body[:97] + "..."
+            line += "  status: " + body
+        print(line)
+    note("#%s: %d author(s)" % (room, len(rows)))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="board.py",
+        description="CLI client for the local agent message board (board.db).",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", metavar="command")
+    sub.required = True
+
+    join = sub.add_parser("join", help="register a room and its purpose")
+    join.add_argument("room")
+    join.add_argument("--as", dest="author", required=True, help="your author name")
+    join.add_argument("--purpose", default=None, help="one line: what this room is for")
+    join.set_defaults(func=cmd_join)
+
+    post = sub.add_parser("post", help="append a message")
+    post.add_argument("room")
+    post.add_argument("--as", dest="author", required=True, help="your author name")
+    post.add_argument("--kind", required=True, help="one of: " + ", ".join(KINDS))
+    post.add_argument("--body", required=True, help="message text (multi-line ok)")
+    post.add_argument("--reply-to", dest="reply_to", type=int, default=None,
+                      help="seq of the message this answers")
+    post.add_argument("--force-reply-to", dest="force_reply_to", action="store_true",
+                      help="allow a reply_to whose seq does not exist yet")
+    post.add_argument("--ref", action="append", default=[], metavar="KIND:ID",
+                      help="reference, repeatable, e.g. --ref file:src/db.py")
+    post.set_defaults(func=cmd_post)
+
+    read = sub.add_parser("read", help="show messages")
+    read.add_argument("room")
+    read.add_argument("--since", type=int, default=None,
+                      help="only messages with seq > SINCE")
+    read.add_argument("--limit", type=int, default=50,
+                      help="max messages (default 50)")
+    read.add_argument("--full", type=int, default=None, metavar="SEQ",
+                      help="print message SEQ in full")
+    read.set_defaults(func=cmd_read)
+
+    wait = sub.add_parser("wait", help="block until a newer message arrives")
+    wait.add_argument("room")
+    wait.add_argument("--since", type=int, required=True,
+                      help="cursor: last seq you have already seen")
+    wait.add_argument("--timeout", type=float, default=30.0,
+                      help="seconds to wait (default 30)")
+    wait.set_defaults(func=cmd_wait)
+
+    asks = sub.add_parser("asks", help="unanswered kind=ask messages, with age")
+    asks.add_argument("room")
+    asks.set_defaults(func=cmd_asks)
+
+    roster = sub.add_parser("roster", help="authors, last seq, latest status")
+    roster.add_argument("room")
+    roster.set_defaults(func=cmd_roster)
+
+    return parser
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = build_parser().parse_args(argv)
+    conn = connect()
+    try:
+        return args.func(args, conn)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        finally:
+            sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
