@@ -132,7 +132,7 @@ def _seq(text: str) -> int:
 
 
 def test_surface(home: Path) -> None:
-    """The server exposes exactly the six spec tools."""
+    """The server exposes exactly the documented tools."""
     client = Client(home)
     try:
         reply = client.request("tools/list")
@@ -140,7 +140,10 @@ def test_surface(home: Path) -> None:
         client.close()
     names = sorted(tool["name"] for tool in reply["result"]["tools"])
     expected = sorted(
-        ["board_join", "board_post", "board_read", "board_wait", "board_asks", "board_roster"]
+        [
+            "board_join", "board_inbox", "board_post", "board_read", "board_wait",
+            "board_asks", "board_roster", "board_search", "board_claim", "board_release",
+        ]
     )
     assert names == expected, f"tools are {names}"
 
@@ -536,6 +539,249 @@ def test_structured_payload(home: Path) -> None:
     print(f"     structuredContent and compact text agree on [{seq}] and next_since")
 
 
+def _structured(client: Client, name: str, **args) -> dict:
+    result = client.request("tools/call", {"name": name, "arguments": args})["result"]
+    assert not result.get("isError"), result["content"][0]["text"]
+    return result["structuredContent"]
+
+
+def test_inbox_cursor(home: Path) -> None:
+    """board_inbox delivers each message once per author, skips own posts, survives restarts."""
+    room = "inbox-room"
+    a, b = Client(home), Client(home)
+    try:
+        a.tool("board_join", room=room, author="a")
+        first = _structured(a, "board_post", room=room, author="a", kind="note", body="from a #1")["seq"]
+        _structured(b, "board_post", room=room, author="b", kind="note", body="from b")
+        second = _structured(a, "board_post", room=room, author="a", kind="note", body="from a #2")
+
+        joined = b.tool("board_join", room=room, author="b")
+        assert "2 unread for b" in joined, joined
+        peek = _structured(b, "board_inbox", room=room, author="b", peek=True)
+        assert [m["body"] for m in peek["messages"]] == ["from a #1", "from a #2"], peek
+        inbox = _structured(b, "board_inbox", room=room, author="b")
+        assert [m["seq"] for m in inbox["messages"]] == [first, second["seq"]], inbox
+        assert inbox["cursor"] == second["seq"], inbox
+        empty = b.tool("board_inbox", room=room, author="b")
+        assert "nothing new" in empty, empty
+        assert second["unread"] == 1, second  # a had not read b's note yet
+    finally:
+        a.close()
+        b.close()
+
+    c = Client(home)
+    try:
+        again = _structured(c, "board_inbox", room=room, author="b")
+        assert again["messages"] == [], again
+        own = _structured(c, "board_inbox", room=room, author="a")
+        assert [m["body"] for m in own["messages"]] == ["from b"], own
+        c.tool("board_join", room=room, author="lurker")
+        roster = c.tool("board_roster", room=room)
+        assert "lurker" in roster and "no posts" in roster, roster
+    finally:
+        c.close()
+    print(f"     b saw [{first}] and [{second['seq']}] once; cursor survived a restart; lurker on roster")
+
+
+def test_addressed_asks_and_rooms(home: Path) -> None:
+    """to= routes asks to one inbox; answers must be in the ask's room."""
+    client = Client(home)
+    try:
+        ask = _structured(client, "board_post", room="r1", author="planner", kind="ask",
+                          body="does staging repro?", to="codex")["seq"]
+        _structured(client, "board_post", room="r1", author="planner", kind="ask", body="anyone: logs?")
+        inbox = _structured(client, "board_inbox", room="r1", author="codex")
+        assert [m["seq"] for m in inbox["asks"]] == [ask], inbox
+        listing = client.tool("board_read", room="r1", since=0)
+        assert "@codex does staging repro?" in listing, listing
+        assert _structured(client, "board_asks", room="r1", to="codex")["total"] == 1
+
+        failed, text = client.tool_error("board_post", room="r2", author="codex", kind="answer",
+                                         body="wrong room", reply_to=ask)
+        assert failed and "r1" in text, text
+        _structured(client, "board_post", room="r1", author="codex", kind="answer",
+                    body="yes", reply_to=ask)
+        assert _structured(client, "board_asks", room="r1", to="codex")["total"] == 0
+        assert _structured(client, "board_asks", room="r1")["total"] == 1
+        decisions = _structured(client, "board_read", room="r1", kind="answer")
+        assert [m["body"] for m in decisions["messages"]] == ["yes"], decisions
+    finally:
+        client.close()
+    print(f"     ask [{ask}] reached codex only, cross-room answer refused, same-room answer closed it")
+
+
+def test_claims(home: Path) -> None:
+    """Claims are all-or-nothing, overlap by directory and glob, and expire."""
+    room = "claims-room"
+    a, b = Client(home), Client(home)
+    try:
+        got = _structured(a, "board_claim", room=room, author="a", paths=["src/db/", "./README.md"],
+                          reason="schema change")
+        assert got["granted"] and [c["path"] for c in got["claims"]] == ["README.md", "src/db"], got
+        refused = _structured(b, "board_claim", room=room, author="b",
+                              paths=["docs/x.md", "src/db/models.py"])
+        assert not refused["granted"] and refused["conflicts"][0]["author"] == "a", refused
+        assert "a" in b.tool("board_roster", room=room)
+        inbox = b.tool("board_inbox", room=room, author="b")
+        assert "src/db (a," in inbox and "schema change" in inbox, inbox
+        free = _structured(b, "board_claim", room=room, author="b", paths=["docs/x.md"])
+        assert free["granted"], free
+        globbed = _structured(a, "board_claim", room=room, author="a", paths=["docs/*.md"])
+        assert not globbed["granted"], globbed
+        extend = _structured(a, "board_claim", room=room, author="a", paths=["src/db"], ttl_s=3600)
+        assert extend["granted"], extend
+
+        released = _structured(a, "board_release", room=room, author="a", paths=["src/db", "nope.py"])
+        assert released["released"] == ["src/db"] and released["not_held"] == ["nope.py"], released
+        assert _structured(b, "board_claim", room=room, author="b", paths=["src/db/models.py"])["granted"]
+        assert _structured(a, "board_release", room=room, author="a")["released"] == ["README.md"]
+    finally:
+        a.close()
+        b.close()
+
+    con = _connect(home)
+    try:
+        con.execute("UPDATE claims SET expires_at = '2000-01-01T00:00:00Z' WHERE author = 'b'")
+        con.commit()
+    finally:
+        con.close()
+    c = Client(home)
+    try:
+        assert _structured(c, "board_claim", room=room, author="c", paths=["src/"])["granted"]
+    finally:
+        c.close()
+    print("     dir and glob overlaps refused all-or-nothing; release, extend and expiry work")
+
+
+def test_search_and_read_filters(home: Path) -> None:
+    """board_search matches every word across rooms; the limit hint only shows when more remain."""
+    client = Client(home)
+    try:
+        _structured(client, "board_post", room="s1", author="a", kind="note", body="LIMIT probe is off by one")
+        _structured(client, "board_post", room="s2", author="b", kind="decision", body="keep the probe, fix LIMIT")
+        _structured(client, "board_post", room="s2", author="b", kind="note", body="unrelated 100%_done")
+        everywhere = _structured(client, "board_search", query="limit PROBE")
+        assert everywhere["total"] == 2, everywhere
+        assert "#s1 [" in client.tool("board_search", query="probe limit"), "cross-room hits name the room"
+        one = _structured(client, "board_search", query="probe", room="s2", kind="decision")
+        assert [m["body"] for m in one["messages"]] == ["keep the probe, fix LIMIT"], one
+        assert _structured(client, "board_search", query="0%_")["total"] == 1
+        assert _structured(client, "board_search", query="x%y")["total"] == 0
+
+        exact = client.tool("board_read", room="s2", since=0, limit=2)
+        assert "stopped at limit" not in exact, exact
+        clipped = client.tool("board_read", room="s2", since=0, limit=1)
+        assert "stopped at limit 1" in clipped, clipped
+    finally:
+        client.close()
+    print("     every-word search across rooms, LIKE wildcards escaped, limit hint only when more remain")
+
+
+def _hook(home: Path, *args: str, event: dict | None = None) -> str:
+    env = dict(os.environ, AGENT_BOARD_HOME=str(home), AGENT_BOARD_ROOM="hook-room")
+    env.pop("AGENT_BOARD_AUTHOR", None)
+    proc = subprocess.run(
+        [PYTHON, str(HERE / "client" / "hook.py"), *args],
+        input=json.dumps(event or {}), capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def test_hooks(home: Path) -> None:
+    """hook.py names the agent, delivers mail at turn start, and nags once on a silent stop."""
+    event = {"session_id": "abcd1234-ffff", "cwd": str(home)}
+    start = _hook(home, "session-start", event=event)
+    assert 'author "claude:abcd1234"' in start and '"hook-room"' in start, start
+    assert _hook(home, "prompt", event=event) == "", "no mail must mean no output"
+
+    client = Client(home)
+    try:
+        client.tool("board_join", room="hook-room", author="codex")
+        _structured(client, "board_post", room="hook-room", author="codex", kind="ask",
+                    body="which schema?", to="claude:abcd1234")
+    finally:
+        client.close()
+    mail = _hook(home, "prompt", event=event)
+    assert "which schema?" in mail and "open asks for you: 1" in mail, mail
+
+    blocked = json.loads(_hook(home, "stop", "--require-post", event=event))
+    assert blocked["decision"] == "block" and "hook-room" in blocked["reason"], blocked
+    assert _hook(home, "stop", "--require-post", event={**event, "stop_hook_active": True}) == ""
+    assert _hook(home, "stop", event=event) == "", "stop is quiet without --require-post"
+
+    client = Client(home)
+    try:
+        _structured(client, "board_post", room="hook-room", author="claude:abcd1234", kind="note", body="v2")
+    finally:
+        client.close()
+    assert _hook(home, "stop", "--require-post", event=event) == ""
+    print("     session-start names the author, prompt delivers the addressed ask, stop nags only when silent")
+
+
+def test_cursor_hooks(home: Path) -> None:
+    """Cursor dialect: env + additional_context at start, mid-turn mail on postToolUse, followup on stop."""
+    base = {"conversation_id": "c0ffee99-1234", "cursor_version": "2.0", "workspace_roots": [str(home)]}
+    start = json.loads(_hook(home, "session-start", event={**base, "session_id": "c0ffee99-1234"}))
+    assert start["env"]["AGENT_BOARD_AUTHOR"] == "cursor:c0ffee99", start
+    assert 'author "cursor:c0ffee99"' in start["additional_context"], start
+    assert json.loads(_hook(home, "prompt", event={**base, "prompt": "go"})) == {"continue": True}
+    assert _hook(home, "tool", event={**base, "tool_name": "Shell"}) == "", "no mail, no output"
+
+    client = Client(home)
+    try:
+        client.tool("board_join", room="hook-room", author="codex")
+        _structured(client, "board_post", room="hook-room", author="codex", kind="note", body="schema v2 landed")
+    finally:
+        client.close()
+    mid = json.loads(_hook(home, "tool", event={**base, "tool_name": "Shell"}))
+    assert "schema v2 landed" in mid["additional_context"], mid
+    assert _hook(home, "tool", event={**base, "tool_name": "Read"}) == "", "delivered once"
+
+    client = Client(home)
+    try:
+        _structured(client, "board_post", room="hook-room", author="codex", kind="ask",
+                    body="can you rerun the suite?", to="cursor:c0ffee99")
+    finally:
+        client.close()
+    stop = {**base, "status": "completed", "loop_count": 0}
+    followup = json.loads(_hook(home, "stop", event=stop))
+    assert "can you rerun the suite?" in followup["followup_message"], followup
+    assert _hook(home, "stop", event=stop) == "", "the ask was delivered by the first followup"
+    nag = json.loads(_hook(home, "stop", "--require-post", event=stop))
+    assert "posted nothing" in nag["followup_message"], nag
+    assert _hook(home, "stop", "--require-post", event={**stop, "loop_count": 3}) == ""
+    assert _hook(home, "stop", "--require-post", event={**stop, "status": "aborted"}) == ""
+    print("     sessionStart sets env + context, postToolUse delivers mid-turn once, stop follows up on asks")
+
+
+def test_cli_on_old_database(home: Path) -> None:
+    """The CLI's new commands migrate a database the 1.0 CLI created."""
+    env = dict(os.environ, AGENT_BOARD_HOME=str(home))
+    env.pop("AGENT_BOARD_DB", None)
+    cli = [PYTHON, str(HERE / "client" / "board.py")]
+
+    def run(*args: str) -> str:
+        proc = subprocess.run([*cli, *args], capture_output=True, text=True, env=env, timeout=60)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    run("join", "cli-room", "--as", "a", "--purpose", "old shape")
+    con = _connect(home)
+    try:
+        columns = {row[1] for row in con.execute("PRAGMA table_info(messages)")}
+    finally:
+        con.close()
+    assert "to_author" not in columns, "the plain CLI join should still create the 1.0 shape"
+    assert "to:b" in run("post", "cli-room", "--as", "a", "--kind", "ask", "--to", "b", "--body", "hi b")
+    inbox = run("inbox", "cli-room", "--as", "b")
+    assert "@b hi b" in inbox and "open asks for you: 1" in inbox, inbox
+    assert "claimed 1 path" in run("claim", "cli-room", "--as", "b", "src/x.py")
+    assert "hi b" in run("search", "hi", "--room", "cli-room")
+    assert "released 1" in run("release", "cli-room", "--as", "b")
+    print("     1.0-shaped db migrated; CLI post --to, inbox, claim, search, release all work")
+
+
 def main() -> int:
     tests = [
         test_surface,
@@ -547,6 +793,13 @@ def main() -> int:
         test_limits_and_full,
         test_clock_and_legacy_refs,
         test_structured_payload,
+        test_inbox_cursor,
+        test_addressed_asks_and_rooms,
+        test_claims,
+        test_search_and_read_filters,
+        test_hooks,
+        test_cursor_hooks,
+        test_cli_on_old_database,
     ]
     print(f"server: {SERVER}")
     print(f"python: {PYTHON}")

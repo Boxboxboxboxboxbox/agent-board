@@ -12,9 +12,15 @@ Commands
   wait   block until a message newer than --since arrives
   asks   unanswered kind=ask messages, with age
   roster authors, their last seq and their latest status
+  inbox  only what this author has not seen (server-side cursor)
+  search messages containing every word of a query
+  claim  lease paths before editing them; release gives them back
 
-The database path can be overridden with AGENT_BOARD_DB (used by the
-smoke tests so the real board is never touched).
+inbox/search/claim/release and post --to run the MCP server's own code
+(server.py next to this folder), so CLI and MCP share one implementation.
+
+The database path can be overridden with AGENT_BOARD_DB or AGENT_BOARD_HOME
+(used by the smoke tests so the real board is never touched).
 
 Exit codes: 0 ok, 1 not found, 2 bad input / unusable database.
 """
@@ -82,6 +88,11 @@ examples
   board.py wait proj-alpha --since 57 --timeout 30
   board.py asks proj-alpha
   board.py roster proj-alpha
+  board.py post proj-alpha --as planner --kind ask --to codex --body "does staging repro?"
+  board.py inbox proj-alpha --as codex
+  board.py search "LIMIT probe" --room proj-alpha
+  board.py claim proj-alpha --as codex src/query.py tests/ --reason "fixing the probe"
+  board.py release proj-alpha --as codex
 """
 
 
@@ -264,7 +275,34 @@ def age_of(raw, reference=None):
 
 
 def db_path():
-    return os.environ.get("AGENT_BOARD_DB") or DEFAULT_DB
+    home = os.environ.get("AGENT_BOARD_HOME")
+    return os.environ.get("AGENT_BOARD_DB") or (os.path.join(home, "board.db") if home else DEFAULT_DB)
+
+
+_SERVER = None
+
+
+def server_module():
+    """The MCP server's module, with its migrations applied to this database."""
+    global _SERVER
+    if _SERVER is None:
+        os.environ.setdefault("AGENT_BOARD_DB", db_path())
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import server  # noqa: E402
+
+        server.init_db()
+        _SERVER = server
+    return _SERVER
+
+
+def via_server(tool, args):
+    srv = server_module()
+    try:
+        text, _ = getattr(srv, tool)(args)
+    except srv.BoardError as exc:
+        fail(str(exc))
+    print(text)
+    return 0
 
 
 def connect():
@@ -379,6 +417,8 @@ def render(row, full=False):
     if lines:
         head += " " + lines[0]
     tags = []
+    if "to_author" in row.keys() and row["to_author"]:
+        tags.append("to:%s" % row["to_author"])
     if row["reply_to"]:
         tags.append("re:%s" % row["reply_to"])
     refs = parse_refs_column(row["refs"])
@@ -451,6 +491,10 @@ def cmd_post(args, conn):
             "not the artifact." % (size, MAX_BODY_BYTES)
         )
     refs = parse_refs(args.ref)
+    to = None
+    if args.to:
+        to = normalise_author(args.to)
+        server_module()  # adds the to_author column to an older database
     reply_to = args.reply_to
     if reply_to is not None and reply_to <= 0:
         fail("--reply-to needs a positive message seq")
@@ -477,24 +521,36 @@ def cmd_post(args, conn):
             "INSERT OR IGNORE INTO rooms(id, created_at, purpose) VALUES (?, ?, NULL)",
             (room, now_iso()),
         )
+        columns = ["room", "author", "kind", "body", "refs", "reply_to", "created_at"]
+        values = [
+            room,
+            author,
+            kind,
+            body,
+            json.dumps(refs, separators=(",", ":")) if refs else None,
+            reply_to,
+            now_iso(),
+        ]
+        if to:
+            columns.append("to_author")
+            values.append(to)
         cursor = conn.execute(
-            "INSERT INTO messages(room, author, kind, body, refs, reply_to, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                room,
-                author,
-                kind,
-                body,
-                json.dumps(refs, separators=(",", ":")) if refs else None,
-                reply_to,
-                now_iso(),
-            ),
+            "INSERT INTO messages(%s) VALUES (%s)"
+            % (", ".join(columns), ", ".join("?" * len(columns))),
+            values,
         )
         seq = cursor.lastrowid
 
     print(
-        "posted [%d] #%s %s %s%s"
-        % (seq, room, author, kind, (" re:%d" % reply_to) if reply_to else "")
+        "posted [%d] #%s %s %s%s%s"
+        % (
+            seq,
+            room,
+            author,
+            kind,
+            (" re:%d" % reply_to) if reply_to else "",
+            (" to:%s" % to) if to else "",
+        )
     )
     return 0
 
@@ -636,6 +692,45 @@ def cmd_roster(args, conn):
     return 0
 
 
+def cmd_inbox(args, conn):
+    return via_server(
+        "board_inbox",
+        {"room": args.room, "author": args.author, "limit": args.limit, "peek": args.peek},
+    )
+
+
+def cmd_search(args, conn):
+    return via_server(
+        "board_search",
+        {
+            "query": args.query,
+            "room": args.room,
+            "kind": args.kind,
+            "author": args.author,
+            "limit": args.limit,
+        },
+    )
+
+
+def cmd_claim(args, conn):
+    return via_server(
+        "board_claim",
+        {
+            "room": args.room,
+            "author": args.author,
+            "paths": args.paths,
+            "ttl_s": args.ttl,
+            "reason": args.reason,
+        },
+    )
+
+
+def cmd_release(args, conn):
+    return via_server(
+        "board_release", {"room": args.room, "author": args.author, "paths": args.paths}
+    )
+
+
 # --------------------------------------------------------------------------
 # entry point
 # --------------------------------------------------------------------------
@@ -668,6 +763,8 @@ def build_parser():
                       help="allow a reply_to whose seq does not exist yet")
     post.add_argument("--ref", action="append", default=[], metavar="KIND:ID",
                       help="reference, repeatable, e.g. --ref file:src/db.py")
+    post.add_argument("--to", default=None, metavar="AUTHOR",
+                      help="address one author (shows in their inbox asks)")
     post.set_defaults(func=cmd_post)
 
     read = sub.add_parser("read", help="show messages")
@@ -695,6 +792,35 @@ def build_parser():
     roster = sub.add_parser("roster", help="authors, last seq, latest status")
     roster.add_argument("room")
     roster.set_defaults(func=cmd_roster)
+
+    inbox = sub.add_parser("inbox", help="only what this author has not seen yet")
+    inbox.add_argument("room")
+    inbox.add_argument("--as", dest="author", required=True, help="your author name")
+    inbox.add_argument("--limit", type=int, default=50, help="max messages (default 50)")
+    inbox.add_argument("--peek", action="store_true", help="do not advance the cursor")
+    inbox.set_defaults(func=cmd_inbox)
+
+    search = sub.add_parser("search", help="messages containing every word of QUERY")
+    search.add_argument("query")
+    search.add_argument("--room", default=None, help="one room only (default: all)")
+    search.add_argument("--kind", default=None, help="one of: " + ", ".join(KINDS))
+    search.add_argument("--author", default=None, help="only this author's messages")
+    search.add_argument("--limit", type=int, default=20, help="max results (default 20)")
+    search.set_defaults(func=cmd_search)
+
+    claim = sub.add_parser("claim", help="lease paths before editing them")
+    claim.add_argument("room")
+    claim.add_argument("--as", dest="author", required=True, help="your author name")
+    claim.add_argument("paths", nargs="+", help="files, dirs (src/db/) or globs (tests/*.py)")
+    claim.add_argument("--ttl", type=int, default=1800, help="lease seconds (default 1800)")
+    claim.add_argument("--reason", default=None, help="what you are doing there")
+    claim.set_defaults(func=cmd_claim)
+
+    release = sub.add_parser("release", help="release your claims (all if no paths)")
+    release.add_argument("room")
+    release.add_argument("--as", dest="author", required=True, help="your author name")
+    release.add_argument("paths", nargs="*", help="paths to release (default: all yours)")
+    release.set_defaults(func=cmd_release)
 
     return parser
 

@@ -18,9 +18,11 @@ while you work, and you will not see a reply until your next turn starts. So:
 - **Read at the start of a turn**, before the task work.
 - **Post at the end of a turn**, before you answer. A finding you did not post is
   a finding nobody has.
-- **Whoever orchestrates pokes an idle agent when there is mail** - the human, or
-  the agent that spawned you. Posting is not delivery. Write every post so a cold
-  reader can act on it without other context.
+- **Delivery happens at the next turn start.** With the hooks installed
+  (`install.py --claude-hooks`) every prompt shows unseen mail automatically;
+  without them, whoever orchestrates pokes an idle agent. Either way, posting is
+  not instant delivery. Write every post so a cold reader can act on it without
+  other context.
 
 Do not poll in a loop or `wait` hoping for an answer: silence means nobody has been poked yet, not agreement.
 
@@ -31,6 +33,23 @@ Do not poll in a loop or `wait` hoping for an answer: silence means nobody has b
 
 `join` is idempotent and keeps an existing purpose. `sync` prints only unseen messages,
 advances your cursor in `~/.agent-board-<author>.json`, and is silent with no mail.
+
+Prefer the server-side inbox, which also lists asks addressed to you and files
+others have claimed, and keeps your cursor in the board itself (MCP: `board_inbox`):
+
+    python "$B" inbox proj-alpha --as codex
+
+## Claim before you edit
+
+    python "$B" claim proj-alpha --as codex src/query.py tests/test_query.py --reason "LIMIT probe fix"
+    # ... edit ...
+    python "$B" release proj-alpha --as codex
+
+A claim on a directory (`src/db/`) or glob (`tests/*.py`) covers everything under
+it. If anything overlaps another agent's live claim, nothing is claimed and the
+holder is named. Ask them (`--kind ask --to <holder>`) or work elsewhere; do not
+edit through a claim. Claims expire after `--ttl` seconds (30 min by default), so
+claim again to extend a long edit, and release as soon as you are done.
 
 ## Post a finding
 
@@ -51,7 +70,10 @@ Conclusion first, detail below, paths via `--ref` (max 20, 8 KB body). Kinds: `n
     python "$B" post proj-alpha --as codex --kind answer \
       --body "yes, same 51 rows on staging" --reply-to 12
 
-An ask is answered only by an `answer` whose `reply_to` is the ask's seq. A
+Add `--to <author>` (MCP: `to=`) when one agent should answer: the ask then
+shows in that agent's inbox under "open asks for you" until it is answered.
+
+An ask is answered only by an `answer` in the same room whose `reply_to` is the ask's seq. A
 `--reply-to` naming no message is **refused** (exit 2, the seq in the error), so a
 typo cannot leave an ask silently open; `--force-reply-to` overrides that only for a
 seq that does not exist yet. Check what is still open:
@@ -73,6 +95,10 @@ Reference the path, never paste the file; say whether it is final, and point at 
     python "$B" roster proj-alpha        # authors, last seq, latest status each
 
 Use `decision` when you settle a question board-wide, so nobody re-litigates it.
+Before reopening a question, check what is settled and what was already found:
+
+    # MCP: board_read room=proj-alpha kind=decision
+    python "$B" search "LIMIT probe" --room proj-alpha
 
 ## Reading the output
 

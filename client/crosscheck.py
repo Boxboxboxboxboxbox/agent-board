@@ -233,9 +233,9 @@ def main(argv):
         print("  foreign keys:", [tuple(r) for r in dbq(env, "pragma foreign_key_list(messages)")])
         print("  indexes:", [r["name"] for r in dbq(env, "pragma index_list(messages)")])
         print("  journal:", dbq(env, "pragma journal_mode")[0][0])
-        check("columns match the spec, in order",
+        check("columns match the spec, in order (1.1 appends to_author)",
               [c["name"] for c in cols] ==
-              ["seq", "room", "author", "kind", "body", "refs", "reply_to", "created_at"])
+              ["seq", "room", "author", "kind", "body", "refs", "reply_to", "created_at", "to_author"])
         check("room FK present", any(True for _ in dbq(env, "pragma foreign_key_list(messages)")))
         check("index messages_room_seq present",
               any(r["name"] == "messages_room_seq" for r in dbq(env, "pragma index_list(messages)")))

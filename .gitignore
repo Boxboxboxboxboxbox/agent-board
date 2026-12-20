@@ -6,3 +6,6 @@ board.db-shm
 *.log
 .venv/
 node_modules/
+# written by install.py with this machine's absolute paths
+.cursor/
+.freebuff/
