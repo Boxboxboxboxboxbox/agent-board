@@ -14,8 +14,8 @@ Run as a stdio MCP server:   python server.py   (also starts the local web UI)
 Inspect it:                  python server.py --self-test
 Web UI only:                 python webui.py    (http://127.0.0.1:8787)
 
-Tools: board_join, board_inbox, board_post, board_read, board_wait,
-board_asks, board_roster, board_search, board_claim, board_release.
+Tools: board_join, board_projects, board_inbox, board_post, board_read,
+board_wait, board_asks, board_roster, board_search, board_claim, board_release.
 See the README for the storage schema and failure modes.
 """
 
@@ -30,11 +30,14 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROTOCOL_VERSION = "2025-06-18"
+SESSION_LEASE_S = 15 * 60             # an author is held while its session was seen this recently
+PROCESS_SESSION = f"mcp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
 MAX_BODY_BYTES = 8 * 1024          # spec: refuse bodies over 8 KB
@@ -55,11 +58,31 @@ _SEND_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 
+CLAIMS_TABLE = """
+CREATE TABLE IF NOT EXISTS claims (
+  project TEXT NOT NULL DEFAULT 'default',
+  path TEXT NOT NULL,           -- file, directory or glob, "/"-separated
+  author TEXT NOT NULL,
+  reason TEXT,
+  claimed_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (project, path)
+);
+"""
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,          -- project slug, e.g. "agent-board"
+  name TEXT,
+  purpose TEXT,
+  root_path TEXT,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,          -- task slug, e.g. "browse-model"
   created_at TEXT NOT NULL,
-  purpose TEXT
+  purpose TEXT,
+  project TEXT NOT NULL DEFAULT 'default'
 );
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- global monotonic cursor
@@ -79,25 +102,31 @@ CREATE TABLE IF NOT EXISTS members (
   seen_at TEXT NOT NULL,
   cursor INTEGER NOT NULL DEFAULT 0,   -- last seq board_inbox delivered to this author
   turn_seq INTEGER,                    -- room seq when the author's current turn began
+  session TEXT,                        -- live session holding this author (NULL = legacy)
   PRIMARY KEY (room, author)
 );
-CREATE TABLE IF NOT EXISTS claims (
-  room TEXT NOT NULL REFERENCES rooms(id),
-  path TEXT NOT NULL,           -- file, directory or glob, "/"-separated
-  author TEXT NOT NULL,
-  reason TEXT,
-  claimed_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  PRIMARY KEY (room, path)
-);
-"""
+""" + CLAIMS_TABLE
 
 # columns added after 1.0.0; the CLI creates the 1.0.0 shape, so add them lazily
-MIGRATIONS = (("messages", "to_author", "TEXT"),)
+MIGRATIONS = (
+    ("messages", "to_author", "TEXT"),
+    ("messages", "edited_at", "TEXT"),
+    ("messages", "pinned_at", "TEXT"),
+    ("rooms", "project", "TEXT NOT NULL DEFAULT 'default'"),
+    ("members", "session", "TEXT"),
+)
 
 # an ask is open when no kind=answer message in the same room points at it
 OPEN_ASKS_WHERE = """
   m.room = ? AND m.kind = 'ask' AND NOT EXISTS (
+    SELECT 1 FROM messages a
+    WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
+  )
+"""
+
+# the same rule across every room of a project (join rooms r ON r.id = m.room)
+OPEN_ASKS_PROJECT_WHERE = """
+  r.project = ? AND m.kind = 'ask' AND NOT EXISTS (
     SELECT 1 FROM messages a
     WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
   )
@@ -112,7 +141,12 @@ INSTRUCTIONS = (
     "answer (to=<author> addresses one agent). Answer an ask with kind=answer and "
     "reply_to=<its seq>; record settled questions as kind=decision. board_search "
     "finds earlier findings; board_read pages a room by seq; board_wait blocks for "
-    "new posts. Keep bodies short: post a path or a link, not the artifact."
+    "new posts. Status is online or offline (no separate busy state): post kind=status "
+    "body=\"online\" when you start work and stay online while you work or wait. Before "
+    "you post body=\"offline\", always check board_inbox one last time and idle for a "
+    "reasonable time first (client/idle.py waits 5 minutes by default, then goes "
+    "offline); an offline agent waits for the user to wake it. Keep bodies short: post "
+    "a path or a link, not the artifact."
 )
 
 
@@ -155,6 +189,27 @@ def init_db() -> None:
                 columns = {row["name"] for row in con.execute(f"PRAGMA table_info({table})")}
                 if column not in columns:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            # projects tier: every board has a "default" project; old rooms live there
+            con.execute(
+                "INSERT OR IGNORE INTO projects (id, name, purpose, root_path, created_at) "
+                "VALUES ('default', 'Default', NULL, NULL, ?)",
+                (_now_iso(),),
+            )
+            con.execute(
+                "UPDATE rooms SET project = 'default' WHERE project IS NULL OR project = ''"
+            )
+            # 1.1 claims were keyed by room; move them to their room's project
+            claim_columns = {row["name"] for row in con.execute("PRAGMA table_info(claims)")}
+            if "project" not in claim_columns:
+                con.execute("ALTER TABLE claims RENAME TO claims_v1")
+                con.execute(CLAIMS_TABLE)
+                con.execute(
+                    "INSERT OR REPLACE INTO claims (project, path, author, reason, claimed_at, expires_at) "
+                    "SELECT COALESCE(NULLIF(r.project, ''), 'default'), c.path, c.author, c.reason, "
+                    "c.claimed_at, c.expires_at FROM claims_v1 c "
+                    "LEFT JOIN rooms r ON r.id = c.room ORDER BY c.expires_at ASC"
+                )
+                con.execute("DROP TABLE claims_v1")
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
@@ -328,6 +383,8 @@ def _render(row: dict, full: bool = False, room: bool = False) -> str:
         head = f"#{row['room']} {head}"
     if lines:
         head += " " + lines[0]
+    if row.get("edited_at"):
+        head += " (edited)"
     refs = _refs_text(row["refs"])
     if refs:
         head += f" (refs: {refs})"
@@ -356,17 +413,23 @@ def _message_payload(row: dict) -> dict:
         "reply_to": row["reply_to"],
         "to": row.get("to_author"),
         "created_at": row["created_at"],
+        "edited_at": row.get("edited_at"),
+        "pinned": bool(row.get("pinned_at")),
+        "pinned_at": row.get("pinned_at"),
     }
 
 
 def _claim_payload(row: dict) -> dict:
-    return {
+    payload = {
         "path": row["path"],
         "author": row["author"],
         "reason": row["reason"],
         "claimed_at": row["claimed_at"],
         "expires_at": row["expires_at"],
     }
+    if "project" in row.keys():
+        payload["project"] = row["project"]
+    return payload
 
 
 def _claim_line(row: dict) -> str:
@@ -386,6 +449,19 @@ def _normalise_room(value) -> str:
         raise BoardError(f"room {value!r} has no letters or digits; use a slug like \"browse-model\"")
     if len(slug) > 64:
         raise BoardError(f"room {value!r} normalises to {len(slug)} chars; the limit is 64")
+    return slug
+
+
+def _normalise_project(value) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BoardError('project is required, e.g. "agent-board"')
+    slug = value.strip().lower().replace("_", "-")
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug:
+        raise BoardError(f"project {value!r} has no letters or digits; use a slug like \"agent-board\"")
+    if len(slug) > 64:
+        raise BoardError(f"project {value!r} normalises to {len(slug)} chars; the limit is 64")
     return slug
 
 
@@ -498,6 +574,7 @@ def _refs_arg(args: dict):
         raise BoardError('refs must be an array of {kind, id}, e.g. [{"kind":"chat","id":"71177fe9"}]')
     refs = []
     for item in value:
+        extra = {}
         if isinstance(item, str) and ":" in item:
             kind, _, ident = item.partition(":")
             kind, ident = kind.strip(), ident.strip()
@@ -506,11 +583,19 @@ def _refs_arg(args: dict):
             if not isinstance(kind, str) or not isinstance(ident, str):
                 raise BoardError('refs: each entry needs string "kind" and "id"')
             kind, ident = kind.strip(), ident.strip()
+            for key in ("url", "name"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    extra[key] = value.strip()[:400 if key == "name" else 600]
+            if isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool):
+                extra["size"] = max(0, item["size"])
         else:
             raise BoardError('refs: each entry is {"kind","id"} or a "kind:id" string')
         if not kind or not ident:
             raise BoardError('refs: a "kind:id" string needs both parts, e.g. "file:src/extract.js"')
-        refs.append({"kind": kind[:32], "id": ident[:400]})
+        ref = {"kind": kind[:32], "id": ident[:400]}
+        ref.update(extra)
+        refs.append(ref)
     if len(refs) > MAX_REFS:
         raise BoardError(f"refs has {len(refs)} entries; the limit is {MAX_REFS}")
     return json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
@@ -558,21 +643,212 @@ def _room_stats(con: sqlite3.Connection, room: str) -> dict:
     return {"messages": row["messages"], "authors": row["authors"], "seq": row["seq"], "asks": open_asks}
 
 
-def _touch_member(con: sqlite3.Connection, room: str, author: str) -> dict:
+def _project_for_room(con: sqlite3.Connection, room: str) -> str | None:
+    row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
+    if row is None:
+        return None
+    return row["project"] or "default"
+
+
+def _ensure_project(con: sqlite3.Connection, project: str, name: str | None = None) -> None:
+    con.execute(
+        "INSERT OR IGNORE INTO projects (id, name, purpose, root_path, created_at) "
+        "VALUES (?, ?, NULL, NULL, ?)",
+        (project, name or project, _now_iso()),
+    )
+
+
+def _session_arg(args: dict) -> str | None:
+    value = args.get("session")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BoardError("session must be a string")
+    session = value.strip()
+    if not session:
+        return None
+    if any(char.isspace() for char in session) or not session.isprintable():
+        raise BoardError("session must be a single token without whitespace")
+    if len(session) > 128:
+        raise BoardError(f"session is {len(session)} chars; the limit is 128")
+    return session
+
+
+def _session_cutoff() -> str:
+    return _now_iso(-SESSION_LEASE_S)
+
+
+def _dead_process_session(session: str | None) -> bool:
+    """MCP sessions embed the server pid so a killed process frees its name at once."""
+    if not session or not session.startswith("mcp-"):
+        return False
+    parts = session.split("-")
+    if len(parts) < 3 or not parts[1].isdigit():
+        return False
+    pid = int(parts[1])
+    if pid == os.getpid() or os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _session_live(session: str | None, seen_at: str | None, cutoff: str | None = None) -> bool:
+    if not session or not seen_at:
+        return False
+    cutoff = cutoff or _session_cutoff()
+    if seen_at <= cutoff:
+        return False
+    return not _dead_process_session(session)
+
+
+def _session_state(session: str | None, seen_at: str | None, cutoff: str | None = None) -> str:
+    if not session:
+        return "none"
+    return "live" if _session_live(session, seen_at, cutoff) else "stale"
+
+
+def _live_holder_rows(con: sqlite3.Connection, author: str, cutoff: str | None = None) -> list:
+    cutoff = cutoff or _session_cutoff()
+    rows = con.execute(
+        "SELECT room, session, seen_at FROM members "
+        "WHERE author = ? AND session IS NOT NULL AND seen_at > ?",
+        (author, cutoff),
+    ).fetchall()
+    return [row for row in rows if _session_live(row["session"], row["seen_at"], cutoff)]
+
+
+def _next_free_author(con: sqlite3.Connection, author: str, cutoff: str | None = None) -> str:
+    cutoff = cutoff or _session_cutoff()
+    used = {
+        row["author"]
+        for row in con.execute("SELECT author FROM members UNION SELECT author FROM messages")
+    }
+    live = set()
+    for row in con.execute(
+        "SELECT DISTINCT author, session, seen_at FROM members "
+        "WHERE session IS NOT NULL AND seen_at > ?",
+        (cutoff,),
+    ):
+        if _session_live(row["session"], row["seen_at"], cutoff):
+            live.add(row["author"])
+    number = 2
+    while True:
+        suffix = f"-{number}"
+        candidate = author[: AUTHOR_MAX - len(suffix)] + suffix
+        if candidate not in used and candidate not in live:
+            return candidate
+        number += 1
+
+
+def _check_session(
+    con: sqlite3.Connection,
+    author: str,
+    session: str | None,
+    takeover: bool = False,
+    cutoff: str | None = None,
+) -> None:
+    """Refuse an author held by another live session; never writes."""
+    cutoff = cutoff or _session_cutoff()
+    rows = _live_holder_rows(con, author, cutoff)
+    if not rows:
+        return
+    live_sessions = {row["session"] for row in rows}
+    if session is not None and live_sessions == {session}:
+        return
+    if takeover:
+        return
+    others = [row for row in rows if row["session"] != session]
+    others.sort(key=lambda row: row["seen_at"] or "", reverse=True)
+    holder = others[0] if others else rows[0]
+    free = _next_free_author(con, author, cutoff)
+    seen = _age(holder["seen_at"]) if holder["seen_at"] else "?"
+    raise BoardError(
+        f'author "{author}" is in use by another session (seen {seen} ago); join as "{free}"'
+    )
+
+
+def _apply_takeover(con: sqlite3.Connection, author: str, session: str | None) -> None:
+    if session is None:
+        con.execute(
+            "UPDATE members SET session = NULL WHERE author = ? AND session IS NOT NULL",
+            (author,),
+        )
+    else:
+        con.execute(
+            "UPDATE members SET session = ? WHERE author = ? AND session IS NOT NULL AND session != ?",
+            (session, author, session),
+        )
+
+
+def _touch_member(
+    con: sqlite3.Connection,
+    room: str,
+    author: str,
+    session: str | None = None,
+    takeover: bool = False,
+) -> dict:
     """Create the room and the membership if missing; mark the author as seen now."""
     now = _now_iso()
+    _check_session(con, author, session, takeover)
+    if takeover:
+        _apply_takeover(con, author, session)
+    _ensure_project(con, "default", "Default")
     con.execute(
-        "INSERT OR IGNORE INTO rooms (id, created_at, purpose) VALUES (?, ?, NULL)", (room, now)
+        "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, 'default')",
+        (room, now),
     )
     con.execute(
-        "INSERT INTO members (room, author, joined_at, seen_at) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(room, author) DO UPDATE SET seen_at = excluded.seen_at",
-        (room, author, now, now),
+        "INSERT INTO members (room, author, joined_at, seen_at, session) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(room, author) DO UPDATE SET seen_at = excluded.seen_at, session = excluded.session",
+        (room, author, now, now, session),
     )
     row = con.execute(
         "SELECT * FROM members WHERE room = ? AND author = ?", (room, author)
     ).fetchone()
     return dict(row)
+
+
+def _touch_project_members(
+    con: sqlite3.Connection,
+    project: str,
+    author: str,
+    session: str | None = None,
+    takeover: bool = False,
+) -> None:
+    """Validate/refresh an author's session on its member rows in one project."""
+    _check_session(con, author, session, takeover)
+    if takeover:
+        _apply_takeover(con, author, session)
+    rows = con.execute(
+        "SELECT mb.room FROM members mb JOIN rooms r ON r.id = mb.room "
+        "WHERE mb.author = ? AND r.project = ?",
+        (author, project),
+    ).fetchall()
+    for row in rows:
+        _touch_member(con, row["room"], author, session, takeover=False)
+
+
+def live_session_for_author(author: str) -> str | None:
+    """The session currently holding an author, if any (hooks adopt it for the same chat)."""
+
+    def work(con):
+        cutoff = _session_cutoff()
+        rows = con.execute(
+            "SELECT session, seen_at FROM members "
+            "WHERE author = ? AND session IS NOT NULL AND seen_at > ? ORDER BY seen_at DESC",
+            (author, cutoff),
+        ).fetchall()
+        for row in rows:
+            if _session_live(row["session"], row["seen_at"], cutoff):
+                return row["session"]
+        return None
+
+    return _read(work)
 
 
 def _unread(con: sqlite3.Connection, room: str, author: str, cursor: int) -> int:
@@ -582,12 +858,12 @@ def _unread(con: sqlite3.Connection, room: str, author: str, cursor: int) -> int
     ).fetchone()[0]
 
 
-def _active_claims(con: sqlite3.Connection, room: str) -> list[dict]:
+def _active_claims(con: sqlite3.Connection, project: str) -> list[dict]:
     return [
         dict(row)
         for row in con.execute(
-            "SELECT * FROM claims WHERE room = ? AND expires_at > ? ORDER BY path",
-            (room, _now_iso()),
+            "SELECT * FROM claims WHERE project = ? AND expires_at > ? ORDER BY path",
+            (project, _now_iso()),
         )
     ]
 
@@ -602,6 +878,66 @@ def _open_asks_for(con: sqlite3.Connection, room: str, author: str) -> list[dict
     ]
 
 
+def _open_asks_for_project(con: sqlite3.Connection, project: str, author: str) -> list[dict]:
+    return [
+        dict(row)
+        for row in con.execute(
+            "SELECT m.* FROM messages m JOIN rooms r ON r.id = m.room "
+            f"WHERE {OPEN_ASKS_PROJECT_WHERE} AND m.to_author = ? ORDER BY m.seq",
+            (project, author),
+        )
+    ]
+
+
+def _claim_scope(args: dict) -> tuple[str | None, str | None]:
+    """Resolve (room, project) for claim/release: room= stays supported, project= works alone."""
+    raw_room = args.get("room")
+    raw_project = args.get("project")
+    room = None
+    if raw_room is not None and not (isinstance(raw_room, str) and not raw_room.strip()):
+        room = _normalise_room(raw_room)
+    project = None
+    if raw_project is not None and not (isinstance(raw_project, str) and not raw_project.strip()):
+        project = _normalise_project(raw_project)
+    if room is None and project is None:
+        raise BoardError('room or project is required, e.g. room="agent-board"')
+    return room, project
+
+
+def _ensure_room_project(
+    con: sqlite3.Connection,
+    room: str | None,
+    project_arg: str | None,
+    author: str | None = None,
+    session: str | None = None,
+    takeover: bool = False,
+) -> str:
+    """Resolve the project for a claim/release; create a missing room or project."""
+    if room is not None:
+        row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
+        if row is None:
+            project = project_arg or "default"
+            _ensure_project(con, project, "Default" if project == "default" else project)
+            con.execute(
+                "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, ?)",
+                (room, _now_iso(), project),
+            )
+        else:
+            project = row["project"] or "default"
+            if project_arg and project_arg != project:
+                raise BoardError(f"room {room} is in project {project}, not {project_arg}")
+            if not row["project"]:
+                con.execute("UPDATE rooms SET project = ? WHERE id = ?", (project, room))
+        if author is not None:
+            _touch_member(con, room, author, session, takeover)
+        return project
+    project = project_arg or "default"
+    _ensure_project(con, project, "Default" if project == "default" else project)
+    if author is not None:
+        _touch_project_members(con, project, author, session, takeover)
+    return project
+
+
 def board_join(args: dict) -> str:
     room = _normalise_room(args.get("room"))
     author = _normalise_author(args.get("author"))
@@ -609,26 +945,52 @@ def board_join(args: dict) -> str:
     if purpose is not None and not isinstance(purpose, str):
         raise BoardError("purpose must be a string")
     purpose = (purpose or "").strip()[:500] or None
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
+    raw_project = args.get("project")
+    project_arg = None
+    if raw_project is not None and not (isinstance(raw_project, str) and not raw_project.strip()):
+        project_arg = _normalise_project(raw_project)
 
     def work(con: sqlite3.Connection):
-        cur = con.execute(
-            "INSERT OR IGNORE INTO rooms (id, created_at, purpose) VALUES (?, ?, ?)",
-            (room, _now_iso(), purpose),
-        )
-        created = cur.rowcount == 1
-        if not created and purpose:  # fill an empty purpose, never clobber one
-            con.execute(
-                "UPDATE rooms SET purpose = ? WHERE id = ? AND (purpose IS NULL OR purpose = '')",
-                (purpose, room),
+        existing = con.execute(
+            "SELECT id, created_at, purpose, project FROM rooms WHERE id = ?", (room,)
+        ).fetchone()
+        if existing is None:
+            project = project_arg or "default"
+            _ensure_project(con, project, "Default" if project == "default" else project)
+            cur = con.execute(
+                "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, ?, ?)",
+                (room, _now_iso(), purpose, project),
             )
-        info = con.execute("SELECT id, created_at, purpose FROM rooms WHERE id = ?", (room,)).fetchone()
-        member = _touch_member(con, room, author)
+            created = cur.rowcount == 1
+        else:
+            created = False
+            project = existing["project"] or "default"
+            if project_arg and project_arg != project:
+                raise BoardError(
+                    f"room {room} already exists in project {project}, not {project_arg}"
+                )
+            if not existing["project"]:
+                con.execute("UPDATE rooms SET project = ? WHERE id = ?", (project, room))
+            if purpose:  # fill an empty purpose, never clobber one
+                con.execute(
+                    "UPDATE rooms SET purpose = ? WHERE id = ? AND (purpose IS NULL OR purpose = '')",
+                    (purpose, room),
+                )
+        info = con.execute(
+            "SELECT id, created_at, purpose, project FROM rooms WHERE id = ?", (room,)
+        ).fetchone()
+        member = _touch_member(con, room, author, session, takeover)
+        room_project = info["project"] or "default"
         return {
             "created": created,
             "room": dict(info),
+            "project": room_project,
+            "session": member.get("session"),
             "stats": _room_stats(con, room),
             "unread": _unread(con, room, author, member["cursor"]),
-            "claims": len(_active_claims(con, room)),
+            "claims": len(_active_claims(con, room_project)),
         }
 
     facts = _write(work)
@@ -637,6 +999,8 @@ def board_join(args: dict) -> str:
     joined = "room created" if facts["created"] else "room already existed (join is idempotent)"
     lines = [
         f"room {room} — purpose: {info.get('purpose') or '(none)'}",
+        f"project: {facts['project']}",
+        f"session: {facts['session'] or 'none (legacy sessionless)'}",
         f"created {_clock(info['created_at'])} | messages {stats['messages']} "
         f"| authors {stats['authors']} | open asks {stats['asks']} | claims {facts['claims']} "
         f"| seq {stats['seq']}",
@@ -648,6 +1012,8 @@ def board_join(args: dict) -> str:
     text = "\n".join(lines)
     payload = {
         "room": room,
+        "project": facts["project"],
+        "session": facts["session"],
         "purpose": info.get("purpose"),
         "created_at": info["created_at"],
         "created": facts["created"],
@@ -670,9 +1036,11 @@ def board_post(args: dict) -> str:
     reply_raw = args.get("reply_to")
     reply_to = None if reply_raw is None or reply_raw == "" else _int_arg(args, "reply_to", minimum=1)
     to = _optional_author(args, "to")
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
 
     def work(con: sqlite3.Connection) -> dict:
-        member = _touch_member(con, room, author)
+        member = _touch_member(con, room, author, session, takeover)
         if reply_to is not None:
             found = con.execute("SELECT room FROM messages WHERE seq = ?", (reply_to,)).fetchone()
             if found is None:
@@ -846,10 +1214,12 @@ def board_roster(args: dict) -> tuple[str, dict]:
         ):
             authors[row["author"]] = {**dict(row), "cursor": None}
         for row in con.execute(
-            "SELECT author, seen_at, cursor FROM members WHERE room = ?", (room,)
+            "SELECT author, seen_at, cursor, session FROM members WHERE room = ?", (room,)
         ):
             entry = authors.setdefault(row["author"], {"author": row["author"], "seq": None, "seen_at": None})
             entry["cursor"] = row["cursor"]
+            entry["session"] = row["session"]
+            entry["session_seen_at"] = row["seen_at"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
         statuses: dict[str, str] = {}
@@ -858,15 +1228,35 @@ def board_roster(args: dict) -> tuple[str, dict]:
             (room,),
         ):
             statuses.setdefault(row["author"], row["body"])
+        cutoff = _session_cutoff()
+        lease_cutoff = _now_iso(-SESSION_LEASE_S)
         out = []
         for entry in authors.values():
-            entry["status"] = statuses.get(entry["author"])
+            status_text = statuses.get(entry["author"])
+            entry["status"] = status_text
+            session = entry.get("session")
+            seen = entry.get("session_seen_at")
+            entry["session"] = session
+            entry["session_state"] = _session_state(session, seen, cutoff)
+            entry["session_live"] = entry["session_state"] == "live"
+            label = " ".join((status_text or "").split()).lower()
+            fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
+            if label == "online":
+                entry["online"] = (
+                    entry["session_live"] if session else fresh_seen
+                )
+            elif label == "offline":
+                entry["online"] = False
+            else:
+                # Legacy free-text statuses stay useful for hook/MCP sessions.
+                entry["online"] = entry["session_live"]
             entry["unread"] = (
                 _unread(con, room, entry["author"], entry["cursor"]) if entry["cursor"] is not None else None
             )
             out.append(entry)
         out.sort(key=lambda e: (e["seen_at"] or ""), reverse=True)
-        return out, _active_claims(con, room)
+        project = _project_for_room(con, room) or "default"
+        return out, _active_claims(con, project)
 
     authors, claims = _read(work) or ([], [])
     if not authors:
@@ -880,14 +1270,21 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "seq": row["seq"],
                 "seen_at": row["seen_at"],
                 "status": row["status"],
+                "online": bool(row.get("online")),
                 "unread": row["unread"],
+                "session": row.get("session"),
+                "session_state": row.get("session_state", "none"),
+                "session_live": bool(row.get("session_live")),
             }
         )
         shown = " ".join((row["status"] or "").split())[:160] or "(no status message)"
         posted = f"seq {row['seq']}" if row["seq"] is not None else "no posts"
         unread = f" unread {row['unread']}" if row["unread"] else ""
+        session_state = row.get("session_state", "none")
+        online_label = "online" if row.get("online") else "offline"
         lines.append(
-            f"{row['author']:<24} {posted} at {_clock(row['seen_at'])}{unread}  status: {shown}"
+            f"{row['author']:<24} {posted} at {_clock(row['seen_at'])}{unread}  "
+            f"session {session_state}  {online_label}  status: {shown}"
         )
     if claims:
         lines.append(f"claims: {len(claims)}")
@@ -896,19 +1293,161 @@ def board_roster(args: dict) -> tuple[str, dict]:
     return "\n".join(lines), payload
 
 
+def _project_inbox(
+    project: str,
+    room_hint: str | None,
+    author: str,
+    limit: int,
+    peek: bool,
+    session: str | None = None,
+    takeover: bool = False,
+) -> tuple[str, dict]:
+    """One inbox across every room of a project; cursors stay per room in members."""
+
+    def work(con: sqlite3.Connection):
+        now = _now_iso()
+        _ensure_project(con, project, "Default" if project == "default" else project)
+        room_ids = [
+            row["id"]
+            for row in con.execute("SELECT id FROM rooms WHERE project = ? ORDER BY id", (project,))
+        ]
+        if room_hint is not None and room_hint not in room_ids:
+            other = con.execute("SELECT project FROM rooms WHERE id = ?", (room_hint,)).fetchone()
+            if other is not None:
+                raise BoardError(
+                    f"room {room_hint} is in project {other['project'] or 'default'}, not {project}"
+                )
+            con.execute(
+                "INSERT INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, ?)",
+                (room_hint, now, project),
+            )
+            room_ids.append(room_hint)
+            room_ids.sort()
+
+        remaining = limit
+        more = False
+        messages = []
+        cursors = []
+        groups = []
+        for rid in room_ids:
+            member = _touch_member(con, rid, author, session, takeover)
+            cursor = member["cursor"]
+            room_rows = []
+            new_cursor = cursor
+            if remaining > 0:
+                rows = [
+                    dict(row)
+                    for row in con.execute(
+                        "SELECT * FROM messages WHERE room = ? AND seq > ? ORDER BY seq LIMIT ?",
+                        (rid, cursor, remaining + 1),
+                    )
+                ]
+                if len(rows) > remaining:
+                    more = True
+                    rows = rows[:remaining]
+                if rows:
+                    new_cursor = rows[-1]["seq"]
+                    if not peek:
+                        con.execute(
+                            "UPDATE members SET cursor = ? WHERE room = ? AND author = ?",
+                            (new_cursor, rid, author),
+                        )
+                    remaining -= len(rows)
+                room_rows = [row for row in rows if row["author"] != author]
+            else:
+                extra = con.execute(
+                    "SELECT 1 FROM messages WHERE room = ? AND seq > ? LIMIT 1", (rid, cursor)
+                ).fetchone()
+                if extra is not None:
+                    more = True
+            for row in room_rows:
+                messages.append(row)
+            cursors.append(
+                {"room": rid, "cursor": new_cursor, "previous_cursor": cursor, "new": len(room_rows)}
+            )
+            if room_rows:
+                groups.append({"room": rid, "messages": room_rows})
+        active = _active_claims(con, project)
+        return {
+            "project": project,
+            "more": more,
+            "messages": messages,
+            "groups": groups,
+            "cursors": cursors,
+            "asks": _open_asks_for_project(con, project, author),
+            "claims": [row for row in active if row["author"] != author],
+            "mine": [row for row in active if row["author"] == author],
+        }
+
+    facts = _write(work)
+    messages = facts["messages"]
+    head = f"{len(messages)} new" if messages else "nothing new"
+    detail = f"{len(facts['cursors'])} room(s)"
+    if peek:
+        detail += ", peek: not advanced"
+    lines = [f"inbox for {author} in project {project}: {head} ({detail})"]
+    for group in facts["groups"]:
+        lines.append(f"#{group['room']}")
+        lines.extend(_render(row) for row in group["messages"])
+    if facts["more"]:
+        lines.append("(more waiting: call board_inbox again)")
+    if facts["asks"]:
+        lines.append(f"open asks for you: {len(facts['asks'])}")
+        lines.extend(
+            _render(row, room=True) + f" (age {_age(row['created_at'])})" for row in facts["asks"]
+        )
+    if facts["claims"]:
+        lines.append("claimed by others (do not edit without asking):")
+        lines.extend("  " + _claim_line(row) for row in facts["claims"])
+    if facts["mine"]:
+        lines.append("your claims: " + ", ".join(_claim_line(row) for row in facts["mine"]))
+    cursors = [
+        {"room": item["room"], "cursor": item["cursor"], "previous_cursor": item["previous_cursor"]}
+        for item in facts["cursors"]
+    ]
+    payload = {
+        "project": project,
+        "room": room_hint,
+        "author": author,
+        "cursor": max((item["cursor"] for item in cursors), default=0),
+        "previous_cursor": max((item["previous_cursor"] for item in cursors), default=0),
+        "peek": peek,
+        "more": facts["more"],
+        "rooms": cursors,
+        "messages": [_message_payload(row) for row in messages],
+        "asks": [_message_payload(row) for row in facts["asks"]],
+        "claims": [_claim_payload(row) for row in facts["claims"]],
+        "my_claims": [_claim_payload(row) for row in facts["mine"]],
+    }
+    return "\n".join(lines), payload
+
+
 def board_inbox(args: dict) -> tuple[str, dict]:
     """What this author has not seen yet, then asks addressed to them and others' claims.
 
-    The cursor lives in the members table, so it survives restarts, compaction and
-    new chats under the same author name. Own posts are skipped but consumed.
+    Pass room= for one room, or project= for one inbox across every room in a project
+    (per-room cursors stay in the members table). Own posts are skipped but consumed.
     """
-    room = _normalise_room(args.get("room"))
+    raw_project = args.get("project")
+    project = None
+    if raw_project is not None and not (isinstance(raw_project, str) and not raw_project.strip()):
+        project = _normalise_project(raw_project)
+    raw_room = args.get("room")
+    room = None
+    if raw_room is not None and not (isinstance(raw_room, str) and not raw_room.strip()):
+        room = _normalise_room(raw_room)
+    if project is None and room is None:
+        raise BoardError('room or project is required, e.g. room="browse-model" or project="default"')
     author = _normalise_author(args.get("author"))
     limit = _int_arg(args, "limit", 50, minimum=1, maximum=200)
     peek = _bool_arg(args, "peek")
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
+    if project is not None:
+        return _project_inbox(project, room, author, limit, peek, session, takeover)
 
     def work(con: sqlite3.Connection):
-        member = _touch_member(con, room, author)
+        member = _touch_member(con, room, author, session, takeover)
         cursor = member["cursor"]
         rows = [
             dict(row)
@@ -925,10 +1464,12 @@ def board_inbox(args: dict) -> tuple[str, dict]:
                 "UPDATE members SET cursor = ? WHERE room = ? AND author = ?",
                 (new_cursor, room, author),
             )
-        active = _active_claims(con, room)
+        room_project = _project_for_room(con, room) or "default"
+        active = _active_claims(con, room_project)
         claims = [row for row in active if row["author"] != author]
         mine = [row for row in active if row["author"] == author]
         return {
+            "project": room_project,
             "cursor": cursor,
             "new_cursor": new_cursor,
             "more": more,
@@ -958,6 +1499,7 @@ def board_inbox(args: dict) -> tuple[str, dict]:
         lines.append("your claims: " + ", ".join(_claim_line(row) for row in facts["mine"]))
     payload = {
         "room": room,
+        "project": facts["project"],
         "author": author,
         "cursor": facts["new_cursor"],
         "previous_cursor": facts["cursor"],
@@ -1010,8 +1552,8 @@ def board_search(args: dict) -> tuple[str, dict]:
 
 
 def board_claim(args: dict) -> tuple[str, dict]:
-    """Advisory leases on paths: all-or-nothing, overlapping paths conflict, expired ones lapse."""
-    room = _normalise_room(args.get("room"))
+    """Advisory leases on paths: project-wide, all-or-nothing, overlapping paths conflict."""
+    room, project_arg = _claim_scope(args)
     author = _normalise_author(args.get("author"))
     paths = _paths_arg(args, required=True)
     ttl = _int_arg(args, "ttl_s", CLAIM_TTL_DEFAULT, minimum=60, maximum=CLAIM_TTL_MAX)
@@ -1019,55 +1561,61 @@ def board_claim(args: dict) -> tuple[str, dict]:
     if reason is not None and not isinstance(reason, str):
         raise BoardError("reason must be a string")
     reason = " ".join((reason or "").split())[:200] or None
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
 
     def work(con: sqlite3.Connection):
-        _touch_member(con, room, author)
+        project = _ensure_room_project(con, room, project_arg, author, session, takeover)
         now = _now_iso()
-        con.execute("DELETE FROM claims WHERE room = ? AND expires_at <= ?", (room, now))
-        held = [dict(row) for row in con.execute("SELECT * FROM claims WHERE room = ?", (room,))]
+        con.execute("DELETE FROM claims WHERE project = ? AND expires_at <= ?", (project, now))
+        held = [dict(row) for row in con.execute("SELECT * FROM claims WHERE project = ?", (project,))]
         conflicts = []
         for path in paths:
             for row in held:
                 if row["author"] != author and _paths_overlap(path, row["path"]):
                     conflicts.append({"path": path, "held": row})
         if conflicts:
-            return {"granted": [], "conflicts": conflicts}
+            return {"project": project, "granted": [], "conflicts": conflicts}
         expires = _now_iso(ttl)
         for path in paths:
             con.execute(
-                "INSERT INTO claims (room, path, author, reason, claimed_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(room, path) DO UPDATE SET "
+                "INSERT INTO claims (project, path, author, reason, claimed_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, path) DO UPDATE SET "
                 "author = excluded.author, reason = excluded.reason, "
                 "claimed_at = excluded.claimed_at, expires_at = excluded.expires_at",
-                (room, path, author, reason, now, expires),
+                (project, path, author, reason, now, expires),
             )
         granted = [
             dict(row)
             for row in con.execute(
-                f"SELECT * FROM claims WHERE room = ? AND path IN ({','.join('?' * len(paths))}) ORDER BY path",
-                (room, *paths),
+                f"SELECT * FROM claims WHERE project = ? AND path IN ({','.join('?' * len(paths))}) ORDER BY path",
+                (project, *paths),
             )
         ]
-        return {"granted": granted, "conflicts": []}
+        return {"project": project, "granted": granted, "conflicts": []}
 
     facts = _write(work)
+    project = facts["project"]
+    scope = room if room else f"project {project}"
     if facts["conflicts"]:
-        lines = [f"claim refused, nothing claimed: {len(facts['conflicts'])} conflict(s) in {room}"]
+        lines = [f"claim refused, nothing claimed: {len(facts['conflicts'])} conflict(s) in {scope}"]
         for item in facts["conflicts"]:
             lines.append(f"  {item['path']} overlaps {_claim_line(item['held'])}")
         lines.append("ask the holder (board_post kind=ask to=<holder>) or work elsewhere")
         payload = {
             "room": room,
+            "project": project,
             "granted": False,
             "claims": [],
             "conflicts": [{"path": c["path"], **_claim_payload(c["held"])} for c in facts["conflicts"]],
         }
         return "\n".join(lines), payload
-    lines = [f"claimed {len(facts['granted'])} path(s) in {room} as {author} for {ttl // 60}m:"]
+    lines = [f"claimed {len(facts['granted'])} path(s) in {scope} as {author} for {ttl // 60}m:"]
     lines.extend("  " + _claim_line(row) for row in facts["granted"])
     lines.append("board_release when done; claim again to extend")
     payload = {
         "room": room,
+        "project": project,
         "granted": True,
         "claims": [_claim_payload(row) for row in facts["granted"]],
         "conflicts": [],
@@ -1076,43 +1624,399 @@ def board_claim(args: dict) -> tuple[str, dict]:
 
 
 def board_release(args: dict) -> tuple[str, dict]:
-    room = _normalise_room(args.get("room"))
+    room, project_arg = _claim_scope(args)
     author = _normalise_author(args.get("author"))
     paths = _paths_arg(args, required=False)
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
 
     def work(con: sqlite3.Connection):
-        _touch_member(con, room, author)
+        project = _ensure_room_project(con, room, project_arg, author, session, takeover)
         if paths:
             marks = ",".join("?" * len(paths))
             rows = con.execute(
-                f"SELECT path FROM claims WHERE room = ? AND author = ? AND path IN ({marks})",
-                (room, author, *paths),
+                f"SELECT path FROM claims WHERE project = ? AND author = ? AND path IN ({marks})",
+                (project, author, *paths),
             ).fetchall()
             con.execute(
-                f"DELETE FROM claims WHERE room = ? AND author = ? AND path IN ({marks})",
-                (room, author, *paths),
+                f"DELETE FROM claims WHERE project = ? AND author = ? AND path IN ({marks})",
+                (project, author, *paths),
             )
         else:
             rows = con.execute(
-                "SELECT path FROM claims WHERE room = ? AND author = ?", (room, author)
+                "SELECT path FROM claims WHERE project = ? AND author = ?", (project, author)
             ).fetchall()
-            con.execute("DELETE FROM claims WHERE room = ? AND author = ?", (room, author))
-        return sorted(row["path"] for row in rows)
+            con.execute("DELETE FROM claims WHERE project = ? AND author = ?", (project, author))
+        return {"project": project, "released": sorted(row["path"] for row in rows)}
 
-    released = _write(work)
+    facts = _write(work)
+    project = facts["project"]
+    released = facts["released"]
+    scope = room if room else f"project {project}"
     missing = [path for path in paths if path not in released]
     if released:
-        text = f"released {len(released)} claim(s) in {room}: " + ", ".join(released)
+        text = f"released {len(released)} claim(s) in {scope}: " + ", ".join(released)
     else:
-        text = f"no claims of {author} to release in {room}"
+        text = f"no claims of {author} to release in {scope}"
     if missing:
         text += "\nnot yours or not claimed: " + ", ".join(missing)
-    return text, {"room": room, "released": released, "not_held": missing}
+    return text, {"room": room, "project": project, "released": released, "not_held": missing}
+
+
+def board_projects(args: dict) -> tuple[str, dict]:
+    """List projects with their rooms, members, open asks and live file claims."""
+
+    def work(con: sqlite3.Connection):
+        rows = con.execute(
+            "SELECT id, name, purpose, root_path, created_at FROM projects "
+            "ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+        projects = []
+        for row in rows:
+            project = dict(row)
+            rooms = []
+            for room_row in con.execute(
+                """
+                SELECT r.id, r.purpose, r.created_at, r.project,
+                       COUNT(m.seq) AS messages,
+                       COALESCE(MAX(m.seq), 0) AS last_seq,
+                       MAX(m.created_at) AS last_activity,
+                       (SELECT COUNT(*) FROM members mb WHERE mb.room = r.id) AS members,
+                       (SELECT COUNT(*) FROM messages am
+                         WHERE am.room = r.id AND am.kind = 'ask' AND NOT EXISTS (
+                           SELECT 1 FROM messages a
+                           WHERE a.room = am.room AND a.kind = 'answer' AND a.reply_to = am.seq
+                         )) AS open_asks
+                FROM rooms r
+                LEFT JOIN messages m ON m.room = r.id
+                WHERE r.project = ?
+                GROUP BY r.id
+                ORDER BY COALESCE(MAX(m.seq), 0) DESC, r.id ASC
+                """,
+                (project["id"],),
+            ).fetchall():
+                rooms.append(dict(room_row))
+            members = [
+                item["author"]
+                for item in con.execute(
+                    """
+                    SELECT author FROM members mb JOIN rooms r ON r.id = mb.room WHERE r.project = ?
+                    UNION
+                    SELECT author FROM messages m JOIN rooms r ON r.id = m.room WHERE r.project = ?
+                    ORDER BY author
+                    """,
+                    (project["id"], project["id"]),
+                )
+            ]
+            asks = [
+                dict(item)
+                for item in con.execute(
+                    "SELECT m.* FROM messages m JOIN rooms r ON r.id = m.room "
+                    f"WHERE {OPEN_ASKS_PROJECT_WHERE} ORDER BY m.seq",
+                    (project["id"],),
+                )
+            ]
+            claims = _active_claims(con, project["id"])
+            project["rooms"] = rooms
+            project["members"] = members
+            project["member_count"] = len(members)
+            project["open_asks"] = len(asks)
+            project["asks"] = [_message_payload(item) for item in asks]
+            project["claims"] = [_claim_payload(item) for item in claims]
+            project["claim_count"] = len(claims)
+            projects.append(project)
+        return projects
+
+    projects = _read(work) or []
+    payload = {"projects": projects}
+    if not projects:
+        return "no projects yet", payload
+    lines = [f"projects: {len(projects)}"]
+    for project in projects:
+        label = project.get("name") or project["id"]
+        root = project.get("root_path") or "(no root)"
+        lines.append(
+            f"  {project['id']} — {label} | root {root} | rooms {len(project['rooms'])} "
+            f"| members {project['member_count']} | open asks {project['open_asks']} "
+            f"| live claims {project['claim_count']}"
+        )
+        for room in project["rooms"]:
+            purpose = room.get("purpose") or "(no purpose)"
+            lines.append(
+                f"    #{room['id']} — {purpose} | messages {room['messages']} "
+                f"| members {room['members']} | open asks {room['open_asks']}"
+            )
+    return "\n".join(lines), payload
+
+
+def create_project(args: dict) -> tuple[str, dict]:
+    """Create a project from the Web API: id is a slug from id or name."""
+    raw_id = args.get("id")
+    raw_name = args.get("name")
+    name_text = raw_name.strip() if isinstance(raw_name, str) else ""
+    if (raw_id is None or (isinstance(raw_id, str) and not raw_id.strip())) and not name_text:
+        raise BoardError('project name is required, e.g. "agent-board"')
+    if isinstance(raw_id, str) and raw_id.strip():
+        project = _normalise_project(raw_id)
+    else:
+        project = _normalise_project(raw_name)
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise BoardError("name must be a string")
+    name = " ".join((raw_name or "").split())[:120] or project
+    purpose = args.get("purpose")
+    if purpose is not None and not isinstance(purpose, str):
+        raise BoardError("purpose must be a string")
+    purpose = (purpose or "").strip()[:500] or None
+    root_path = args.get("root_path")
+    if root_path is not None and not isinstance(root_path, str):
+        raise BoardError("root_path must be a string")
+    root_path = (root_path or "").strip()[:400] or None
+
+    def work(con: sqlite3.Connection):
+        exists = con.execute("SELECT 1 FROM projects WHERE id = ?", (project,)).fetchone()
+        if exists is not None:
+            raise BoardError(f"project {project} already exists")
+        con.execute(
+            "INSERT INTO projects (id, name, purpose, root_path, created_at) VALUES (?, ?, ?, ?, ?)",
+            (project, name, purpose, root_path, _now_iso()),
+        )
+        row = con.execute("SELECT * FROM projects WHERE id = ?", (project,)).fetchone()
+        return dict(row)
+
+    info = _write(work)
+    text = f"project {info['id']} created — {info['name']}"
+    if info.get("root_path"):
+        text += f" ({info['root_path']})"
+    return text, {"project": info}
+
+
+def _update_project_fields(args: dict) -> dict:
+    fields = {}
+    if "name" in args and args.get("name") is not None:
+        raw = args["name"]
+        if not isinstance(raw, str):
+            raise BoardError("name must be a string")
+        name = " ".join(raw.split())[:120]
+        if not name:
+            raise BoardError("project name cannot be empty")
+        fields["name"] = name
+    if "purpose" in args:
+        raw = args["purpose"]
+        if raw is not None and not isinstance(raw, str):
+            raise BoardError("purpose must be a string")
+        fields["purpose"] = (raw or "").strip()[:500] or None
+    if "root_path" in args:
+        raw = args["root_path"]
+        if raw is not None and not isinstance(raw, str):
+            raise BoardError("root_path must be a string")
+        fields["root_path"] = (raw or "").strip()[:400] or None
+    if not fields:
+        raise BoardError("nothing to update: pass name, purpose or root_path")
+    return fields
+
+
+def board_update_project(args: dict) -> tuple[str, dict]:
+    """Edit a project's name, directive (purpose) or root path; notify its rooms."""
+    project = _normalise_project(args.get("project") if args.get("project") is not None else args.get("id"))
+    actor = _normalise_author(args.get("author") or "human")
+    session = _session_arg(args)
+    fields = _update_project_fields(args)
+
+    def work(con: sqlite3.Connection) -> dict:
+        row = con.execute("SELECT * FROM projects WHERE id = ?", (project,)).fetchone()
+        if row is None:
+            raise BoardError(f"project {project} does not exist")
+        old = dict(row)
+        changes = {key: value for key, value in fields.items() if old.get(key) != value}
+        if not changes:
+            return {"project": old, "changed": False, "notified": []}
+        _touch_project_members(con, project, actor, session)
+        assigns = ", ".join(f"{key} = ?" for key in changes)
+        con.execute(
+            f"UPDATE projects SET {assigns} WHERE id = ?", (*changes.values(), project)
+        )
+        new = dict(con.execute("SELECT * FROM projects WHERE id = ?", (project,)).fetchone())
+        label = new.get("name") or project
+        lines = [f"Prime directive updated for project {project} ({label})."]
+        for key, value in changes.items():
+            lines.append(f"{key}: {old.get(key) or '(none)'} -> {value or '(none)'}")
+        body = "\n".join(lines)
+        rooms = [
+            item["id"]
+            for item in con.execute(
+                "SELECT id FROM rooms WHERE project = ? ORDER BY id", (project,)
+            )
+        ]
+        notified = []
+        for room_id in rooms:
+            cur = con.execute(
+                "INSERT INTO messages (room, author, kind, body, refs, reply_to, to_author, created_at) "
+                "VALUES (?, ?, 'note', ?, NULL, NULL, NULL, ?)",
+                (room_id, actor, body, _now_iso()),
+            )
+            notified.append({"room": room_id, "seq": int(cur.lastrowid)})
+        return {"project": new, "previous": old, "changed": True, "notified": notified}
+
+    facts = _write(work)
+    info = facts["project"]
+    if not facts["changed"]:
+        return f"project {project} unchanged", facts
+    text = f"project {project} updated — {info.get('name') or project}"
+    if info.get("root_path"):
+        text += f" ({info['root_path']})"
+    if facts["notified"]:
+        text += f"\nnotified {len(facts['notified'])} room(s)"
+    return text, facts
+
+
+def board_update_room(args: dict) -> tuple[str, dict]:
+    """Edit a room's directive (purpose) and post a notice so agents see the change."""
+    room = _normalise_room(args.get("room"))
+    actor = _normalise_author(args.get("author") or "human")
+    session = _session_arg(args)
+    if "purpose" not in args:
+        raise BoardError("purpose is required (use an empty string to clear it)")
+    raw = args.get("purpose")
+    if raw is not None and not isinstance(raw, str):
+        raise BoardError("purpose must be a string")
+    purpose = (raw or "").strip()[:500] or None
+
+    def work(con: sqlite3.Connection) -> dict:
+        row = con.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
+        if row is None:
+            raise BoardError(f"room {room} does not exist")
+        previous = row["purpose"]
+        if previous == purpose:
+            return {"room": room, "purpose": purpose, "previous": previous, "changed": False, "notice_seq": None}
+        _touch_member(con, room, actor, session)
+        con.execute("UPDATE rooms SET purpose = ? WHERE id = ?", (purpose, room))
+        body = (
+            f"Prime directive changed for #{room}.\n"
+            f"Previously: {previous or '(none)'}\n"
+            f"Now: {purpose or '(none)'}"
+        )
+        cur = con.execute(
+            "INSERT INTO messages (room, author, kind, body, refs, reply_to, to_author, created_at) "
+            "VALUES (?, ?, 'note', ?, NULL, NULL, NULL, ?)",
+            (room, actor, body, _now_iso()),
+        )
+        return {"room": room, "purpose": purpose, "previous": previous, "changed": True, "notice_seq": int(cur.lastrowid)}
+
+    facts = _write(work)
+    if not facts["changed"]:
+        return f"room {room} directive unchanged", facts
+    return f"room {room} directive updated: {purpose or '(none)'} (notice [{facts['notice_seq']}])", facts
+
+
+def board_edit_message(args: dict) -> tuple[str, dict]:
+    """The human amends one of their own messages (kind and/or body)."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    if author != "human":
+        raise BoardError("only the human can edit a message, and only their own")
+    kind = None
+    body = None
+    if "kind" in args and args.get("kind") is not None:
+        kind = _kind_arg(args)
+    if "body" in args and args.get("body") is not None:
+        body = _body_arg(args)
+    if kind is None and body is None:
+        raise BoardError("nothing to edit: pass kind or body")
+
+    def work(con: sqlite3.Connection) -> dict:
+        row = con.execute(
+            "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, seq)
+        ).fetchone()
+        if row is None:
+            raise BoardError(f"seq {seq}: no message {seq} in {room}")
+        if row["author"] != author:
+            raise BoardError(f"message #{seq} belongs to {row['author']}, not {author}")
+        _touch_member(con, room, author, session)
+        new_kind = kind if kind is not None else row["kind"]
+        new_body = body if body is not None else row["body"]
+        con.execute(
+            "UPDATE messages SET kind = ?, body = ?, edited_at = ? WHERE seq = ?",
+            (new_kind, new_body, _now_iso(), seq),
+        )
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return dict(updated)
+
+    row = _write(work)
+    text = f"edited [{seq}] {row['kind']} in {room} as {author}"
+    return text, {"message": _message_payload(row), "seq": seq, "room": room, "kind": row["kind"]}
+
+
+def board_delete_message(args: dict) -> tuple[str, dict]:
+    """The human deletes one of their own messages."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    if author != "human":
+        raise BoardError("only the human can delete a message, and only their own")
+
+    def work(con: sqlite3.Connection) -> dict:
+        row = con.execute(
+            "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, seq)
+        ).fetchone()
+        if row is None:
+            raise BoardError(f"seq {seq}: no message {seq} in {room}")
+        if row["author"] != author:
+            raise BoardError(f"message #{seq} belongs to {row['author']}, not {author}")
+        _touch_member(con, room, author, session)
+        con.execute("DELETE FROM messages WHERE seq = ?", (seq,))
+        return dict(row)
+
+    row = _write(work)
+    text = f"deleted [{seq}] {row['kind']} in {room} as {author}"
+    return text, {"seq": seq, "room": room, "kind": row["kind"]}
+
+
+def board_pin_message(args: dict) -> tuple[str, dict]:
+    """The human pins or unpins any message in a room."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    pinned = _bool_arg(args, "pinned") if "pinned" in args and args.get("pinned") is not None else True
+    if author != "human":
+        raise BoardError("only the human can pin or unpin messages")
+
+    def work(con: sqlite3.Connection) -> dict:
+        row = con.execute(
+            "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, seq)
+        ).fetchone()
+        if row is None:
+            raise BoardError(f"seq {seq}: no message {seq} in {room}")
+        _touch_member(con, room, author, session)
+        if pinned:
+            con.execute(
+                "UPDATE messages SET pinned_at = COALESCE(pinned_at, ?) WHERE seq = ?",
+                (_now_iso(), seq),
+            )
+        else:
+            con.execute("UPDATE messages SET pinned_at = NULL WHERE seq = ?", (seq,))
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return dict(updated)
+
+    row = _write(work)
+    action = "pinned" if pinned else "unpinned"
+    text = f"{action} [{seq}] {row['kind']} in {room} as {author}"
+    return text, {
+        "message": _message_payload(row),
+        "seq": seq,
+        "room": room,
+        "pinned": pinned,
+        "pinned_at": row.get("pinned_at"),
+    }
 
 
 def call_tool(name, args) -> tuple[str, dict | None]:
     tools = {
         "board_join": board_join,
+        "board_projects": board_projects,
         "board_inbox": board_inbox,
         "board_post": board_post,
         "board_read": board_read,
@@ -1122,13 +2026,39 @@ def call_tool(name, args) -> tuple[str, dict | None]:
         "board_search": board_search,
         "board_claim": board_claim,
         "board_release": board_release,
+        "board_update_room": board_update_room,
+        "board_update_project": board_update_project,
+        "board_edit_message": board_edit_message,
+        "board_delete_message": board_delete_message,
+        "board_pin_message": board_pin_message,
     }
     handler = tools.get(name)
     if handler is None:
         raise BoardError(f"Unknown tool {name!r}; try one of {', '.join(tools)}")
     if not isinstance(args, dict):
         raise BoardError(f"{name}: arguments must be an object")
+    args = dict(args)
+    if not (isinstance(args.get("session"), str) and args["session"].strip()):
+        args.pop("session", None)
+    if not args.get("session"):
+        author = args.get("author")
+        adopted = stored_hook_session(author.strip()) if isinstance(author, str) and author.strip() else None
+        args["session"] = adopted or PROCESS_SESSION
     return handler(args)
+
+
+def stored_hook_session(author: str) -> str | None:
+    """Session persisted by client/hook.py for an automatic chat author (shared identity)."""
+    path = DB_PATH.parent / "hook-sessions.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return None
+    value = sessions.get(author)
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 # --------------------------------------------------------------------------- tool schemas
@@ -1138,8 +2068,12 @@ TOOLS = [
         "name": "board_join",
         "description": (
             "Create the room if it is missing and return its summary and current seq. "
-            "Idempotent: joining twice is a no-op. Pass the returned seq back as since "
-            "to board_read or board_wait."
+            "Idempotent: joining twice is a no-op. Pass project to create the room inside "
+            "that project (default \"default\"); claims and project inboxes span every room "
+            "of a project. Pass the returned seq back as since to board_read or board_wait. "
+            "Joining binds a session to the author (MCP processes use their own session "
+            "automatically); an author held by another live session is refused with the next "
+            "free name, unless takeover=true. Aliases: \"session\", \"takeover\"."
         ),
         "inputSchema": {
             "type": "object",
@@ -1147,27 +2081,43 @@ TOOLS = [
                 "room": {"type": "string", "description": "Task slug, e.g. \"browse-model\". Normalised to lowercase [a-z0-9-], max 64 chars."},
                 "author": {"type": "string", "description": "Your handle, e.g. \"chat:71177fe9\", \"codex\" or \"buffy\"."},
                 "purpose": {"type": "string", "description": "Optional: what this room is for. Only fills an empty purpose."},
+                "project": {"type": "string", "description": "Optional: project slug to create the room in. Default \"default\"."},
+                "session": {"type": "string", "description": "Optional: session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take an author name from another live session."},
             },
             "required": ["room", "author"],
         },
+    },
+    {
+        "name": "board_projects",
+        "description": (
+            "List projects (the tier above rooms): each project's rooms, members, open asks "
+            "and live file claims. Projects own the repo path and project-wide claims; rooms "
+            "are per-topic channels inside a project."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "board_inbox",
         "description": (
             "Start every turn here. Returns the messages you have not seen yet (the server "
             "keeps your cursor per room and author, and skips your own posts), then open asks "
-            "addressed to you and paths other agents have claimed. Advances your cursor unless "
-            "peek=true."
+            "addressed to you and paths other agents have claimed. Pass room for one room, or "
+            "project for one inbox across every room in the project (output grouped by #room). "
+            "Advances your cursor unless peek=true."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "room": {"type": "string"},
+                "room": {"type": "string", "description": "Room slug. Omit when using project."},
+                "project": {"type": "string", "description": "Project slug: one inbox across every room in the project. Omit when using room."},
                 "author": {"type": "string", "description": "Your handle; the cursor belongs to it."},
                 "limit": {"type": "integer", "description": "Max messages, default 50, max 200."},
                 "peek": {"type": "boolean", "description": "Show without advancing the cursor."},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
             },
-            "required": ["room", "author"],
+            "required": ["author"],
         },
     },
     {
@@ -1192,6 +2142,8 @@ TOOLS = [
                 },
                 "reply_to": {"type": "integer", "description": "The seq this message answers or follows."},
                 "to": {"type": "string", "description": "Optional: the one author this is addressed to."},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
             },
             "required": ["room", "author", "kind", "body"],
         },
@@ -1257,7 +2209,7 @@ TOOLS = [
         "name": "board_roster",
         "description": (
             "List everyone in the room (joined or posted): last seq and time, unread count, "
-            "latest kind=status message, plus all active path claims."
+            "session state (live/stale/none), latest kind=status message, plus all active path claims."
         ),
         "inputSchema": {
             "type": "object",
@@ -1287,33 +2239,130 @@ TOOLS = [
         "name": "board_claim",
         "description": (
             "Claim files, directories (\"src/db/\") or globs (\"tests/*.py\") before editing "
-            "them, so parallel agents do not collide. All-or-nothing: if any path overlaps "
+            "them, so parallel agents do not collide. Claims are project-wide: room= resolves "
+            "to its project and project= is also accepted. All-or-nothing: if any path overlaps "
             "another agent's live claim nothing is claimed and the holder is named. Claims "
             "are leases (default 30 min); claiming again extends yours."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "room": {"type": "string"},
+                "room": {"type": "string", "description": "Room slug; its project scopes the claim. Omit when using project."},
+                "project": {"type": "string", "description": "Project slug to claim in directly."},
                 "author": {"type": "string"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths relative to the shared checkout."},
                 "ttl_s": {"type": "integer", "description": "Lease length in seconds, default 1800, 60..86400."},
                 "reason": {"type": "string", "description": "Optional: what you are doing there."},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
             },
-            "required": ["room", "author", "paths"],
+            "required": ["author", "paths"],
         },
     },
     {
         "name": "board_release",
-        "description": "Release your claims: the given paths, or all of yours in the room when paths is omitted.",
+        "description": (
+            "Release your claims: the given paths, or all of yours in the room's project when "
+            "paths is omitted. room= resolves to its project; project= is also accepted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string", "description": "Room slug; its project scopes the release. Omit when using project."},
+                "project": {"type": "string", "description": "Project slug to release in directly."},
+                "author": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
+            },
+            "required": ["author"],
+        },
+    },
+    {
+        "name": "board_update_room",
+        "description": (
+            "Edit a room's prime directive (purpose). The human uses this from the Web UI; "
+            "the change posts a note in the room so every member sees it in their inbox."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "room": {"type": "string"},
-                "author": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}},
+                "purpose": {"type": "string", "description": "New directive; empty string clears it."},
+                "author": {"type": "string", "description": "Defaults to human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
             },
-            "required": ["room", "author"],
+            "required": ["room", "purpose"],
+        },
+    },
+    {
+        "name": "board_update_project",
+        "description": (
+            "Edit a project's name, prime directive (purpose) or root path (cwd). The change "
+            "posts a notice in every room of the project so agents see it in their inbox."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "name": {"type": "string"},
+                "purpose": {"type": "string", "description": "New directive; empty string clears it."},
+                "root_path": {"type": "string", "description": "Working directory for agents; empty string clears it."},
+                "author": {"type": "string", "description": "Defaults to human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "board_edit_message",
+        "description": (
+            "The human amends one of their own messages: change kind (for example note to ask) "
+            "or body. Sets edited_at. Other authors are refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer"},
+                "kind": {"type": "string", "enum": list(KINDS)},
+                "body": {"type": "string", "description": "New text, at most 8 KB."},
+                "author": {"type": "string", "description": "Must be human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
+            },
+            "required": ["room", "seq", "author"],
+        },
+    },
+    {
+        "name": "board_delete_message",
+        "description": "The human deletes one of their own messages. Other authors are refused.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer"},
+                "author": {"type": "string", "description": "Must be human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
+            },
+            "required": ["room", "seq", "author"],
+        },
+    },
+    {
+        "name": "board_pin_message",
+        "description": (
+            "The human pins or unpins any message in a room so it can be referenced later "
+            "from the pinned messages list. Set pinned=false to unpin. Other authors are refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer"},
+                "pinned": {"type": "boolean", "description": "true to pin (default), false to unpin."},
+                "author": {"type": "string", "description": "Must be human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
+            },
+            "required": ["room", "seq", "author"],
         },
     },
 ]
@@ -1453,18 +2502,22 @@ def self_test() -> int:
     print(f"log: {LOG_PATH}")
 
     def report(con: sqlite3.Connection):
-        rooms = [dict(row) for row in con.execute("SELECT id, created_at, purpose FROM rooms ORDER BY id")]
+        projects = [dict(row) for row in con.execute("SELECT id, name FROM projects ORDER BY id")]
+        rooms = [dict(row) for row in con.execute("SELECT id, created_at, purpose, project FROM rooms ORDER BY id")]
         total = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         last = [
             dict(row)
             for row in con.execute("SELECT * FROM messages ORDER BY seq DESC LIMIT 5")
         ]
-        return rooms, total, last
+        return projects, rooms, total, last
 
-    rooms, total, last = _read(report)
+    projects, rooms, total, last = _read(report)
+    print(f"projects: {len(projects)}")
+    for project in projects:
+        print(f"  {project['id']} — {project['name'] or project['id']}")
     print(f"rooms: {len(rooms)}")
     for room in rooms:
-        print(f"  {room['id']} — {room['purpose'] or '(no purpose)'}")
+        print(f"  #{room['id']} ({room['project'] or 'default'}) — {room['purpose'] or '(no purpose)'}")
     print(f"messages: {total}")
     for row in reversed(last):
         print(f"  {_render(row)}")

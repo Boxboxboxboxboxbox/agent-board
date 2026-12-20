@@ -18,10 +18,13 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import mimetypes
 import os
+import re
 import sys
 import threading
 import traceback
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +35,8 @@ WEB_DIR = HERE / "webui"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
+MAX_UPLOAD = 8 * 1024 * 1024
+UPLOAD_DIRNAME = "uploads"
 HUMAN_AUTHOR = "human"
 
 STATIC_FILES = {
@@ -133,6 +138,7 @@ def _json_meta(board, port: int) -> dict:
         "server": str(HERE / "server.py"),
         "install": str(HERE / "install.py"),
         "client": str(HERE / "client" / "board.py"),
+        "idle": str(HERE / "client" / "idle.py"),
         "webui": str(HERE / "webui.py"),
         "board_url": board_url(port=port),
     }
@@ -142,7 +148,7 @@ def _json_meta(board, port: int) -> dict:
 
 
 class BoardHandler(BaseHTTPRequestHandler):
-    server_version = "agent-board-web/1.1"
+    server_version = "agent-board-web/1.2"
     protocol_version = "HTTP/1.0"
 
     @property
@@ -211,6 +217,29 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed")
 
     def _serve_static(self, path: str):
+        if path.startswith("/uploads/"):
+            name = unquote(path[len("/uploads/"):])
+            if not name or "/" in name or "\\" in name or name.startswith("."):
+                self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
+                return
+            target = self.board.HOME / UPLOAD_DIRNAME / name
+            try:
+                body = target.read_bytes()
+            except OSError:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "file not found")
+                return
+            content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            self._send_bytes(
+                HTTPStatus.OK,
+                body,
+                content_type,
+                {
+                    "Cache-Control": "public, max-age=3600",
+                    "X-Frame-Options": "DENY",
+                    "Content-Disposition": f'inline; filename="{name}"',
+                },
+            )
+            return
         entry = STATIC_FILES.get(path)
         if entry is None:
             self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
@@ -243,12 +272,15 @@ class BoardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle("POST")
 
+    def do_PATCH(self):
+        self._handle("PATCH")
+
     def do_DELETE(self):
         self._handle("DELETE")
 
     def do_OPTIONS(self):
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Allow", "GET, HEAD, POST, DELETE")
+        self.send_header("Allow", "GET, HEAD, POST, PATCH, DELETE")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -285,6 +317,63 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         return {"ok": True, "text": text, "data": payload}
 
+    def _handle_upload(self, raw_room: str, qs: dict):
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+
+        def room_exists(con):
+            return con.execute("SELECT 1 FROM rooms WHERE id = ?", (room,)).fetchone() is not None
+
+        if not board._read(room_exists):
+            raise ApiError(HTTPStatus.NOT_FOUND, f"room {room} does not exist")
+        raw_name = _first(qs, "name") or "file"
+        base = Path(raw_name.replace("\\", "/")).name.strip() or "file"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip(".-")[:80] or "file"
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not content_type or content_type == "application/octet-stream":
+            content_type = mimetypes.guess_type(safe)[0] or "application/octet-stream"
+        length_raw = self.headers.get("Content-Length")
+        try:
+            length = int(length_raw or 0)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+        if length < 0:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+        if length > MAX_UPLOAD:
+            raise ApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"file is over the {MAX_UPLOAD // (1024 * 1024)} MB upload limit",
+            )
+        data = self.rfile.read(length) if length else b""
+        stored = f"{uuid.uuid4().hex[:12]}-{safe}"
+        target = board.HOME / UPLOAD_DIRNAME
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / stored).write_bytes(data)
+        except OSError as exc:
+            raise ApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"could not save the upload: {exc}"
+            ) from None
+        kind = "image" if content_type.startswith("image/") else "file"
+        self._send_json(
+            HTTPStatus.CREATED,
+            {
+                "ok": True,
+                "text": f"uploaded {base} ({len(data)} bytes)",
+                "data": {
+                    "id": stored,
+                    "name": base[:200],
+                    "kind": kind,
+                    "size": len(data),
+                    "mime": content_type,
+                    "url": f"/uploads/{stored}",
+                },
+            },
+        )
+
     def _delete_room(self, raw_room: str) -> dict:
         board = self.board
         try:
@@ -303,15 +392,73 @@ class BoardHandler(BaseHTTPRequestHandler):
                 "members": con.execute(
                     "SELECT COUNT(*) FROM members WHERE room = ?", (room,)
                 ).fetchone()[0],
-                "claims": con.execute(
-                    "SELECT COUNT(*) FROM claims WHERE room = ?", (room,)
-                ).fetchone()[0],
+                # claims are project-wide leases now; deleting one room keeps them
+                "claims": 0,
             }
-            con.execute("DELETE FROM claims WHERE room = ?", (room,))
             con.execute("DELETE FROM members WHERE room = ?", (room,))
             con.execute("DELETE FROM messages WHERE room = ?", (room,))
             con.execute("DELETE FROM rooms WHERE id = ?", (room,))
             return {"room": room, "deleted": deleted}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
+    def _delete_project(self, raw_project: str) -> dict:
+        board = self.board
+        try:
+            project = board._normalise_project(raw_project)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        if project == "default":
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "the default project cannot be deleted; delete its rooms instead",
+            )
+
+        def work(con):
+            row = con.execute("SELECT id FROM projects WHERE id = ?", (project,)).fetchone()
+            if row is None:
+                raise board.BoardError(f"project {project} does not exist")
+            room_ids = [
+                item["id"]
+                for item in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
+            ]
+            deleted = {
+                "rooms": len(room_ids),
+                "messages": con.execute(
+                    "SELECT COUNT(*) FROM messages WHERE room IN "
+                    "(SELECT id FROM rooms WHERE project = ?)",
+                    (project,),
+                ).fetchone()[0],
+                "members": con.execute(
+                    "SELECT COUNT(*) FROM members WHERE room IN "
+                    "(SELECT id FROM rooms WHERE project = ?)",
+                    (project,),
+                ).fetchone()[0],
+                "claims": con.execute(
+                    "SELECT COUNT(*) FROM claims WHERE project = ?", (project,)
+                ).fetchone()[0],
+            }
+            con.execute(
+                "DELETE FROM messages WHERE room IN (SELECT id FROM rooms WHERE project = ?)",
+                (project,),
+            )
+            con.execute(
+                "DELETE FROM members WHERE room IN (SELECT id FROM rooms WHERE project = ?)",
+                (project,),
+            )
+            con.execute("DELETE FROM rooms WHERE project = ?", (project,))
+            con.execute("DELETE FROM claims WHERE project = ?", (project,))
+            con.execute("DELETE FROM projects WHERE id = ?", (project,))
+            return {"project": project, "deleted": deleted}
 
         try:
             return board._write(work)
@@ -329,7 +476,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         parts = [unquote(part) for part in path.split("/") if part]
         qs = parse_qs(parsed.query, keep_blank_values=True)
 
-        if method in ("POST", "DELETE"):
+        if method in ("POST", "PATCH", "DELETE"):
             self._check_origin()
 
         if parts == ["api", "health"]:
@@ -356,6 +503,44 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._build_state(qs))
             return
 
+        if parts == ["api", "projects"]:
+            if method == "GET":
+                state = self._build_state({})
+                self._send_json(HTTPStatus.OK, {"ok": True, "projects": state["projects"]})
+                return
+            if method == "POST":
+                body = self._read_json()
+                args = {key: body[key] for key in ("id", "name", "purpose", "root_path") if key in body}
+                self._send_json(HTTPStatus.CREATED, self._tool("create_project", args))
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "projects":
+            if method == "PATCH":
+                body = self._read_json()
+                args = {"project": parts[2], "author": body.get("author") or HUMAN_AUTHOR}
+                for key in ("name", "purpose", "root_path", "session"):
+                    if key in body and body[key] is not None:
+                        args[key] = body[key]
+                self._send_json(HTTPStatus.OK, self._tool("board_update_project", args))
+                return
+            if method == "DELETE":
+                data = self._delete_project(parts[2])
+                deleted = data["deleted"]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "text": (
+                            f"project {data['project']} deleted "
+                            f"({deleted['rooms']} rooms, {deleted['messages']} messages removed)"
+                        ),
+                        "data": data,
+                    },
+                )
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
         if parts == ["api", "rooms"]:
             if method == "GET":
                 self._send_json(HTTPStatus.OK, {"ok": True, "rooms": self._build_state({})["rooms"]})
@@ -363,21 +548,28 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method == "POST":
                 body = self._read_json()
                 author = body.get("author") or HUMAN_AUTHOR
-                self._send_json(
-                    HTTPStatus.CREATED,
-                    self._tool(
-                        "board_join",
-                        {
-                            "room": body.get("room"),
-                            "author": author,
-                            "purpose": body.get("purpose"),
-                        },
-                    ),
-                )
+                args = {
+                    "room": body.get("room"),
+                    "author": author,
+                    "purpose": body.get("purpose"),
+                }
+                for key in ("project", "session", "takeover"):
+                    if body.get(key) is not None:
+                        args[key] = body.get(key)
+                self._send_json(HTTPStatus.CREATED, self._tool("board_join", args))
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "rooms":
+            if method == "PATCH":
+                body = self._read_json()
+                args = {"room": parts[2], "author": body.get("author") or HUMAN_AUTHOR}
+                if "purpose" in body:
+                    args["purpose"] = body["purpose"]
+                if body.get("session") is not None:
+                    args["session"] = body["session"]
+                self._send_json(HTTPStatus.OK, self._tool("board_update_room", args))
+                return
             if method == "DELETE":
                 data = self._delete_room(parts[2])
                 self._send_json(
@@ -394,10 +586,49 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
+        if len(parts) == 5 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "messages":
+            if method not in ("PATCH", "DELETE"):
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            room, raw_seq = parts[2], parts[4]
+            body = self._read_json()
+            args = {"room": room, "seq": raw_seq, "author": body.get("author") or HUMAN_AUTHOR}
+            for key in ("kind", "body", "session"):
+                if key in body and body[key] is not None:
+                    args[key] = body[key]
+            if method == "PATCH":
+                self._send_json(HTTPStatus.OK, self._tool("board_edit_message", args))
+            else:
+                self._send_json(HTTPStatus.OK, self._tool("board_delete_message", args))
+            return
+
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "messages"
+            and parts[5] == "pin"
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            room, raw_seq = parts[2], parts[4]
+            body = self._read_json()
+            args = {"room": room, "seq": raw_seq, "author": body.get("author") or HUMAN_AUTHOR}
+            for key in ("pinned", "session"):
+                if key in body and body[key] is not None:
+                    args[key] = body[key]
+            self._send_json(HTTPStatus.OK, self._tool("board_pin_message", args))
+            return
+
         if len(parts) != 4 or parts[0] != "api" or parts[1] != "rooms":
             raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
 
         room, action = parts[2], parts[3]
+
+        if action == "upload":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            self._handle_upload(room, qs)
+            return
 
         if action == "messages":
             if method == "GET":
@@ -417,7 +648,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method == "POST":
                 body = self._read_json()
                 args = {"room": room}
-                for key in ("author", "kind", "body", "refs", "reply_to", "to"):
+                for key in ("author", "kind", "body", "refs", "reply_to", "to", "session", "takeover"):
                     if key in body:
                         args[key] = body[key]
                 self._send_json(HTTPStatus.CREATED, self._tool("board_post", args))
@@ -439,12 +670,15 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if action == "join":
             args = {"room": room, "author": body.get("author"), "purpose": body.get("purpose")}
+            for key in ("project", "session", "takeover"):
+                if key in body:
+                    args[key] = body[key]
             self._send_json(HTTPStatus.CREATED, self._tool("board_join", args))
             return
 
         if action == "inbox":
             args = {"room": room, "author": body.get("author")}
-            for key in ("limit", "peek"):
+            for key in ("limit", "peek", "project", "session", "takeover"):
                 if key in body:
                     args[key] = body[key]
             self._send_json(HTTPStatus.OK, self._tool("board_inbox", args))
@@ -452,7 +686,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if action == "claim":
             args = {"room": room, "author": body.get("author"), "paths": body.get("paths")}
-            for key in ("ttl_s", "reason"):
+            for key in ("ttl_s", "reason", "project", "session", "takeover"):
                 if key in body:
                     args[key] = body[key]
             self._send_json(HTTPStatus.OK, self._tool("board_claim", args))
@@ -460,8 +694,9 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if action == "release":
             args = {"room": room, "author": body.get("author")}
-            if "paths" in body:
-                args["paths"] = body["paths"]
+            for key in ("paths", "project", "session", "takeover"):
+                if key in body:
+                    args[key] = body[key]
             self._send_json(HTTPStatus.OK, self._tool("board_release", args))
             return
 
@@ -487,9 +722,16 @@ class BoardHandler(BaseHTTPRequestHandler):
         now = board._now_iso()
 
         def read(con):
+            project_rows = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT id, name, purpose, root_path, created_at FROM projects "
+                    "ORDER BY created_at ASC, id ASC"
+                )
+            ]
             room_rows = con.execute(
                 """
-                SELECT r.id, r.created_at, r.purpose,
+                SELECT r.id, r.project, r.created_at, r.purpose,
                        COUNT(m.seq) AS messages,
                        COALESCE(MAX(m.seq), 0) AS last_seq,
                        MAX(m.created_at) AS last_activity,
@@ -515,25 +757,67 @@ class BoardHandler(BaseHTTPRequestHandler):
                 )
             }
             claim_counts = {
-                row["room"]: row["n"]
+                row["project"]: row["n"]
                 for row in con.execute(
-                    "SELECT room, COUNT(*) AS n FROM claims WHERE expires_at > ? GROUP BY room",
+                    "SELECT project, COUNT(*) AS n FROM claims WHERE expires_at > ? GROUP BY project",
                     (now,),
                 )
             }
+            human_cursors = {
+                row["room"]: row["cursor"]
+                for row in con.execute(
+                    "SELECT room, cursor FROM members WHERE author = ?", (HUMAN_AUTHOR,)
+                )
+            }
+
+            def human_unread(room_id: str) -> int:
+                return con.execute(
+                    "SELECT COUNT(*) FROM messages WHERE room = ? AND seq > ? AND author != ?",
+                    (room_id, human_cursors.get(room_id, 0), HUMAN_AUTHOR),
+                ).fetchone()[0]
+
             rooms = []
             for row in room_rows:
                 item = dict(row)
+                item["project"] = item.get("project") or "default"
                 item["open_asks"] = open_counts.get(item["id"], 0)
-                item["claims"] = claim_counts.get(item["id"], 0)
+                item["claims"] = claim_counts.get(item["project"], 0)
+                item["unread"] = human_unread(item["id"])
                 rooms.append(item)
+
+            projects = []
+            known = set()
+            for row in project_rows:
+                project = dict(row)
+                known.add(project["id"])
+                project["rooms"] = [room for room in rooms if room["project"] == project["id"]]
+                project["claim_count"] = claim_counts.get(project["id"], 0)
+                project["open_asks"] = sum(room["open_asks"] for room in project["rooms"])
+                projects.append(project)
+            for room in rooms:
+                if room["project"] in known:
+                    continue
+                known.add(room["project"])
+                group = [item for item in rooms if item["project"] == room["project"]]
+                projects.append(
+                    {
+                        "id": room["project"],
+                        "name": room["project"],
+                        "purpose": None,
+                        "root_path": None,
+                        "created_at": room["created_at"],
+                        "rooms": group,
+                        "claim_count": claim_counts.get(room["project"], 0),
+                        "open_asks": sum(item["open_asks"] for item in group),
+                    }
+                )
 
             selected = None
             if rooms:
                 selected = requested if requested and any(item["id"] == requested for item in rooms) else rooms[0]["id"]
 
             if not selected:
-                return rooms, None, None, [], 0, {}, []
+                return projects, rooms, None, None, [], 0, {}, [], 0, 0
 
             room_row = next(item for item in rooms if item["id"] == selected)
             message_rows = [
@@ -544,6 +828,14 @@ class BoardHandler(BaseHTTPRequestHandler):
                 )
             ]
             message_rows.reverse()
+            pin_rows = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT * FROM messages WHERE room = ? AND pinned_at IS NOT NULL "
+                    "ORDER BY pinned_at DESC, seq DESC",
+                    (selected,),
+                )
+            ]
             total_messages = con.execute(
                 "SELECT COUNT(*) FROM messages WHERE room = ?", (selected,)
             ).fetchone()[0]
@@ -557,15 +849,39 @@ class BoardHandler(BaseHTTPRequestHandler):
             claims = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT * FROM claims WHERE room = ? AND expires_at > ? ORDER BY path",
-                    (selected, now),
+                    "SELECT * FROM claims WHERE project = ? AND expires_at > ? ORDER BY path",
+                    (room_row["project"], now),
                 )
             ]
-            return rooms, selected, room_row, message_rows, total_messages, kind_counts, claims
+            human_cursor = human_cursors.get(selected, 0)
+            unread_count = human_unread(selected)
+            return (
+                projects,
+                rooms,
+                selected,
+                room_row,
+                message_rows,
+                pin_rows,
+                total_messages,
+                kind_counts,
+                claims,
+                human_cursor,
+                unread_count,
+            )
 
-        rooms, selected, room_row, message_rows, total_messages, kind_counts, claims = (
-            board._read(read) or ([], None, None, [], 0, {}, [])
-        )
+        (
+            projects,
+            rooms,
+            selected,
+            room_row,
+            message_rows,
+            pin_rows,
+            total_messages,
+            kind_counts,
+            claims,
+            human_cursor,
+            unread_count,
+        ) = board._read(read) or ([], [], None, None, [], [], 0, {}, [], 0, 0)
 
         port = self.server.server_address[1]
         state = {
@@ -574,9 +890,10 @@ class BoardHandler(BaseHTTPRequestHandler):
             "now": board._now_iso(),
             "url": board_url(port=port),
             "meta": _json_meta(board, port),
+            "projects": projects,
             "rooms": rooms,
             "room": None,
-            "stats": {"messages": 0, "agents": 0, "open_asks": 0, "claims": 0, "shown_messages": 0},
+            "stats": {"messages": 0, "agents": 0, "open_asks": 0, "claims": 0, "shown_messages": 0, "unread": 0, "pins": 0},
         }
 
         if selected and room_row is not None:
@@ -586,12 +903,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             asks = asks_payload["asks"]
             state["room"] = {
                 "id": selected,
+                "project": room_row["project"],
                 "purpose": room_row["purpose"],
                 "created_at": room_row["created_at"],
                 "last_activity": room_row["last_activity"],
                 "last_seq": room_row["last_seq"],
                 "total_messages": total_messages,
+                "human_cursor": human_cursor,
+                "unread": unread_count,
                 "messages": [board._message_payload(row) for row in message_rows],
+                "pins": [board._message_payload(row) for row in pin_rows],
                 "kind_counts": kind_counts,
                 "roster": roster,
                 "claims": [board._claim_payload(row) for row in claims],
@@ -603,6 +924,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 "open_asks": len(asks),
                 "claims": len(claims),
                 "shown_messages": len(message_rows),
+                "unread": unread_count,
+                "pins": len(pin_rows),
             }
         return state
 

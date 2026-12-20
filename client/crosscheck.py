@@ -53,6 +53,7 @@ def env_for(tmp):
     env = os.environ.copy()
     env["AGENT_BOARD_DB"] = os.path.join(tmp, "board.db")
     env["AGENT_BOARD_HOME"] = tmp
+    env["AGENT_BOARD_SESSION"] = "crosscheck"
     return env
 
 
@@ -93,6 +94,7 @@ def insert_row(env, room, author, kind, body, refs, created_at):
 
 class Server:
     def __init__(self, path, env):
+        self.session = env.get("AGENT_BOARD_SESSION") or None
         self.p = subprocess.Popen(
             [PY, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, env=env,
@@ -138,6 +140,8 @@ class Server:
                 return reply["result"]
 
     def call(self, name, **args):
+        if self.session and "author" in args and "session" not in args:
+            args["session"] = self.session
         result = self.rpc("tools/call", {"name": name, "arguments": args})
         text = result["content"][0]["text"] if result.get("content") else ""
         return text, bool(result.get("isError"))
@@ -233,9 +237,11 @@ def main(argv):
         print("  foreign keys:", [tuple(r) for r in dbq(env, "pragma foreign_key_list(messages)")])
         print("  indexes:", [r["name"] for r in dbq(env, "pragma index_list(messages)")])
         print("  journal:", dbq(env, "pragma journal_mode")[0][0])
-        check("columns match the spec, in order (1.1 appends to_author)",
-              [c["name"] for c in cols] ==
-              ["seq", "room", "author", "kind", "body", "refs", "reply_to", "created_at", "to_author"])
+        core_columns = ["seq", "room", "author", "kind", "body", "refs", "reply_to", "created_at", "to_author"]
+        column_names = [c["name"] for c in cols]
+        check("columns match the spec, in order (1.1 appends to_author, 1.2 appends edited_at, then pinned_at)",
+              column_names[: len(core_columns)] == core_columns
+              and set(column_names[len(core_columns):]) <= {"edited_at", "pinned_at"})
         check("room FK present", any(True for _ in dbq(env, "pragma foreign_key_list(messages)")))
         check("index messages_room_seq present",
               any(r["name"] == "messages_room_seq" for r in dbq(env, "pragma index_list(messages)")))

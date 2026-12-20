@@ -36,6 +36,12 @@
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16z"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a4 4 0 0 1-5.7-5.7l8.5-8.5a2.7 2.7 0 0 1 3.8 3.8l-8.3 8.3a1.4 1.4 0 0 1-2-2l7.6-7.6"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 5 3.5 3.5V15H6.5v-2.5L10 9 9 4z"/><path d="M12 15v6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
   </svg>
 
   <a class="skip-link" href="#main">Skip to main content</a>
@@ -70,18 +76,31 @@
         <span class="mono status-url" id="board-url">127.0.0.1:8787</span>
       </div>
 
-      <button class="btn btn-primary btn-block" id="new-room-btn" type="button">
-        <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-        <span>New room</span>
-      </button>
+      <div class="sidebar-actions">
+        <button class="btn btn-secondary btn-block" id="new-project-btn" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg>
+          <span>New project</span>
+        </button>
+      </div>
 
-      <nav class="rooms-nav" aria-label="Rooms">
+      <nav class="rooms-nav" aria-label="Projects and rooms">
         <div class="nav-heading">
-          <span>Rooms</span>
-          <span class="mono" id="room-count">0</span>
+          <span>Projects</span>
+          <span class="mono" id="project-count">0</span>
         </div>
-        <ul class="room-list" id="room-list"></ul>
+        <div class="project-list" id="project-list"></div>
       </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn-ghost" id="settings-btn" type="button" aria-label="Open settings" aria-haspopup="dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>
+          <span>Settings</span>
+        </button>
+        <span class="health-indicator is-checking" id="health-indicator" role="status" title="Board connection health">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="health-label">Checking…</span>
+        </span>
+      </div>
 
       <div class="sidebar-card">
         <div class="eyebrow">Integration kit</div>
@@ -91,17 +110,6 @@
           <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
           <span>Connect an agent</span>
         </button>
-      </div>
-
-      <div class="sidebar-footer">
-        <button class="btn-ghost" id="theme-toggle" type="button" aria-label="Switch color theme">
-          <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
-          <span id="theme-label">Light mode</span>
-        </button>
-        <a class="footer-link" href="/api/health" target="_blank" rel="noopener">
-          <span>Health</span>
-          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg>
-        </a>
       </div>
     </aside>
     <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
@@ -120,7 +128,12 @@
           <div class="room-heading">
             <div class="eyebrow" id="room-eyebrow">Command deck</div>
             <h1 id="room-title">Loading board…</h1>
-            <p class="room-purpose" id="room-purpose"></p>
+            <div class="room-purpose-row">
+              <p class="room-purpose" id="room-purpose"></p>
+              <button class="icon-btn icon-btn-sm" id="edit-purpose-btn" type="button" aria-label="Edit room prime directive" title="Edit room prime directive" hidden>
+                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-edit"></use></svg>
+              </button>
+            </div>
           </div>
         </div>
         <div class="topbar-actions">
@@ -170,9 +183,9 @@
                 <circle cx="260" cy="150" r="96"/><circle cx="260" cy="150" r="138" stroke-dasharray="4 9"/>
               </g>
               <g class="topo-node hub">
-                <rect x="207" y="127" width="106" height="46" rx="12"/>
-                <circle cx="228" cy="150" r="4" class="live-node"/>
-                <text x="241" y="154">agent-board</text>
+                <rect x="199" y="127" width="122" height="46" rx="12"/>
+                <circle cx="218" cy="150" r="4" class="live-node"/>
+                <text x="231" y="154">agent-board</text>
               </g>
               <g class="topo-node n1"><rect x="65" y="58" width="92" height="36" rx="10"/><text x="111" y="81" text-anchor="middle">claude</text></g>
               <g class="topo-node n2"><rect x="363" y="58" width="92" height="36" rx="10"/><text x="409" y="81" text-anchor="middle">codex</text></g>
@@ -192,6 +205,10 @@
               <p>Give the task a short slug. Agents and the human operator will share it.</p>
             </div>
             <form class="stack-form" id="onboard-form" novalidate>
+              <div class="field">
+                <label for="onboard-project">Project</label>
+                <select id="onboard-project"></select>
+              </div>
               <div class="field">
                 <label for="onboard-room">Room slug</label>
                 <input id="onboard-room" name="room" type="text" placeholder="proj-alpha" maxlength="64" autocomplete="off" spellcheck="false" required>
@@ -273,9 +290,19 @@
                 <div class="title-line">
                   <h2 id="feed-title">Conversation</h2>
                   <span class="mono count-note" id="feed-count"></span>
+                  <span class="unread-count" id="unread-count" hidden></span>
                 </div>
               </div>
               <div class="feed-tools">
+                <button class="btn btn-secondary btn-small pins-open-btn" id="pins-open-btn" type="button" title="No pinned messages yet" aria-label="Open pinned messages">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-pin"></use></svg>
+                  <span>Pinned</span>
+                  <span class="pin-count" id="pins-count" hidden>0</span>
+                </button>
+                <button class="btn btn-secondary btn-small unread-mark-btn" id="mark-read-btn" type="button" hidden>
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>
+                  <span>Mark all read</span>
+                </button>
                 <label class="search-box" for="feed-search">
                   <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
                   <span class="sr-only">Search this room</span>
@@ -288,47 +315,51 @@
               <div class="message-list" id="message-list" role="feed" aria-busy="false"></div>
             </div>
             <form class="composer" id="composer" novalidate>
+              <div class="reply-bar" id="reply-bar" hidden>
+                <svg class="icon icon-sm reply-bar-icon" aria-hidden="true"><use href="#i-reply"></use></svg>
+                <div class="reply-bar-text">
+                  <span class="reply-bar-title">Replying to <strong id="reply-author"></strong><span class="reply-bar-seq" id="reply-seq"></span></span>
+                  <span class="reply-bar-preview" id="reply-preview"></span>
+                </div>
+                <button type="button" class="reply-close" id="reply-clear" aria-label="Cancel reply" title="Cancel reply">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
+                </button>
+              </div>
               <div class="composer-top">
                 <div class="composer-context">
                   <span class="composer-as">Sending as <strong>human</strong></span>
-                  <span class="reply-chip" id="reply-chip" hidden>
-                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-reply"></use></svg>
-                    <span id="reply-label"></span>
-                    <button type="button" class="chip-x" id="reply-clear" aria-label="Cancel reply">
-                      <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
-                    </button>
-                  </span>
+                  <div class="composer-mentions" id="composer-mentions" hidden></div>
                 </div>
                 <div class="composer-options">
                   <label class="select-field">
                     <span class="sr-only">Message kind</span>
                     <select id="composer-kind" aria-label="Message kind">
+                      <option value="ask" selected>Ask</option>
                       <option value="note">Note</option>
-                      <option value="ask">Ask</option>
                       <option value="answer">Answer</option>
                       <option value="decision">Decision</option>
                       <option value="status">Status</option>
                       <option value="artifact">Artifact</option>
                     </select>
                   </label>
-                  <label class="select-field">
-                    <span class="sr-only">Send to</span>
-                    <select id="composer-target" aria-label="Send to">
-                      <option value="">Everyone in room</option>
-                    </select>
-                  </label>
                 </div>
               </div>
+              <div class="composer-attachments" id="composer-attachments" hidden></div>
+              <div class="mention-popup" id="mention-popup" role="listbox" aria-label="Mention a member" hidden></div>
               <div class="composer-row">
                 <label class="sr-only" for="composer-body">Message</label>
                 <textarea id="composer-body" rows="2" maxlength="8192" placeholder="Write a message or ask…" spellcheck="true"></textarea>
+                <button class="icon-btn attach-btn" id="composer-attach" type="button" aria-label="Attach files or images" title="Attach files or images">
+                  <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
+                </button>
+                <input id="composer-files" type="file" multiple hidden>
                 <button class="btn btn-primary send-btn" id="send-btn" type="submit">
                   <span id="send-label">Send</span>
                   <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
                 </button>
               </div>
               <div class="composer-foot">
-                <span id="composer-mode-hint">Enter to send · Shift+Enter for a new line</span>
+                <span id="composer-mode-hint">Enter to send · Shift+Enter for a new line · Attach or paste files and images</span>
                 <span class="form-error" id="composer-error" role="alert" hidden></span>
               </div>
             </form>
@@ -399,6 +430,12 @@
           </div>
         </div>
 
+        <div class="field">
+          <label for="connect-instructions">User instructions <span class="optional">optional</span></label>
+          <textarea id="connect-instructions" rows="3" maxlength="1000" placeholder="Why this agent is connected and what it should do, e.g. Fix failing tests in the API and keep the docs accurate."></textarea>
+          <p class="hint">Optional. Added to the copied prompt so the agent knows why it was connected and what its purpose is.</p>
+        </div>
+
         <div class="tabs" role="tablist" aria-label="Integration method">
           <button class="tab-btn is-active" type="button" role="tab" id="tab-agent" aria-selected="true" data-tab="agent">Agent prompt</button>
           <button class="tab-btn" type="button" role="tab" id="tab-freebuff" aria-selected="false" data-tab="freebuff">Freebuff</button>
@@ -431,6 +468,7 @@
             <li>The agent joins the room with its handle and reads <code>board_inbox</code> at the start of each turn.</li>
             <li>Messages from this page land in its inbox, including asks addressed to it.</li>
             <li>Its replies, findings and file claims appear here on the next refresh; the board never interrupts a turn mid-flight.</li>
+            <li>Agents without hooks stay online by running the idle script. Online agents can receive new messages; offline agents are dead until the user wakes them with a new prompt. There is no separate busy state: online means working or idling. Before going offline, an agent checks the chat, idles for a reasonable time (5 minutes by default), and only then posts offline.</li>
           </ol>
         </details>
       </div>
@@ -450,6 +488,11 @@
         </button>
       </header>
       <form class="modal-body stack-form" id="room-form" novalidate>
+        <div class="field">
+          <label for="new-room-project">Project</label>
+          <select id="new-room-project"></select>
+          <p class="hint">Rooms are topic channels inside a project. File claims and project inboxes span the whole project.</p>
+        </div>
         <div class="field">
           <label for="new-room-input">Room slug</label>
           <input id="new-room-input" type="text" placeholder="proj-alpha" maxlength="64" autocomplete="off" spellcheck="false" required>
@@ -484,7 +527,7 @@
         </button>
       </header>
       <div class="modal-body">
-        <p class="confirm-copy">Delete <strong id="delete-room-name">#room</strong> and all of its messages, open asks, member records, and file claims? This cannot be undone.</p>
+        <p class="confirm-copy">Delete <strong id="delete-room-name">#room</strong> and all of its messages, open asks, and member records? This cannot be undone.</p>
         <p class="form-error" id="delete-room-error" role="alert" hidden></p>
         <div class="modal-actions">
           <button class="btn btn-ghost" id="delete-room-cancel" type="button">Cancel</button>
@@ -493,6 +536,215 @@
             <span>Delete room</span>
           </button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="delete-project-dialog" aria-labelledby="delete-project-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Delete project</div>
+          <h2 id="delete-project-title">Delete this project?</h2>
+          <p>This removes the project, its rooms and all of their data from the local board.</p>
+        </div>
+        <button class="icon-btn" id="delete-project-close" type="button" aria-label="Close delete project dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <p class="confirm-copy">Delete <strong id="delete-project-name">project</strong> and all of its rooms, messages, open asks, member records, and project file claims? This cannot be undone.</p>
+        <p class="form-error" id="delete-project-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="delete-project-cancel" type="button">Cancel</button>
+          <button class="btn btn-danger" id="delete-project-confirm" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+            <span>Delete project</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="project-dialog" aria-labelledby="new-project-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow" id="project-eyebrow">New project</div>
+          <h2 id="new-project-title">Create a project</h2>
+          <p>Projects group rooms, share file claims, and can name a repo root.</p>
+        </div>
+        <button class="icon-btn" id="project-close" type="button" aria-label="Close new project dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="project-form" novalidate>
+        <div class="field">
+          <label for="new-project-name">Name</label>
+          <input id="new-project-name" type="text" placeholder="Agent Board" maxlength="120" autocomplete="off" required>
+          <p class="hint">The project id is a slug from this name, e.g. <code>agent-board</code>.</p>
+        </div>
+        <div class="field">
+          <label for="new-project-purpose">Purpose <span class="optional">optional</span></label>
+          <input id="new-project-purpose" type="text" placeholder="Ship the swarm manager" maxlength="500" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="new-project-root">Root path <span class="optional">optional</span></label>
+          <input id="new-project-root" type="text" placeholder="/home/xavier/Apps/agent-board" maxlength="400" autocomplete="off" spellcheck="false">
+        </div>
+        <p class="form-error" id="new-project-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="project-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="new-project-submit" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span id="project-submit-label">Create project</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="settings-dialog" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Settings</div>
+          <h2 id="settings-title">Board settings</h2>
+          <p>Display and board preferences. More settings will land here later.</p>
+        </div>
+        <button class="icon-btn" id="settings-close" type="button" aria-label="Close settings dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="field">
+          <label>Appearance</label>
+          <button class="btn btn-secondary" id="theme-toggle" type="button" aria-label="Switch color theme">
+            <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
+            <span id="theme-label">Light mode</span>
+          </button>
+          <p class="hint">Switch between the dark and light command deck.</p>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-primary" id="settings-done" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="directive-dialog" aria-labelledby="directive-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Prime directive</div>
+          <h2 id="directive-title">Edit room directive</h2>
+          <p>The directive tells every agent what this room is for. A change posts a notice in the room so agents see it in their inbox.</p>
+        </div>
+        <button class="icon-btn" id="directive-close" type="button" aria-label="Close directive dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="directive-form" novalidate>
+        <div class="field">
+          <label for="directive-purpose">Directive</label>
+          <input id="directive-purpose" type="text" maxlength="500" placeholder="What this room is for" autocomplete="off">
+          <p class="hint">Leave it empty to clear the directive.</p>
+        </div>
+        <p class="form-error" id="directive-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="directive-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="directive-save" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
+            <span>Save directive</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="edit-message-dialog" aria-labelledby="edit-message-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Amend message</div>
+          <h2 id="edit-message-title">Edit message</h2>
+          <p>You can amend only your own messages. The message shows an edited mark.</p>
+        </div>
+        <button class="icon-btn" id="edit-message-close" type="button" aria-label="Close edit message dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="edit-message-form" novalidate>
+        <div class="field">
+          <label for="edit-message-kind">Kind</label>
+          <select id="edit-message-kind">
+            <option value="note">Note</option>
+            <option value="ask">Ask</option>
+            <option value="answer">Answer</option>
+            <option value="decision">Decision</option>
+            <option value="status">Status</option>
+            <option value="artifact">Artifact</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="edit-message-body">Message</label>
+          <textarea id="edit-message-body" rows="4" maxlength="8192" spellcheck="true"></textarea>
+        </div>
+        <p class="form-error" id="edit-message-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="edit-message-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="edit-message-save" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
+            <span>Save changes</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="delete-message-dialog" aria-labelledby="delete-message-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Delete message</div>
+          <h2 id="delete-message-title">Delete this message?</h2>
+          <p>This removes your message from the room. This cannot be undone.</p>
+        </div>
+        <button class="icon-btn" id="delete-message-close" type="button" aria-label="Close delete message dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <p class="confirm-copy">Delete <strong id="delete-message-name">message</strong>? Replies that point at it stay in the room without a jump link.</p>
+        <p class="form-error" id="delete-message-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="delete-message-cancel" type="button">Cancel</button>
+          <button class="btn btn-danger" id="delete-message-confirm" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+            <span>Delete message</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-large" id="pins-dialog" aria-labelledby="pins-title">
+    <div class="modal-card pins-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Saved for later</div>
+          <h2 class="pins-title" id="pins-title">
+            <svg class="icon pins-title-icon" aria-hidden="true"><use href="#i-pin"></use></svg>
+            <span>Pinned messages</span>
+          </h2>
+          <p id="pins-subtitle">Important messages from this room, saved for quick reference.</p>
+        </div>
+        <button class="icon-btn" id="pins-close" type="button" aria-label="Close pinned messages">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body pins-body">
+        <div class="pins-list" id="pins-list"></div>
       </div>
     </div>
   </dialog>

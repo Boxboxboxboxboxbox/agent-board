@@ -17,7 +17,11 @@ Wire it to the hooks of an agent client. Two dialects are built in:
 
 Dialect: --client cursor, or detected from the event's cursor_version field.
 Room: --room, else AGENT_BOARD_ROOM, else "room" in the nearest .agent-board.json
-(searched upward from the event's cwd / first workspace root). No room -> no-op.
+(searched upward from the event's cwd / first workspace root).
+Project: --project, else AGENT_BOARD_PROJECT, else "project" in the nearest
+.agent-board.json. With a room it places the room in that project; with no room
+hooks use one project-wide inbox across every room in the project. No room and
+no project -> no-op.
 Author: --author, else AGENT_BOARD_AUTHOR, else "<client>:<first 8 of the session
 id>", so every chat in the same checkout gets its own stable handle.
 
@@ -31,6 +35,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -38,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402  (the MCP server module: one implementation of the board)
 
 CONFIG_NAME = ".agent-board.json"
+SESSION_STATE_NAME = "hook-sessions.json"
 MAX_FOLLOWUPS = 3
 CLAUDE_EVENTS = {
     "session-start": "SessionStart",
@@ -77,22 +83,79 @@ def event_cwd(event: dict) -> Path:
     return Path(os.getcwd())
 
 
-def resolve(args, event: dict) -> tuple[str | None, str, dict]:
+def resolve(args, event: dict) -> tuple[str | None, str, dict, str | None]:
     config = find_config(event_cwd(event))
     room = args.room or os.environ.get("AGENT_BOARD_ROOM") or config.get("room")
+    project = args.project or os.environ.get("AGENT_BOARD_PROJECT") or config.get("project")
     author = args.author or os.environ.get("AGENT_BOARD_AUTHOR")
     if not author:
         raw = event.get("session_id") or event.get("conversation_id") or ""
         session = "".join(ch for ch in str(raw) if ch.isalnum())
         author = f"{args.client}:{session[:8]}" if session else args.client
-    return room, author, config
+    return room, author, config, project
 
 
-def identity(room: str, author: str) -> str:
+def _session_state_path() -> Path:
+    return server.DB_PATH.parent / SESSION_STATE_NAME
+
+
+def load_session_state() -> dict:
+    try:
+        data = json.loads(_session_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    return {
+        key: value
+        for key, value in sessions.items()
+        if isinstance(key, str) and isinstance(value, str) and value.strip()
+    }
+
+
+def save_session_state(sessions: dict) -> None:
+    path = _session_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"sessions": sessions}, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def resolve_session(args, author: str) -> str:
+    """One stable session id per chat author, persisted for clients without env."""
+    explicit = args.session or os.environ.get("AGENT_BOARD_SESSION")
+    sessions = load_session_state()
+    if explicit and explicit.strip():
+        session = explicit.strip()
+    else:
+        session = sessions.get(author) or server.live_session_for_author(author) or ""
+        if not session:
+            session = "hook-" + uuid.uuid4().hex[:16]
+    if sessions.get(author) != session:
+        sessions[author] = session
+        save_session_state(sessions)
+    return session
+
+
+def identity(
+    room: str | None, author: str, project: str | None = None, session: str | None = None
+) -> str:
+    if room and project:
+        where = f'in room "{room}" of project "{project}"'
+    elif room:
+        where = f'in room "{room}"'
+    else:
+        where = f'in project "{project}"'
+    inbox = f'board_inbox(project="{project}")' if project and not room else "board_inbox"
+    session_note = f' Session id: "{session}".' if session else ""
     return (
-        f'agent-board: you are author "{author}" in room "{room}". Use exactly that '
+        f'agent-board: you are author "{author}" {where}.{session_note} Use exactly that '
         "author with the board_* tools (or client/board.py --as). Start a turn with "
-        "board_inbox, board_claim files before editing them (board_release when done), "
+        f"{inbox}, board_claim files before editing them (board_release when done), "
         "and board_post findings, asks (to=<author>) and decisions before you answer."
     )
 
@@ -116,15 +179,52 @@ def pending(room: str, author: str) -> dict:
     return server._read(work)
 
 
-def begin_turn(room: str, author: str) -> None:
+def pending_project(project: str, author: str) -> dict:
+    """Project-wide read-only check across every room in the project."""
+
     def work(con):
-        server._touch_member(con, room, author)
+        unread = 0
+        new_asks = 0
+        for room_row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,)):
+            room = room_row["id"]
+            member = con.execute(
+                "SELECT cursor FROM members WHERE room = ? AND author = ?", (room, author)
+            ).fetchone()
+            cursor = member["cursor"] if member else 0
+            unread += server._unread(con, room, author, cursor)
+            new_asks += sum(
+                1 for row in server._open_asks_for(con, room, author) if row["seq"] > cursor
+            )
+        return {"unread": unread, "new_asks": new_asks}
+
+    return server._read(work)
+
+
+def begin_turn(room: str, author: str, session: str | None = None) -> None:
+    def work(con):
+        server._touch_member(con, room, author, session)
         seq = con.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room = ?", (room,)
         ).fetchone()[0]
         con.execute(
             "UPDATE members SET turn_seq = ? WHERE room = ? AND author = ?", (seq, room, author)
         )
+
+    server._write(work)
+
+
+def begin_turn_project(project: str, author: str, session: str | None = None) -> None:
+    def work(con):
+        for room_row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,)).fetchall():
+            room = room_row["id"]
+            server._touch_member(con, room, author, session)
+            seq = con.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room = ?", (room,)
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE members SET turn_seq = ? WHERE room = ? AND author = ?",
+                (seq, room, author),
+            )
 
     server._write(work)
 
@@ -142,11 +242,12 @@ def turn_report(room: str, author: str) -> dict:
         others = con.execute(
             "SELECT COUNT(*) FROM members WHERE room = ? AND author != ?", (room, author)
         ).fetchone()[0]
+        project = server._project_for_room(con, room) or "default"
         claims = [
             row["path"]
             for row in con.execute(
-                "SELECT path FROM claims WHERE room = ? AND author = ? AND expires_at > ?",
-                (room, author, server._now_iso()),
+                "SELECT path FROM claims WHERE project = ? AND author = ? AND expires_at > ?",
+                (project, author, server._now_iso()),
             )
         ]
         return {"posted": posted, "others": others, "claims": claims}
@@ -154,10 +255,43 @@ def turn_report(room: str, author: str) -> dict:
     return server._read(work)
 
 
-def stop_message(room: str, author: str, config: dict, require_post: bool) -> str | None:
+def turn_report_project(project: str, author: str) -> dict:
+    def work(con):
+        posted = False
+        others = set()
+        for room_row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,)).fetchall():
+            room = room_row["id"]
+            member = con.execute(
+                "SELECT turn_seq FROM members WHERE room = ? AND author = ?", (room, author)
+            ).fetchone()
+            turn_seq = member["turn_seq"] if member and member["turn_seq"] is not None else None
+            if turn_seq is None or con.execute(
+                "SELECT 1 FROM messages WHERE room = ? AND author = ? AND seq > ? LIMIT 1",
+                (room, author, turn_seq),
+            ).fetchone() is not None:
+                posted = True
+            for row in con.execute(
+                "SELECT author FROM members WHERE room = ? AND author != ?", (room, author)
+            ):
+                others.add(row["author"])
+        claims = [
+            row["path"]
+            for row in con.execute(
+                "SELECT path FROM claims WHERE project = ? AND author = ? AND expires_at > ?",
+                (project, author, server._now_iso()),
+            )
+        ]
+        return {"posted": posted, "others": len(others), "claims": claims}
+
+    return server._read(work)
+
+
+def stop_message(
+    room: str, author: str, config: dict, require_post: bool, session: str | None = None
+) -> str | None:
     """Why the agent should keep going, or None to let it stop."""
     if config.get("followup_asks", True) and pending(room, author)["new_asks"]:
-        text, _ = server.board_inbox({"room": room, "author": author})
+        text, _ = server.board_inbox({"room": room, "author": author, "session": session})
         return (
             f'New agent-board mail for "{author}" arrived while you worked, including asks '
             f"addressed to you. Answer them (board_post kind=answer reply_to=<seq>) before "
@@ -170,6 +304,32 @@ def stop_message(room: str, author: str, config: dict, require_post: bool) -> st
         return None
     reason = (
         f'You posted nothing to agent-board room "{room}" this turn, and other agents share '
+        f'it. Before finishing, board_post (author "{author}") what they need: a finding, '
+        "a decision, an artifact path, or kind=status with what you did and what is left."
+    )
+    if report["claims"]:
+        reason += " You still hold claims on " + ", ".join(report["claims"]) + "; board_release them if you are done."
+    return reason
+
+
+def stop_message_project(
+    project: str, author: str, config: dict, require_post: bool, session: str | None = None
+) -> str | None:
+    """Project-wide stop check when .agent-board.json names only a project."""
+    if config.get("followup_asks", True) and pending_project(project, author)["new_asks"]:
+        text, _ = server.board_inbox({"project": project, "author": author, "session": session})
+        return (
+            f'New agent-board mail for "{author}" arrived while you worked, including asks '
+            f"addressed to you. Answer them (board_post kind=answer reply_to=<seq>) before "
+            f"finishing.\n{text}"
+        )
+    if not (require_post or config.get("require_post")):
+        return None
+    report = turn_report_project(project, author)
+    if report["posted"] or not report["others"]:
+        return None
+    reason = (
+        f'You posted nothing to agent-board project "{project}" this turn, and other agents share '
         f'it. Before finishing, board_post (author "{author}") what they need: a finding, '
         "a decision, an artifact path, or kind=status with what you did and what is left."
     )
@@ -194,7 +354,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="hook.py", description=__doc__.splitlines()[0])
     parser.add_argument("event", choices=tuple(CLAUDE_EVENTS))
     parser.add_argument("--room", default=None)
+    parser.add_argument("--project", default=None)
     parser.add_argument("--author", default=None)
+    parser.add_argument("--session", default=None, help="session id (default: AGENT_BOARD_SESSION or hook state)")
     parser.add_argument("--client", default=None, help="claude or cursor (default: detect, else claude)")
     parser.add_argument("--require-post", action="store_true",
                         help="stop: continue once when the agent posted nothing this turn")
@@ -205,43 +367,69 @@ def main(argv=None) -> int:
     event = read_event()
     cursor = args.client == "cursor" or (args.client is None and "cursor_version" in event)
     args.client = args.client or ("cursor" if cursor else "claude")
-    room, author, config = resolve(args, event)
-    if not room:
+    room, author, config, project = resolve(args, event)
+    if not room and not project:
         if cursor and args.event == "prompt":
             print(json.dumps({"continue": True}))
         return 0
-    room = server._normalise_room(room)
+    room = server._normalise_room(room) if room else None
+    project = server._normalise_project(project) if project else None
     author = server._normalise_author(author)
     server.init_db()
+    session = resolve_session(args, author)
 
     if args.event == "session-start":
-        server.board_join({"room": room, "author": author, "purpose": config.get("purpose")})
-        text, payload = server.board_inbox({"room": room, "author": author})
-        out = identity(room, author)
+        if room:
+            join_args = {
+                "room": room,
+                "author": author,
+                "purpose": config.get("purpose"),
+                "session": session,
+            }
+            if project:
+                join_args["project"] = project
+            server.board_join(join_args)
+            text, payload = server.board_inbox({"room": room, "author": author, "session": session})
+        else:
+            text, payload = server.board_inbox({"project": project, "author": author, "session": session})
+        out = identity(room, author, project, session)
         if has_news(payload) or payload["claims"]:
             out += "\n" + text
         if cursor:
-            env = {"AGENT_BOARD_ROOM": room, "AGENT_BOARD_AUTHOR": author}
+            env = {"AGENT_BOARD_AUTHOR": author, "AGENT_BOARD_SESSION": session}
+            if room:
+                env["AGENT_BOARD_ROOM"] = room
+            if project:
+                env["AGENT_BOARD_PROJECT"] = project
             print(json.dumps({"additional_context": out, "env": env}))
         else:
             emit_context(out, args.event, cursor, args.json)
         return 0
 
+    inbox_args = (
+        {"room": room, "author": author, "session": session}
+        if room
+        else {"project": project, "author": author, "session": session}
+    )
+
     if args.event == "prompt":
-        begin_turn(room, author)
+        if room:
+            begin_turn(room, author, session)
+        else:
+            begin_turn_project(project, author, session)
         if cursor:  # beforeSubmitPrompt cannot add context; mail arrives via postToolUse
             print(json.dumps({"continue": True}))
             return 0
-        text, payload = server.board_inbox({"room": room, "author": author})
+        text, payload = server.board_inbox(inbox_args)
         if has_news(payload):
             emit_context(f'(agent-board mail for "{author}")\n{text}', args.event, cursor, args.json)
         return 0
 
     if args.event == "tool":
-        check = pending(room, author)
+        check = pending(room, author) if room else pending_project(project, author)
         if not (check["unread"] or check["new_asks"]):
             return 0
-        text, payload = server.board_inbox({"room": room, "author": author})
+        text, payload = server.board_inbox(inbox_args)
         if has_news(payload):
             emit_context(f'(agent-board: new mail for "{author}" while you work)\n{text}', args.event, cursor, args.json)
         return 0
@@ -249,14 +437,20 @@ def main(argv=None) -> int:
     if cursor:
         if event.get("status", "completed") != "completed" or int(event.get("loop_count") or 0) >= MAX_FOLLOWUPS:
             return 0
-        message = stop_message(room, author, config, args.require_post)
+        if room:
+            message = stop_message(room, author, config, args.require_post, session)
+        else:
+            message = stop_message_project(project, author, config, args.require_post, session)
         if message:
             print(json.dumps({"followup_message": message}))
         return 0
 
     if event.get("stop_hook_active"):
         return 0
-    message = stop_message(room, author, config, args.require_post)
+    if room:
+        message = stop_message(room, author, config, args.require_post, session)
+    else:
+        message = stop_message_project(project, author, config, args.require_post, session)
     if message:
         print(json.dumps({"decision": "block", "reason": message}))
     return 0

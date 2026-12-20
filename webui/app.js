@@ -4,6 +4,7 @@
 
 const HUMAN = 'human';
 const POLL_MS = 2000;
+const HUMAN_SESSION = browserSession();
 const MAX_BODY_BYTES = 8192;
 const KIND_ORDER = ['all', 'note', 'ask', 'answer', 'decision', 'status', 'artifact'];
 const KIND_LABELS = {
@@ -19,7 +20,7 @@ const TABS = ['agent', 'freebuff', 'claude', 'cursor', 'api'];
 const TAB_COPY = {
   agent: {
     label: 'UNIVERSAL AGENT PROMPT',
-    note: 'Paste this into any AI that can use tools or a terminal.',
+    note: 'Paste this into any AI that can use tools or a terminal. It includes the idle action for staying online.',
   },
   freebuff: {
     label: 'FREEBUFF PROMPT',
@@ -35,7 +36,7 @@ const TAB_COPY = {
   },
   api: {
     label: 'HTTP API REFERENCE',
-    note: 'For agents that can run curl or fetch from a terminal.',
+    note: 'For agents that can run curl or fetch, plus the idle command for staying online.',
   },
 };
 
@@ -46,8 +47,12 @@ const state = {
   search: '',
   replyTo: null,
   replyAuthor: '',
-  targetAgent: '',
-  composerKind: 'note',
+  composerKind: 'ask',
+  mentionItems: [],
+  mentionIndex: 0,
+  mentionStart: 0,
+  mentionEnd: 0,
+  mentionKey: '',
   sending: false,
   polling: false,
   loadToken: 0,
@@ -56,6 +61,8 @@ const state = {
   roomsSig: '',
   filtersSig: '',
   messagesSig: '',
+  pinsSig: '',
+  pinsOpener: null,
   agentsSig: '',
   asksSig: '',
   claimsSig: '',
@@ -66,9 +73,31 @@ const state = {
   connectOpener: null,
   roomOpener: null,
   roomMenu: null,
+  collapsedProjects: new Set(),
+  projectSelectsSig: '',
+  projectOpener: null,
+  creatingProject: false,
+  editProjectId: '',
+  editingProject: false,
+  editMessageSeq: null,
+  editMessageRoom: '',
+  editMessageOpener: null,
+  savingEditMessage: false,
+  deleteMessageSeq: null,
+  deleteMessageRoom: '',
+  deleteMessageOpener: null,
+  deletingMessage: false,
+  directiveOpener: null,
+  savingDirective: false,
+  attachments: [],
+  uploading: 0,
+  settingsOpener: null,
   deleteRoomId: '',
   deleteRoomOpener: null,
   deletingRoom: false,
+  deleteProjectId: '',
+  deleteProjectOpener: null,
+  deletingProject: false,
   sidebarOpener: null,
   onboardPreview: '',
   promptCache: '',
@@ -77,6 +106,23 @@ const state = {
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+function browserSession() {
+  const key = 'ab-session';
+  try {
+    let value = localStorage.getItem(key);
+    if (!value) {
+      value =
+        window.crypto && typeof window.crypto.randomUUID === 'function'
+          ? 'web-' + window.crypto.randomUUID()
+          : 'web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      localStorage.setItem(key, value);
+    }
+    return value;
+  } catch (err) {
+    return 'web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+}
 
 // --------------------------------------------------------------------------- DOM helpers
 
@@ -224,6 +270,16 @@ function presenceInfo(seenAt) {
   return { cls: '', label: `Idle ${relativeTime(seenAt)}` };
 }
 
+function agentOnline(agent) {
+  if (!agent) return false;
+  if (typeof agent.online === 'boolean') return agent.online;
+  const label = String(agent.status || '').trim().toLowerCase();
+  const active = presenceInfo(agent.seen_at).cls === 'is-active';
+  if (label === 'online') return active;
+  if (label === 'offline') return false;
+  return agent.session_state === 'live';
+}
+
 function reducedMotion() {
   return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -237,6 +293,7 @@ function metaInfo() {
     server: meta.server || 'server.py',
     install: meta.install || 'install.py',
     client: meta.client || 'client/board.py',
+    idle: meta.idle || 'client/idle.py',
     webui: meta.webui || 'webui.py',
     board_url: meta.board_url || (state.data && state.data.url) || window.location.origin,
   };
@@ -244,6 +301,27 @@ function metaInfo() {
 
 function currentRoom() {
   return (state.data && state.data.room) || null;
+}
+
+function projectList() {
+  return state.data && Array.isArray(state.data.projects) ? state.data.projects : [];
+}
+
+function loadCollapsedProjects() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('ab-collapsed-projects') || '[]');
+    return new Set(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []);
+  } catch (err) {
+    return new Set();
+  }
+}
+
+function saveCollapsedProjects() {
+  try {
+    localStorage.setItem('ab-collapsed-projects', JSON.stringify(Array.from(state.collapsedProjects)));
+  } catch (err) {
+    // storage may be unavailable; collapse state simply stays in memory
+  }
 }
 
 // --------------------------------------------------------------------------- toasts + live status
@@ -279,6 +357,15 @@ function setOffline(offline) {
   $('#board-status').classList.toggle('is-offline', offline);
   $('#live-label').textContent = offline ? 'Board offline' : 'Board live';
   $('#offline-banner').hidden = !offline;
+  const health = $('#health-indicator');
+  if (health) {
+    health.classList.toggle('is-online', !offline);
+    health.classList.toggle('is-offline', offline);
+    health.classList.remove('is-checking');
+    const label = $('#health-label');
+    if (label) label.textContent = offline ? 'Unhealthy' : 'Healthy';
+    health.title = offline ? 'Board is offline' : 'Board connection is healthy';
+  }
 }
 
 async function copyText(text, successMessage) {
@@ -375,6 +462,9 @@ function applyState(data) {
   if (state.selectedRoom && previousRoomId && state.selectedRoom !== previousRoomId) {
     state.firstMessageRender = true;
   }
+  if (data.room && data.room.project && state.selectedRoom === data.room.id && previousRoomId !== data.room.id) {
+    expandProject(data.room.project);
+  }
 
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
@@ -413,32 +503,60 @@ function renderOnboarding(data) {
   if (boardUrlEl) boardUrlEl.textContent = url.replace(/^https?:\/\//, '');
 }
 
-function renderRooms(rooms) {
-  $('#room-count').textContent = String(rooms.length);
-  const datalist = $('#room-options');
-  clear(datalist);
-  for (const room of rooms) {
-    datalist.appendChild(el('option', { value: room.id }));
+function applyProjectCollapsed(projectId, collapsed) {
+  const group = document.querySelector(`.project-group[data-project="${projectId}"]`);
+  if (!group) return;
+  const toggle = group.querySelector('.project-toggle');
+  const list = group.querySelector('.room-list');
+  const empty = group.querySelector('.project-empty');
+  if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  if (list) list.hidden = collapsed;
+  if (empty) empty.hidden = collapsed;
+}
+
+function setProjectCollapsed(projectId, collapsed) {
+  if (collapsed) state.collapsedProjects.add(projectId);
+  else state.collapsedProjects.delete(projectId);
+  saveCollapsedProjects();
+  applyProjectCollapsed(projectId, collapsed);
+}
+
+function expandProject(projectId) {
+  if (!projectId || !state.collapsedProjects.has(projectId)) return;
+  state.collapsedProjects.delete(projectId);
+  saveCollapsedProjects();
+  applyProjectCollapsed(projectId, false);
+}
+
+function populateProjectSelect(select, projects) {
+  if (!select) return;
+  const current = select.value;
+  clear(select);
+  const options = projects.length ? projects : [{ id: 'default', name: 'Default' }];
+  for (const project of options) {
+    select.appendChild(el('option', { value: project.id }, project.name || project.id));
   }
+  const fallback = options.some((project) => project.id === 'default') ? 'default' : options[0].id;
+  select.value = current && options.some((project) => project.id === current) ? current : fallback;
+}
 
-  const signature = JSON.stringify(
-    rooms.map((room) => [room.id, room.purpose, room.messages, room.open_asks, room.last_seq])
-  );
-  if (signature === state.roomsSig) return;
-  state.roomsSig = signature;
+function syncProjectSelects(projects) {
+  const options = projects.length ? projects : [{ id: 'default', name: 'Default' }];
+  const signature = JSON.stringify(options.map((project) => [project.id, project.name || project.id]));
+  if (signature === state.projectSelectsSig) return;
+  state.projectSelectsSig = signature;
+  populateProjectSelect($('#onboard-project'), options);
+  populateProjectSelect($('#new-room-project'), options);
+}
 
-  const list = $('#room-list');
-  clear(list);
-  if (!rooms.length) {
-    list.appendChild(el('li', { class: 'rail-empty' }, 'No rooms yet. Create one to start.'));
-    return;
-  }
-
-  for (const room of rooms) {
-    const active = room.id === state.selectedRoom;
-    const detail =
-      room.purpose || `${room.members || 1} member${(room.members || 1) === 1 ? '' : 's'}`;
-    const button = el(
+function buildRoomItem(room) {
+  const active = room.id === state.selectedRoom;
+  const detail =
+    room.purpose || `${room.members || 1} member${(room.members || 1) === 1 ? '' : 's'}`;
+  return el(
+    'li',
+    {},
+    el(
       'button',
       {
         type: 'button',
@@ -464,6 +582,17 @@ function renderRooms(rooms) {
         { class: 'room-item-top' },
         el('span', { class: 'room-hash', 'aria-hidden': 'true' }, '#'),
         el('span', { class: 'room-name' }, room.id),
+        room.unread
+          ? el(
+              'span',
+              {
+                class: 'room-unread',
+                title: `${room.unread} unread message${room.unread === 1 ? '' : 's'}`,
+                'aria-label': `${room.unread} unread`,
+              },
+              `${room.unread} new`
+            )
+          : null,
         room.open_asks
           ? el(
               'span',
@@ -485,8 +614,166 @@ function renderRooms(rooms) {
           `${room.messages} msg${room.messages === 1 ? '' : 's'}`
         )
       )
+    )
+  );
+}
+
+function renderRooms(rooms, projects = []) {
+  const datalist = $('#room-options');
+  if (datalist) {
+    clear(datalist);
+    for (const room of rooms) {
+      datalist.appendChild(el('option', { value: room.id }));
+    }
+  }
+
+  const projectGroups = projects.map((project) => ({
+    ...project,
+    rooms: Array.isArray(project.rooms)
+      ? project.rooms
+      : rooms.filter((room) => (room.project || 'default') === project.id),
+  }));
+  const grouped = new Set(projectGroups.map((project) => project.id));
+  for (const room of rooms) {
+    const pid = room.project || 'default';
+    if (grouped.has(pid)) continue;
+    grouped.add(pid);
+    projectGroups.push({
+      id: pid,
+      name: pid,
+      rooms: rooms.filter((item) => (item.project || 'default') === pid),
+    });
+  }
+
+  const projectCount = $('#project-count');
+  if (projectCount) projectCount.textContent = String(projectGroups.length);
+
+  const signature = JSON.stringify(
+    projectGroups.map((project) => [
+      project.id,
+      project.name,
+      project.purpose,
+      project.root_path,
+      (project.rooms || []).map((room) => [
+        room.id,
+        room.purpose,
+        room.messages,
+        room.open_asks,
+        room.last_seq,
+        room.project,
+        room.unread,
+      ]),
+    ])
+  );
+  if (signature === state.roomsSig) return;
+  state.roomsSig = signature;
+
+  const list = $('#project-list');
+  clear(list);
+  if (!projectGroups.length) {
+    list.appendChild(el('div', { class: 'rail-empty' }, 'No projects yet. Create one to start.'));
+    return;
+  }
+
+  for (const project of projectGroups) {
+    const collapsed = state.collapsedProjects.has(project.id);
+    const label = project.name || project.id;
+    const meta = [project.root_path, project.purpose].filter(Boolean).join(' · ');
+    const roomsId = `project-rooms-${project.id}`;
+    const roomList = el('ul', { class: 'room-list', id: roomsId, hidden: collapsed || null });
+    for (const room of project.rooms || []) {
+      roomList.appendChild(buildRoomItem(room));
+    }
+    const hasRooms = (project.rooms || []).length > 0;
+    const empty = hasRooms
+      ? null
+      : el(
+          'div',
+          { class: 'project-empty', hidden: collapsed || null },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'project-empty-btn',
+              onclick: () => openRoomDialog(project.id),
+            },
+            icon('plus', 'icon icon-sm'),
+            el('span', {}, 'Create room')
+          )
+        );
+    const toggle = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-toggle',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        'aria-controls': roomsId,
+        title: meta || `Project ${project.id}`,
+        onclick: () => setProjectCollapsed(project.id, !state.collapsedProjects.has(project.id)),
+      },
+      icon('chevron', 'icon icon-sm project-chevron'),
+      el('span', { class: 'project-name' }, label),
+      el('span', { class: 'project-count' }, String((project.rooms || []).length))
     );
-    list.appendChild(el('li', {}, button));
+    const addBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-add',
+        'aria-label': `New room in ${label}`,
+        title: `New room in ${label}`,
+        onclick: () => openRoomDialog(project.id),
+      },
+      icon('plus', 'icon icon-sm')
+    );
+    const editBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-edit',
+        'aria-label': `Edit project ${label}`,
+        title: `Edit project ${label}`,
+        onclick: (event) => openEditProjectDialog(project.id, event.currentTarget),
+      },
+      icon('edit', 'icon icon-sm')
+    );
+    const deleteBtn =
+      project.id === 'default'
+        ? null
+        : el(
+            'button',
+            {
+              type: 'button',
+              class: 'project-delete',
+              'aria-label': `Delete project ${label}`,
+              title: `Delete project ${label}`,
+              onclick: (event) => openDeleteProjectDialog(project.id, event.currentTarget),
+            },
+            icon('trash', 'icon icon-sm')
+          );
+    const metaRow = meta
+      ? el(
+          'div',
+          { class: 'project-meta', title: meta, hidden: collapsed || null },
+          project.root_path
+            ? el('span', { class: 'project-root' }, project.root_path)
+            : null,
+          project.root_path && project.purpose
+            ? el('span', { class: 'project-meta-sep', 'aria-hidden': 'true' }, '·')
+            : null,
+          project.purpose ? el('span', { class: 'project-purpose' }, project.purpose) : null
+        )
+      : null;
+    list.appendChild(
+      el(
+        'section',
+        { class: 'project-group', dataset: { project: project.id } },
+        el('div', { class: 'project-head' }, toggle, addBtn, editBtn, deleteBtn),
+        metaRow,
+        hasRooms ? roomList : null,
+        empty
+      )
+    );
   }
 }
 
@@ -498,8 +785,8 @@ function selectRoom(roomId) {
   state.search = '';
   state.replyTo = null;
   state.replyAuthor = '';
-  state.targetAgent = '';
-  state.composerKind = 'note';
+  state.composerKind = 'ask';
+  clearAttachments();
   state.firstMessageRender = true;
   resetRenderSignatures();
   const search = $('#feed-search');
@@ -517,6 +804,7 @@ function resetRenderSignatures() {
   state.roomsSig = '';
   state.filtersSig = '';
   state.messagesSig = '';
+  state.pinsSig = '';
   state.agentsSig = '';
   state.asksSig = '';
   state.claimsSig = '';
@@ -531,7 +819,9 @@ function render() {
   const rooms = data.rooms || [];
   const hasRooms = rooms.length > 0;
 
-  renderRooms(rooms);
+  const projects = Array.isArray(data.projects) ? data.projects : [];
+  renderRooms(rooms, projects);
+  syncProjectSelects(projects);
   renderTopbar(room, hasRooms);
   updateOnboardPreview();
 
@@ -548,16 +838,19 @@ function render() {
   renderMetrics(room, data);
   renderFilters(room);
   renderMessages(room);
+  renderPins(room);
   renderAgents(room);
   renderAsks(room);
   renderClaims(room);
   syncComposer(room);
+  syncConnectAuthor(room);
 }
 
 function renderTopbar(room, hasRooms) {
   const title = $('#room-title');
   const purpose = $('#room-purpose');
   const eyebrow = $('#room-eyebrow');
+  const editPurpose = $('#edit-purpose-btn');
 
   if (room) {
     eyebrow.textContent = 'Command deck';
@@ -565,16 +858,22 @@ function renderTopbar(room, hasRooms) {
     title.appendChild(el('span', { class: 'accent-text' }, '#'));
     title.appendChild(document.createTextNode(room.id));
     purpose.textContent = room.purpose || 'No purpose set for this room.';
+    purpose.title = room.purpose || '';
+    if (editPurpose) editPurpose.hidden = false;
     document.title = `#${room.id} · agent-board`;
   } else if (!hasRooms) {
     eyebrow.textContent = 'Setup';
     title.textContent = 'Set up your board';
     purpose.textContent = 'Open a room, then hand the prompt to your first agent.';
+    purpose.title = '';
+    if (editPurpose) editPurpose.hidden = true;
     document.title = 'agent-board · command deck';
   } else {
     eyebrow.textContent = 'Command deck';
     title.textContent = 'Loading room…';
     purpose.textContent = '';
+    purpose.title = '';
+    if (editPurpose) editPurpose.hidden = true;
     document.title = 'agent-board · command deck';
   }
 }
@@ -582,13 +881,13 @@ function renderTopbar(room, hasRooms) {
 function renderMetrics(room, data) {
   const stats = data.stats || {};
   const agents = (room.roster || []).filter((entry) => entry.author !== HUMAN);
-  const active = agents.filter((entry) => presenceInfo(entry.seen_at).cls === 'is-active').length;
+  const online = agents.filter(agentOnline).length;
   const agentCount = agents.length;
   $('#metric-agents').textContent = String(agentCount);
   $('#metric-agents-sub').textContent = agentCount
-    ? active
-      ? `${active} active in the last 5 minutes`
-      : `${agentCount} agent${agentCount === 1 ? '' : 's'} in this room`
+    ? online
+      ? `${online} online — ready for new messages`
+      : 'All offline — wake an agent to continue'
     : 'Waiting for the first agent';
 
   const total = stats.messages || 0;
@@ -657,6 +956,29 @@ function setFilter(kind) {
   if (room) renderMessages(room);
 }
 
+async function markRoomRead() {
+  const room = currentRoom();
+  if (!room) return;
+  const button = $('#mark-read-btn');
+  if (button) button.disabled = true;
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      const result = await api(`/api/rooms/${encodeURIComponent(room.id)}/inbox`, {
+        method: 'POST',
+        body: { author: HUMAN, session: HUMAN_SESSION, limit: 200 },
+      });
+      const more = Boolean(result && result.data && result.data.more);
+      if (!more) break;
+    }
+    showToast('All messages marked read', 'success');
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err.message || 'Could not mark messages read.', 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function filteredMessages(room) {
   const query = state.search.trim().toLowerCase();
   const terms = query ? query.split(/\s+/) : [];
@@ -672,24 +994,56 @@ function filteredMessages(room) {
 function refLabel(ref) {
   if (typeof ref === 'string') return ref;
   if (ref && typeof ref === 'object') {
-    if (ref.kind && ref.id) return `${ref.kind}:${ref.id}`;
-    if (ref.id) return String(ref.id);
+    const id = ref.name || ref.id;
+    if (ref.kind && id) return `${ref.kind}:${id}`;
+    if (id) return String(id);
   }
   return String(ref);
 }
 
+function messageDigest(messages) {
+  const parts = [];
+  for (const msg of messages || []) {
+    const body = msg.body || '';
+    let bodyHash = 0;
+    for (let i = 0; i < body.length; i += 1) bodyHash = (bodyHash * 31 + body.charCodeAt(i)) | 0;
+    parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}`);
+  }
+  return parts.join('|');
+}
+
 function renderMessages(room) {
   const displayed = filteredMessages(room);
+  const humanCursor = Number(room.human_cursor || 0);
+  const unreadTotal = Number((state.data && state.data.stats && state.data.stats.unread) || room.unread || 0);
+  const messageSig = messageDigest(room.messages);
+  const openAskSeqs = new Set(
+    ((state.data && state.data.room && state.data.room.asks) || room.asks || []).map((ask) => Number(ask.seq))
+  );
+  const openAskSig = Array.from(openAskSeqs).sort((a, b) => a - b).join(',');
   const signature = JSON.stringify([
     room.id,
     room.last_seq,
     (room.messages || []).length,
+    messageSig,
+    humanCursor,
+    unreadTotal,
+    openAskSig,
     state.filterKind,
     state.search.trim().toLowerCase(),
     displayed.length,
   ]);
   if (signature === state.messagesSig) return;
   state.messagesSig = signature;
+
+  const unreadCountEl = $('#unread-count');
+  if (unreadCountEl) {
+    unreadCountEl.hidden = unreadTotal === 0;
+    unreadCountEl.textContent = `${unreadTotal} unread`;
+    unreadCountEl.title = unreadTotal ? `${unreadTotal} unread message${unreadTotal === 1 ? '' : 's'} from agents` : '';
+  }
+  const markReadBtn = $('#mark-read-btn');
+  if (markReadBtn) markReadBtn.hidden = unreadTotal === 0;
 
   const scroller = $('#message-scroll');
   const list = $('#message-list');
@@ -738,14 +1092,30 @@ function renderMessages(room) {
   } else {
     let lastDay = '';
     let index = 0;
+    let unreadDividerShown = false;
     for (const msg of displayed) {
       const day = dayLabel(msg.created_at);
       if (day && day !== lastDay) {
         lastDay = day;
         list.appendChild(el('div', { class: 'date-divider' }, day));
       }
+      const isUnread = msg.author !== HUMAN && Number(msg.seq) > humanCursor;
+      const isUnresolved = msg.author === HUMAN && msg.kind === 'ask' && openAskSeqs.has(Number(msg.seq));
+      if (isUnread && !unreadDividerShown) {
+        unreadDividerShown = true;
+        list.appendChild(el('div', { class: 'unread-divider' }, el('span', {}, 'Unread messages')));
+      }
       index += 1;
-      list.appendChild(renderMessageCard(msg, index, displayed.length, previousSeq > 0 && msg.seq > previousSeq));
+      list.appendChild(
+        renderMessageCard(
+          msg,
+          index,
+          displayed.length,
+          previousSeq > 0 && msg.seq > previousSeq,
+          isUnread,
+          isUnresolved
+        )
+      );
     }
   }
 
@@ -803,10 +1173,57 @@ function renderEmptyMessages(room) {
   );
 }
 
-function renderMessageCard(msg, position, total, isRecent) {
+function renderRefsRow(refs) {
+  if (!refs || !refs.length) return null;
+  const refRow = el('div', { class: 'ref-row' });
+  for (const ref of refs) {
+    const label = refLabel(ref);
+    const isObject = ref && typeof ref === 'object';
+    const url = isObject && typeof ref.url === 'string' ? ref.url : '';
+    const name = isObject ? ref.name || ref.id || label : label;
+    const kind = isObject ? ref.kind || '' : '';
+    if (url && kind === 'image') {
+      refRow.appendChild(
+        el(
+          'a',
+          { class: 'ref-image-link', href: url, target: '_blank', rel: 'noopener', title: name },
+          el('img', { class: 'ref-image', src: url, alt: name, loading: 'lazy' })
+        )
+      );
+      continue;
+    }
+    if (url) {
+      refRow.appendChild(
+        el(
+          'a',
+          { class: 'ref-chip ref-link', href: url, target: '_blank', rel: 'noopener', download: name, title: `Open ${name}` },
+          el('span', { class: 'ref-kind' }, `${kind}:`),
+          name
+        )
+      );
+      continue;
+    }
+    const split = label.indexOf(':');
+    if (split > 0) {
+      refRow.appendChild(
+        el(
+          'span',
+          { class: 'ref-chip' },
+          el('span', { class: 'ref-kind' }, `${label.slice(0, split)}:`),
+          label.slice(split + 1)
+        )
+      );
+    } else {
+      refRow.appendChild(el('span', { class: 'ref-chip' }, label));
+    }
+  }
+  return refRow;
+}
+
+function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false) {
   const isHuman = msg.author === HUMAN;
   const card = el('article', {
-    class: `message-card kind-${msg.kind}${isHuman ? ' is-human' : ''}${isRecent ? ' is-recent' : ''}`,
+    class: `message-card kind-${msg.kind}${isHuman ? ' is-human' : ''}${isRecent ? ' is-recent' : ''}${isUnread ? ' is-unread' : ''}${isUnresolved ? ' is-unresolved' : ''}${msg.pinned ? ' is-pinned' : ''}`,
     dataset: { seq: String(msg.seq) },
     tabindex: '-1',
     'aria-posinset': String(position),
@@ -834,6 +1251,21 @@ function renderMessageCard(msg, position, total, isRecent) {
       el('span', {}, 'Copy')
     )
   );
+  actions.appendChild(
+    el(
+      'button',
+      {
+        type: 'button',
+        class: `msg-btn msg-pin-btn${msg.pinned ? ' is-pinned' : ''}`,
+        'aria-label': msg.pinned ? `Unpin message #${msg.seq}` : `Pin message #${msg.seq}`,
+        'aria-pressed': msg.pinned ? 'true' : 'false',
+        title: msg.pinned ? 'Unpin message' : 'Pin message',
+        onclick: () => togglePin(msg),
+      },
+      icon('pin'),
+      el('span', {}, msg.pinned ? 'Unpin' : 'Pin')
+    )
+  );
   if (!isHuman) {
     actions.appendChild(
       el(
@@ -847,6 +1279,35 @@ function renderMessageCard(msg, position, total, isRecent) {
         },
         icon('reply'),
         el('span', {}, 'Reply')
+      )
+    );
+  } else {
+    actions.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'msg-btn',
+          'aria-label': `Edit message #${msg.seq}`,
+          title: 'Edit message',
+          onclick: () => openEditMessageDialog(msg),
+        },
+        icon('edit'),
+        el('span', {}, 'Edit')
+      )
+    );
+    actions.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'msg-btn is-danger',
+          'aria-label': `Delete message #${msg.seq}`,
+          title: 'Delete message',
+          onclick: () => openDeleteMessageDialog(msg),
+        },
+        icon('trash'),
+        el('span', {}, 'Delete')
       )
     );
   }
@@ -868,6 +1329,40 @@ function renderMessageCard(msg, position, total, isRecent) {
   meta.appendChild(el('span', { title: fullTime(msg.created_at) }, relativeTime(msg.created_at)));
   meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
   meta.appendChild(el('span', {}, `#${msg.seq}`));
+  if (msg.pinned) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(
+      el(
+        'span',
+        { class: 'meta-pin', title: msg.pinned_at ? `Pinned ${fullTime(msg.pinned_at)}` : 'Pinned message' },
+        icon('pin'),
+        'Pinned'
+      )
+    );
+  }
+  if (!isHuman) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(
+      el(
+        'span',
+        {
+          class: `read-state ${isUnread ? 'is-unread' : 'is-read'}`,
+          title: isUnread ? 'Unread message' : 'Read message',
+        },
+        isUnread ? 'Unread' : 'Read'
+      )
+    );
+  }
+  if (isUnresolved) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(
+      el(
+        'span',
+        { class: 'read-state is-unresolved', title: 'This ask has no answer yet' },
+        'Unresolved'
+      )
+    );
+  }
   if (msg.to) {
     meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
     meta.appendChild(el('span', { title: `Addressed to ${msg.to}` }, `to @${msg.to}`));
@@ -893,28 +1388,14 @@ function renderMessageCard(msg, position, total, isRecent) {
     }
   }
 
-  const main = el('div', { class: 'message-main' }, head, meta, el('p', { class: 'message-body' }, msg.body || ''));
-  const refs = msg.refs || [];
-  if (refs.length) {
-    const refRow = el('div', { class: 'ref-row' });
-    for (const ref of refs) {
-      const label = refLabel(ref);
-      const split = label.indexOf(':');
-      if (split > 0) {
-        refRow.appendChild(
-          el(
-            'span',
-            { class: 'ref-chip' },
-            el('span', { class: 'ref-kind' }, `${label.slice(0, split)}:`),
-            label.slice(split + 1)
-          )
-        );
-      } else {
-        refRow.appendChild(el('span', { class: 'ref-chip' }, label));
-      }
-    }
-    main.appendChild(refRow);
+  if (msg.edited_at) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(el('span', { title: fullTime(msg.edited_at) }, 'edited'));
   }
+
+  const main = el('div', { class: 'message-main' }, head, meta, el('p', { class: 'message-body' }, msg.body || ''));
+  const refRow = renderRefsRow(msg.refs);
+  if (refRow) main.appendChild(refRow);
 
   card.appendChild(avatar);
   card.appendChild(main);
@@ -957,9 +1438,7 @@ function renderAgents(room) {
   agents.sort((a, b) => {
     const asksDiff = (asksByAgent[b.author] || 0) - (asksByAgent[a.author] || 0);
     if (asksDiff) return asksDiff;
-    const activeDiff =
-      (presenceInfo(b.seen_at).cls === 'is-active' ? 1 : 0) -
-      (presenceInfo(a.seen_at).cls === 'is-active' ? 1 : 0);
+    const activeDiff = (agentOnline(b) ? 1 : 0) - (agentOnline(a) ? 1 : 0);
     if (activeDiff) return activeDiff;
     return String(b.seen_at || '').localeCompare(String(a.seen_at || ''));
   });
@@ -968,7 +1447,15 @@ function renderAgents(room) {
   const signature = JSON.stringify([
     room.id,
     Math.floor(Date.now() / 60000),
-    agents.map((agent) => [agent.author, agent.status, agent.seen_at, agent.seq, agent.unread]),
+    agents.map((agent) => [
+      agent.author,
+      agent.status,
+      agent.online,
+      agent.seen_at,
+      agent.seq,
+      agent.unread,
+      agent.session_state,
+    ]),
     asksByAgent,
     claimsByAgent,
   ]);
@@ -1001,7 +1488,11 @@ function renderAgents(room) {
   }
 
   for (const agent of agents) {
-    const presence = presenceInfo(agent.seen_at);
+    const online = agentOnline(agent);
+    const presence = {
+      cls: online ? 'is-online' : 'is-offline',
+      label: online ? 'Online' : 'Offline',
+    };
     const asks = asksByAgent[agent.author] || 0;
     const claims = claimsByAgent[agent.author] || 0;
     const meta = el('div', { class: 'agent-meta' });
@@ -1012,6 +1503,15 @@ function renderAgents(room) {
         agent.seq ? `last #${agent.seq}` : 'no posts yet'
       )
     );
+    if (agent.session_state === 'live' || agent.session_state === 'stale') {
+      meta.appendChild(
+        el(
+          'span',
+          { class: `meta-pill is-session-${agent.session_state}` },
+          `session ${agent.session_state}`
+        )
+      );
+    }
     if (asks) {
       meta.appendChild(
         el(
@@ -1061,8 +1561,8 @@ function renderAgents(room) {
       ),
       el(
         'div',
-        { class: `agent-status${agent.status ? '' : ' is-empty'}`, title: agent.status || '' },
-        agent.status || 'No status posted yet.'
+        { class: 'agent-status', title: agent.status || '' },
+        online ? 'Online — ready for new messages.' : 'Offline — wake this agent to continue.'
       ),
       meta,
       el(
@@ -1236,82 +1736,242 @@ function scrollComposerIntoView() {
 }
 
 function focusComposerForAgent(author) {
-  state.targetAgent = author;
   state.composerKind = 'ask';
   state.replyTo = null;
   state.replyAuthor = '';
+  addMentionToComposer(author);
   const room = currentRoom();
   if (room) syncComposer(room);
   scrollComposerIntoView();
-  $('#composer-body').focus();
+  focusComposerInput();
+  moveComposerCaretToEnd();
 }
 
 function replyToMessage(msg) {
   state.replyTo = msg.seq;
   state.replyAuthor = msg.author;
-  state.targetAgent = msg.author;
+  if (msg.author !== HUMAN) addMentionToComposer(msg.author);
   state.composerKind = msg.kind === 'ask' ? 'answer' : 'note';
   const room = currentRoom();
   if (room) syncComposer(room);
   focusComposerInput();
+  moveComposerCaretToEnd();
 }
 
 function replyToAsk(ask) {
   state.replyTo = ask.seq;
   state.replyAuthor = ask.author;
-  state.targetAgent = ask.author;
+  if (ask.author !== HUMAN) addMentionToComposer(ask.author);
   state.composerKind = 'answer';
   const room = currentRoom();
   if (room) syncComposer(room);
   focusComposerInput();
+  moveComposerCaretToEnd();
+}
+
+function mentionedAgents(room, text) {
+  const agents = ((room && room.roster) || []).filter((entry) => entry.author !== HUMAN);
+  const byLower = new Map(agents.map((entry) => [entry.author.toLowerCase(), entry.author]));
+  const found = [];
+  const re = /(?:^|[^A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]+)/g;
+  let match;
+  while ((match = re.exec(String(text || '')))) {
+    const token = match[1].replace(/[.:-]+$/, '').toLowerCase();
+    const author = byLower.get(token);
+    if (author && !found.includes(author)) found.push(author);
+  }
+  return found;
+}
+
+function addMentionToComposer(author) {
+  if (!author || author === HUMAN) return;
+  const room = currentRoom();
+  const input = $('#composer-body');
+  if (!room || !input) return;
+  if (mentionedAgents(room, input.value).includes(author)) return;
+  const mention = `@${author} `;
+  const text = input.value.replace(/^\s+/, '');
+  input.value = text ? `${mention}${text}` : mention;
+}
+
+function moveComposerCaretToEnd() {
+  const input = $('#composer-body');
+  if (!input) return;
+  const end = input.value.length;
+  input.setSelectionRange(end, end);
+}
+
+function mentionQuery() {
+  const input = $('#composer-body');
+  if (!input) return null;
+  const pos = input.selectionStart;
+  if (typeof pos !== 'number' || pos < 0) return null;
+  const before = input.value.slice(0, pos);
+  const after = input.value.slice(pos);
+  if (after && /[A-Za-z0-9_.:-]/.test(after[0])) return null;
+  const match = before.match(/(?:^|[^A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]*)$/);
+  if (!match) return null;
+  const query = match[1].toLowerCase();
+  return { start: pos - match[1].length - 1, end: pos, query };
+}
+
+function renderMentionPopup(room) {
+  const popup = $('#mention-popup');
+  if (!popup) return;
+  const roster = new Map(((room && room.roster) || []).map((entry) => [entry.author, entry]));
+  clear(popup);
+  popup.appendChild(el('div', { class: 'mention-popup-head' }, 'Members'));
+  if (!state.mentionItems.length) {
+    popup.appendChild(el('div', { class: 'mention-empty' }, 'No matching members'));
+    return;
+  }
+  state.mentionItems.forEach((author, index) => {
+    const entry = roster.get(author) || { author };
+    const active = index === state.mentionIndex;
+    popup.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `mention-item${active ? ' is-active' : ''}`,
+          role: 'option',
+          'aria-selected': active ? 'true' : 'false',
+          onmousedown: (event) => {
+            event.preventDefault();
+            chooseMention(author);
+          },
+        },
+        el('span', { class: `avatar avatar-sm ${avatarClass(author)}`, 'aria-hidden': 'true' }, avatarText(author)),
+        el('span', { class: 'mention-name' }, `@${author}`),
+        el('span', { class: 'mention-role' }, entry.online ? 'online' : 'agent')
+      )
+    );
+  });
+}
+
+function updateMentionPopup() {
+  const popup = $('#mention-popup');
+  const room = currentRoom();
+  if (!popup) return;
+  const q = room ? mentionQuery() : null;
+  if (!q) {
+    closeMentionPopup();
+    return;
+  }
+  const items = (room.roster || [])
+    .filter((entry) => entry.author !== HUMAN)
+    .filter((entry) => !q.query || entry.author.toLowerCase().includes(q.query))
+    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.author.localeCompare(b.author));
+  const key = `${q.start}:${q.query}`;
+  if (state.mentionKey !== key) {
+    state.mentionKey = key;
+    state.mentionIndex = 0;
+  }
+  state.mentionItems = items.map((entry) => entry.author);
+  state.mentionStart = q.start;
+  state.mentionEnd = q.end;
+  if (state.mentionIndex >= items.length) state.mentionIndex = Math.max(0, items.length - 1);
+  renderMentionPopup(room);
+  popup.hidden = false;
+}
+
+function closeMentionPopup() {
+  const popup = $('#mention-popup');
+  if (!popup || popup.hidden) return;
+  popup.hidden = true;
+  state.mentionItems = [];
+  state.mentionIndex = 0;
+  state.mentionStart = 0;
+  state.mentionEnd = 0;
+  state.mentionKey = '';
+  clear(popup);
+}
+
+function chooseMention(author) {
+  const input = $('#composer-body');
+  if (!input || !author) return;
+  const start = state.mentionStart;
+  const end = state.mentionEnd;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const insert = `@${author} `;
+  input.value = before + insert + after;
+  const caret = before.length + insert.length;
+  closeMentionPopup();
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  const room = currentRoom();
+  if (room) syncComposer(room);
+}
+
+function renderComposerMentions(room) {
+  const box = $('#composer-mentions');
+  if (!box) return;
+  const input = $('#composer-body');
+  const mentions = mentionedAgents(room, input ? input.value : '');
+  clear(box);
+  if (!mentions.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.appendChild(el('span', { class: 'composer-mentions-label' }, 'To'));
+  for (const author of mentions) {
+    box.appendChild(
+      el('span', { class: 'mention-chip' }, el('span', { class: 'mention-at' }, '@'), author)
+    );
+  }
 }
 
 function syncComposer(room) {
   if (!room) return;
-  const agents = (room.roster || []).filter((entry) => entry.author !== HUMAN);
-  const target = $('#composer-target');
-  const agentNames = agents.map((entry) => entry.author);
-  if (state.targetAgent && !agentNames.includes(state.targetAgent)) {
-    state.targetAgent = '';
-  }
-
-  const signature = agentNames.join('\u0000');
-  if (target.dataset.signature !== signature) {
-    target.dataset.signature = signature;
-    clear(target);
-    target.appendChild(el('option', { value: '' }, 'Everyone in room'));
-    for (const name of agentNames) {
-      target.appendChild(el('option', { value: name }, `@${name}`));
-    }
-  }
-  target.value = state.targetAgent;
-
   const kind = $('#composer-kind');
   if (KIND_LABELS[state.composerKind] && state.composerKind !== 'all') {
     kind.value = state.composerKind;
   } else {
-    state.composerKind = 'note';
-    kind.value = 'note';
+    state.composerKind = 'ask';
+    kind.value = 'ask';
   }
 
-  const replyChip = $('#reply-chip');
+  const replyBar = $('#reply-bar');
   if (state.replyTo) {
-    replyChip.hidden = false;
-    $('#reply-label').textContent = `Replying to #${state.replyTo}${state.replyAuthor ? ` · @${state.replyAuthor}` : ''}`;
+    const target = (room.messages || []).find((msg) => msg.seq === state.replyTo);
+    const authorName = state.replyAuthor || (target && target.author) || '';
+    const display = !authorName ? 'message' : authorName === HUMAN ? 'yourself' : `@${authorName}`;
+    $('#reply-author').textContent = display;
+    $('#reply-seq').textContent = `#${state.replyTo}`;
+    const preview = $('#reply-preview');
+    const body = target && target.body ? target.body.replace(/\s+/g, ' ').trim() : '';
+    if (body) {
+      preview.textContent = body;
+      preview.classList.remove('is-missing');
+    } else {
+      preview.textContent = 'Original message is not in the loaded history.';
+      preview.classList.add('is-missing');
+    }
+    replyBar.hidden = false;
   } else {
-    replyChip.hidden = true;
+    replyBar.hidden = true;
   }
 
-  let hint = "Messages arrive in each agent's inbox on its next turn.";
-  if (state.targetAgent && state.composerKind === 'ask') {
-    hint = `Ask stays in @${state.targetAgent}'s open asks until answered.`;
-  } else if (state.targetAgent) {
-    hint = `Delivered to @${state.targetAgent}'s inbox on its next turn.`;
+  renderComposerMentions(room);
+  const mentions = mentionedAgents(room, ($('#composer-body') && $('#composer-body').value) || '');
+  const target = mentions[0] || '';
+  let hint = 'Goes to everyone in the room. Type @ to mention an agent.';
+  if (target && mentions.length > 1) {
+    hint =
+      state.composerKind === 'ask'
+        ? `Ask is addressed to @${target} (first mention); all mentioned agents can still read it.`
+        : `Delivered to @${target}'s inbox (first mention); all mentioned agents can still read it.`;
+  } else if (target && state.composerKind === 'ask') {
+    hint = `Ask stays in @${target}'s open asks until answered.`;
+  } else if (target) {
+    hint = `Delivered to @${target}'s inbox on its next turn.`;
   } else if (state.composerKind === 'ask') {
-    hint = 'Ask stays open until an agent answers with an answer reply.';
+    hint = 'Ask goes to everyone and stays open until an agent answers with an answer reply. Type @ to mention an agent.';
   }
   $('#composer-mode-hint').textContent = hint;
-  $('#composer-body').title = 'Enter to send · Shift+Enter for a new line';
+  $('#composer-body').title = 'Enter to send · Shift+Enter for a new line · Type @ to mention an agent';
 }
 
 function showComposerError(message) {
@@ -1330,6 +1990,93 @@ function clearComposerError() {
   $('#composer-body').removeAttribute('aria-invalid');
 }
 
+function renderAttachments() {
+  const box = $('#composer-attachments');
+  if (!box) return;
+  clear(box);
+  if (!state.attachments.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  state.attachments.forEach((item, index) => {
+    box.appendChild(
+      el(
+        'span',
+        { class: 'attachment-chip' },
+        icon(item.kind === 'image' ? 'file' : 'paperclip', 'icon icon-sm'),
+        el('span', { class: 'attachment-name', title: item.name }, item.name),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'attachment-remove',
+            'aria-label': `Remove ${item.name}`,
+            title: 'Remove attachment',
+            onclick: () => {
+              state.attachments.splice(index, 1);
+              renderAttachments();
+            },
+          },
+          '×'
+        )
+      )
+    );
+  });
+}
+
+function clearAttachments() {
+  state.attachments = [];
+  state.uploading = 0;
+  renderAttachments();
+}
+
+async function uploadFiles(files) {
+  const room = currentRoom();
+  if (!room) return;
+  for (const file of Array.from(files || [])) {
+    if (!file) continue;
+    if (file.size > 8 * 1024 * 1024) {
+      showComposerError(`${file.name || 'File'} is over the 8 MB upload limit.`);
+      continue;
+    }
+    state.uploading += 1;
+    try {
+      const response = await fetch(
+        `/api/rooms/${encodeURIComponent(room.id)}/upload?name=${encodeURIComponent(file.name || 'file')}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          body: file,
+        }
+      );
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch (err) {
+        payload = null;
+      }
+      if (!response.ok) {
+        throw new Error((payload && payload.error) || `Upload failed (${response.status})`);
+      }
+      const data = (payload && payload.data) || {};
+      state.attachments.push({
+        kind: data.kind || 'file',
+        id: data.id,
+        name: data.name || file.name || 'file',
+        url: data.url,
+        size: data.size || file.size,
+      });
+      renderAttachments();
+      clearComposerError();
+    } catch (err) {
+      showComposerError(err.message || 'Could not upload the file.');
+    } finally {
+      state.uploading = Math.max(0, state.uploading - 1);
+    }
+  }
+}
+
 function setSending(sending) {
   state.sending = sending;
   const button = $('#send-btn');
@@ -1346,22 +2093,32 @@ async function handleComposerSubmit(event) {
   const bodyEl = $('#composer-body');
   const body = bodyEl.value.trim();
   clearComposerError();
+  const hasAttachments = state.attachments.length > 0;
 
-  if (!body) {
+  if (!body && !hasAttachments) {
     showComposerError('Write a message first.');
     bodyEl.focus();
     return;
   }
-  const byteCount = new TextEncoder().encode(body).length;
+  if (state.uploading > 0) {
+    showComposerError('Wait for the upload to finish, then send.');
+    return;
+  }
+  const outgoingBody = body || `Attached: ${state.attachments.map((item) => item.name).join(', ')}`;
+  const byteCount = new TextEncoder().encode(outgoingBody).length;
   if (byteCount > MAX_BODY_BYTES) {
     showComposerError('Message is over the 8 KB board limit. Shorten it and try again.');
     bodyEl.focus();
     return;
   }
 
-  const payload = { author: HUMAN, kind: state.composerKind, body };
-  if (state.targetAgent) payload.to = state.targetAgent;
+  const mentioned = mentionedAgents(room, outgoingBody);
+  const payload = { author: HUMAN, kind: state.composerKind, body: outgoingBody, session: HUMAN_SESSION };
+  if (mentioned.length) payload.to = mentioned[0];
   if (state.replyTo) payload.reply_to = state.replyTo;
+  if (hasAttachments) {
+    payload.refs = state.attachments.map(({ kind, id, name, url, size }) => ({ kind, id, name, url, size }));
+  }
 
   setSending(true);
   try {
@@ -1371,9 +2128,11 @@ async function handleComposerSubmit(event) {
     });
     const seq = result && result.data && result.data.seq;
     bodyEl.value = '';
+    clearAttachments();
+    closeMentionPopup();
     state.replyTo = null;
     state.replyAuthor = '';
-    if (state.composerKind === 'answer') state.composerKind = 'note';
+    if (state.composerKind === 'answer') state.composerKind = 'ask';
     syncComposer(room);
     showToast(seq ? `Posted #${seq}` : 'Message posted', 'success');
     await refreshState({ silent: true });
@@ -1387,10 +2146,406 @@ async function handleComposerSubmit(event) {
   }
 }
 
+// --------------------------------------------------------------------------- pinned messages
+
+async function togglePin(msg) {
+  const room = currentRoom();
+  if (!room || !msg) return;
+  const pinned = !msg.pinned;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/messages/${msg.seq}/pin`, {
+      method: 'POST',
+      body: { author: HUMAN, session: HUMAN_SESSION, pinned },
+    });
+    showToast(pinned ? `Pinned message #${msg.seq}` : `Unpinned message #${msg.seq}`, 'success');
+    state.messagesSig = '';
+    state.pinsSig = '';
+    await refreshState();
+  } catch (err) {
+    showToast(err.message || 'Could not update the pin.', 'error');
+  }
+}
+
+function renderPinCard(msg) {
+  const isHuman = msg.author === HUMAN;
+  const card = el('article', { class: `pin-card kind-${msg.kind}`, dataset: { seq: String(msg.seq) } });
+  const avatar = el(
+    'span',
+    { class: `avatar ${avatarClass(msg.author)}`, 'aria-hidden': 'true' },
+    avatarText(msg.author)
+  );
+  const head = el(
+    'div',
+    { class: 'pin-card-head' },
+    el(
+      'span',
+      { class: 'message-author' },
+      isHuman ? 'You' : msg.author,
+      isHuman ? el('span', { class: 'at' }, ' · human') : null
+    ),
+    el('span', { class: 'kind-badge' }, msg.kind || 'note'),
+    el(
+      'div',
+      { class: 'pin-card-tools' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary btn-small',
+          title: `Jump to message #${msg.seq}`,
+          onclick: () => jumpToPinned(msg.seq),
+        },
+        icon('arrow-right', 'icon icon-sm'),
+        el('span', {}, 'Jump')
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-ghost btn-small pin-unpin-btn',
+          title: `Unpin message #${msg.seq}`,
+          onclick: () => togglePin(msg),
+        },
+        icon('pin', 'icon icon-sm'),
+        el('span', {}, 'Unpin')
+      )
+    )
+  );
+  const meta = el(
+    'div',
+    { class: 'message-meta' },
+    el('span', { title: fullTime(msg.created_at) }, relativeTime(msg.created_at)),
+    el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'),
+    el('span', {}, `#${msg.seq}`)
+  );
+  if (msg.to) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(el('span', {}, `to @${msg.to}`));
+  }
+  if (msg.reply_to) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(el('span', {}, `reply → #${msg.reply_to}`));
+  }
+  meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+  meta.appendChild(
+    el(
+      'span',
+      { class: 'meta-pin', title: msg.pinned_at ? fullTime(msg.pinned_at) : 'Pinned' },
+      icon('pin'),
+      msg.pinned_at ? `pinned ${relativeTime(msg.pinned_at)}` : 'pinned'
+    )
+  );
+  if (msg.edited_at) {
+    meta.appendChild(el('span', { class: 'meta-sep', 'aria-hidden': 'true' }, '·'));
+    meta.appendChild(el('span', { title: fullTime(msg.edited_at) }, 'edited'));
+  }
+  const main = el(
+    'div',
+    { class: 'pin-card-main' },
+    head,
+    meta,
+    el('p', { class: 'message-body' }, msg.body || '')
+  );
+  const refRow = renderRefsRow(msg.refs);
+  if (refRow) main.appendChild(refRow);
+  card.appendChild(avatar);
+  card.appendChild(main);
+  return card;
+}
+
+function renderPins(room, { force = false } = {}) {
+  const pins = (room && room.pins) || [];
+  const countEl = $('#pins-count');
+  if (countEl) {
+    countEl.hidden = pins.length === 0;
+    countEl.textContent = String(pins.length);
+  }
+  const openBtn = $('#pins-open-btn');
+  if (openBtn) {
+    openBtn.classList.toggle('has-pins', pins.length > 0);
+    openBtn.setAttribute('aria-label', `Open pinned messages (${pins.length})`);
+    openBtn.title = pins.length
+      ? `${pins.length} pinned message${pins.length === 1 ? '' : 's'}`
+      : 'No pinned messages yet';
+  }
+  const dialog = $('#pins-dialog');
+  if (!room || !dialog) return;
+  const subtitle = $('#pins-subtitle');
+  if (subtitle) subtitle.textContent = `Important messages from #${room.id}, saved for quick reference.`;
+  const signature = JSON.stringify([
+    room.id,
+    pins.map((p) => [p.seq, p.kind, p.author, p.edited_at || '', p.pinned_at || '', p.body || '', p.refs || []]),
+  ]);
+  if (!force && signature === state.pinsSig) return;
+  state.pinsSig = signature;
+  const list = $('#pins-list');
+  clear(list);
+  if (!pins.length) {
+    list.appendChild(
+      el(
+        'div',
+        { class: 'pins-empty' },
+        icon('pin', 'icon pins-empty-icon'),
+        el('h3', {}, 'No pinned messages yet'),
+        el('p', {}, 'Use Pin on any message to save it here for quick reference.')
+      )
+    );
+    return;
+  }
+  for (const msg of pins) list.appendChild(renderPinCard(msg));
+}
+
+function openPinsDialog(opener) {
+  const dialog = $('#pins-dialog');
+  if (!dialog) return;
+  state.pinsOpener = opener || document.activeElement;
+  const room = currentRoom();
+  if (room) renderPins(room, { force: true });
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#pins-close').focus(), 0);
+}
+
+function closePinsDialog() {
+  const dialog = $('#pins-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+function jumpToPinned(seq) {
+  closePinsDialog();
+  const room = currentRoom();
+  if (!room) return;
+  const loaded = (room.messages || []).some((m) => Number(m.seq) === Number(seq));
+  if (!loaded) {
+    showToast(`Message #${seq} is older than the loaded messages.`, 'error');
+    return;
+  }
+  if (state.filterKind !== 'all' || state.search.trim()) {
+    state.filterKind = 'all';
+    state.search = '';
+    const search = $('#feed-search');
+    if (search) search.value = '';
+    renderFilters(room);
+    state.messagesSig = '';
+    renderMessages(room);
+  }
+  scrollToMessage(seq);
+}
+
+// --------------------------------------------------------------------------- message edit/delete + room directive
+
+function openEditMessageDialog(msg) {
+  if (!msg || msg.author !== HUMAN) return;
+  const dialog = $('#edit-message-dialog');
+  const room = currentRoom();
+  state.editMessageSeq = msg.seq;
+  state.editMessageRoom = (room && room.id) || msg.room || '';
+  state.editMessageOpener = document.activeElement;
+  state.savingEditMessage = false;
+  $('#edit-message-title').textContent = `Edit message #${msg.seq} in #${state.editMessageRoom}`;
+  $('#edit-message-kind').value = msg.kind || 'note';
+  $('#edit-message-body').value = msg.body || '';
+  const error = $('#edit-message-error');
+  error.hidden = true;
+  error.textContent = '';
+  const button = $('#edit-message-save');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Save changes';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#edit-message-body').focus(), 0);
+}
+
+function closeEditMessageDialog() {
+  const dialog = $('#edit-message-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function handleEditMessageSubmit(event) {
+  event.preventDefault();
+  if (state.savingEditMessage || !state.editMessageSeq) return;
+  const room = state.editMessageRoom || (currentRoom() && currentRoom().id);
+  const bodyInput = $('#edit-message-body');
+  const body = bodyInput.value.trim();
+  const errorEl = $('#edit-message-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  if (!body) {
+    errorEl.textContent = 'Write the message text first.';
+    errorEl.hidden = false;
+    bodyInput.focus();
+    return;
+  }
+  if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
+    errorEl.textContent = 'Message is over the 8 KB board limit. Shorten it and try again.';
+    errorEl.hidden = false;
+    bodyInput.focus();
+    return;
+  }
+  const button = $('#edit-message-save');
+  const seq = state.editMessageSeq;
+  state.savingEditMessage = true;
+  setButtonBusy(button, true, 'Saving…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room)}/messages/${seq}`, {
+      method: 'PATCH',
+      body: {
+        author: HUMAN,
+        kind: $('#edit-message-kind').value,
+        body,
+        session: HUMAN_SESSION,
+      },
+    });
+    closeEditMessageDialog();
+    showToast(`Message #${seq} updated`, 'success');
+    state.messagesSig = '';
+    await refreshState();
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not update the message.';
+    errorEl.hidden = false;
+    bodyInput.focus();
+  } finally {
+    state.savingEditMessage = false;
+    setButtonBusy(button, false);
+  }
+}
+
+function openDeleteMessageDialog(msg) {
+  if (!msg || msg.author !== HUMAN) return;
+  const dialog = $('#delete-message-dialog');
+  const room = currentRoom();
+  state.deleteMessageSeq = msg.seq;
+  state.deleteMessageRoom = (room && room.id) || msg.room || '';
+  state.deleteMessageOpener = document.activeElement;
+  state.deletingMessage = false;
+  $('#delete-message-name').textContent = `message #${msg.seq}`;
+  const error = $('#delete-message-error');
+  error.hidden = true;
+  error.textContent = '';
+  const button = $('#delete-message-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Delete message';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#delete-message-cancel').focus(), 0);
+}
+
+function closeDeleteMessageDialog() {
+  const dialog = $('#delete-message-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function confirmDeleteMessage() {
+  if (state.deletingMessage || !state.deleteMessageSeq) return;
+  const room = state.deleteMessageRoom || (currentRoom() && currentRoom().id);
+  const seq = state.deleteMessageSeq;
+  const errorEl = $('#delete-message-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#delete-message-confirm');
+  state.deletingMessage = true;
+  setButtonBusy(button, true, 'Deleting…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room)}/messages/${seq}`, {
+      method: 'DELETE',
+      body: { author: HUMAN, session: HUMAN_SESSION },
+    });
+    closeDeleteMessageDialog();
+    showToast(`Message #${seq} deleted`, 'success');
+    await refreshState({ silent: true });
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not delete the message.';
+    errorEl.hidden = false;
+  } finally {
+    state.deletingMessage = false;
+    setButtonBusy(button, false);
+  }
+}
+
+function openDirectiveDialog(opener) {
+  const room = currentRoom();
+  if (!room) return;
+  const dialog = $('#directive-dialog');
+  state.directiveOpener = opener || document.activeElement;
+  state.savingDirective = false;
+  $('#directive-title').textContent = `Edit #${room.id} directive`;
+  $('#directive-purpose').value = room.purpose || '';
+  const error = $('#directive-error');
+  error.hidden = true;
+  error.textContent = '';
+  const button = $('#directive-save');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Save directive';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#directive-purpose').focus(), 0);
+}
+
+function closeDirectiveDialog() {
+  const dialog = $('#directive-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function handleDirectiveSubmit(event) {
+  event.preventDefault();
+  if (state.savingDirective) return;
+  const room = currentRoom();
+  if (!room) return;
+  const input = $('#directive-purpose');
+  const purpose = input.value.trim();
+  const errorEl = $('#directive-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#directive-save');
+  state.savingDirective = true;
+  setButtonBusy(button, true, 'Saving…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}`, {
+      method: 'PATCH',
+      body: { purpose, author: HUMAN, session: HUMAN_SESSION },
+    });
+    closeDirectiveDialog();
+    showToast('Room directive updated', 'success');
+    await refreshState({ silent: true });
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not update the directive.';
+    errorEl.hidden = false;
+    input.focus();
+  } finally {
+    state.savingDirective = false;
+    setButtonBusy(button, false);
+  }
+}
+
 // --------------------------------------------------------------------------- prompts / integration kit
 
 function promptAuthor() {
   return ($('#connect-author').value.trim() || 'codex').replace(/\s+/g, '-');
+}
+
+function nextFreeAuthor(base, live) {
+  const name = (base || 'codex').replace(/\s+/g, '-').slice(0, 64);
+  if (!live.has(name)) return name;
+  let number = 2;
+  while (true) {
+    const suffix = `-${number}`;
+    const candidate = name.slice(0, 64 - suffix.length) + suffix;
+    if (!live.has(candidate)) return candidate;
+    number += 1;
+  }
+}
+
+function syncConnectAuthor(room) {
+  const input = $('#connect-author');
+  if (!input) return false;
+  const current = input.value.trim() || 'codex';
+  const live = new Set(
+    ((room && room.roster) || [])
+      .filter((entry) => entry.session_state === 'live' && entry.author !== HUMAN)
+      .map((entry) => entry.author)
+  );
+  if (!live.has(current)) return false;
+  const next = nextFreeAuthor(current, live);
+  if (next === current) return false;
+  input.value = next;
+  updateConnectPrompt();
+  return true;
 }
 
 function promptRoom() {
@@ -1404,8 +2559,33 @@ function promptPurpose(room) {
   return `Shared findings for ${room}`;
 }
 
-function buildAgentPrompt(author, room, meta, purpose) {
+function promptInstructions() {
+  const input = $('#connect-instructions');
+  return input ? input.value.trim() : '';
+}
+
+function promptProject(room) {
+  const current = currentRoom();
+  if (current && current.id === room && current.project) return current.project;
+  const match = ((state.data && state.data.rooms) || []).find((item) => item.id === room);
+  return (match && match.project) || 'default';
+}
+
+function idleCommand(meta, room, author) {
+  return `"${meta.python}" "${meta.idle || 'client/idle.py'}" ${room} --as ${author}`;
+}
+
+function projectInfoLines(projectInfo) {
+  if (!projectInfo) return [];
+  return [
+    `Project: ${projectInfo.id}`,
+    `Project root (cwd): ${projectInfo.root_path || '(not set)'}`,
+  ];
+}
+
+function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instructions = '') {
   const url = meta.board_url;
+  const idle = idleCommand(meta, room, author);
   return [
     `Connect to the local agent-board and work in room "${room}" as author "${author}".`,
     '',
@@ -1413,6 +2593,8 @@ function buildAgentPrompt(author, room, meta, purpose) {
     `MCP server: ${meta.server}`,
     `Python: ${meta.python}`,
     `Purpose: ${purpose}`,
+    ...projectInfoLines(projectInfo),
+    ...(instructions ? ['', 'User instructions:', instructions] : []),
     'If your client supports MCP, register the server with that command and script path. Otherwise use the CLI or HTTP API below.',
     '',
     'Working rules:',
@@ -1420,23 +2602,34 @@ function buildAgentPrompt(author, room, meta, purpose) {
     `2. Before editing shared files, call board_claim(room="${room}", author="${author}", paths=[...], reason="..."). Call board_release when done.`,
     `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
     '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Address one agent with to="<author>".',
-    '5. You cannot receive messages mid-turn. Read at the start of a turn and post before you finish.',
+    '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish.',
+    '6. Status is either "online" or "offline". There is no separate busy state: post kind="status" body="online" when you start work and stay online while you work or wait. Online agents can receive new messages; offline agents are dead until the user wakes them.',
+    '7. Before you post body="offline", always check the board/inbox one last time, then idle for a reasonable time (at least 5 minutes; the idle script below does this by default) so the human can reply. Only then go offline.',
+    '8. Idling action (agents without hooks): when your turn work is done, run this command to stay online and wait for new messages:',
+    `   ${idle}`,
+    '   It posts status online, keeps your author alive, blocks until new mail arrives or 5 minutes pass, prints new mail, and exits. With no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
+    '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
     '',
     'CLI fallback:',
     `  "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "..."`,
+    `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "screenshot" --attach ./shot.png`,
+    `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind status --body "online"`,
+    `  ${idle}`,
     '',
     'HTTP API fallback:',
     `  curl -s -X POST ${url}/api/rooms/${room}/inbox -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
+    `  curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H "Content-Type: image/png" --data-binary @shot.png`,
     `  curl -s -X POST ${url}/api/rooms/${room}/messages -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
     `  curl -s "${url}/api/rooms/${room}/messages?since=0&limit=50"`,
   ].join('\n');
 }
 
-function buildFreebuffPrompt(author, room, meta, purpose) {
+function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, instructions = '') {
   const url = meta.board_url;
   const py = meta.python;
   const cli = meta.client;
+  const idle = idleCommand(meta, room, author);
   return [
     `You are Freebuff, working in a terminal with file access. Connect to the local agent-board room "${room}" as author "${author}" and keep the room updated while you work.`,
     '',
@@ -1445,38 +2638,53 @@ function buildFreebuffPrompt(author, room, meta, purpose) {
     `MCP server: ${meta.server}`,
     `CLI: ${cli}`,
     `Purpose: ${purpose}`,
+    ...projectInfoLines(projectInfo),
+    ...(instructions ? ['', 'User instructions:', instructions] : []),
     '',
     'First turn:',
     '1. Join the room and read your inbox from the terminal:',
     `   "${py}" "${cli}" join ${room} --as ${author}`,
     `   "${py}" "${cli}" inbox ${room} --as ${author}`,
-    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API.',
+    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
     '3. To register the MCP server in an MCP-capable client:',
     `   cd "${meta.root}" && "${py}" "${meta.install}" --config ~/.agents/mcp.json`,
     '',
     'Working rules:',
     '- Start every turn with board_inbox / inbox. Read new messages, open asks, and file claims.',
     '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
-    '- Post short findings, status, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
+    '- Post short findings, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
-    '- You cannot receive messages mid-turn. Read at the start of a turn and post before you finish.',
+    '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish.',
+    '- Status is either "online" or "offline". There is no separate busy state: post kind=status body="online" while you work or wait. Online agents can receive new messages; offline agents are dead until the user wakes them.',
+    '- Before you post body="offline", always check the board/inbox one last time, then idle for a reasonable time (at least 5 minutes; the idle script below does this by default) so the human can reply. Only then go offline.',
+    '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
+    '',
+    'Idling action (agents without hooks):',
+    'When your turn work is done, run this command from the terminal:',
+    `   ${idle}`,
+    'It posts status online, keeps your author alive, blocks until a new message arrives or 5 minutes pass, prints new messages, and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
     '',
     'CLI quick reference:',
     `   "${py}" "${cli}" claim ${room} --as ${author} <path> --reason "why"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind status --body "online"`,
+    `   ${idle}`,
     `   "${py}" "${cli}" post ${room} --as ${author} --kind note --body "finding"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind note --body "screenshot" --attach ./shot.png`,
     `   "${py}" "${cli}" post ${room} --as ${author} --kind ask --to codex --body "question"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind status --body "offline"`,
     `   "${py}" "${cli}" release ${room} --as ${author}`,
     `   "${py}" "${cli}" asks ${room}`,
     `   "${py}" "${cli}" roster ${room}`,
     '',
     'HTTP API fallback:',
     `  curl -s -X POST ${url}/api/rooms/${room}/inbox -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
+    `  curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H "Content-Type: image/png" --data-binary @shot.png`,
     `  curl -s -X POST ${url}/api/rooms/${room}/messages -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
     `  curl -s "${url}/api/rooms/${room}/messages?since=0&limit=50"`,
   ].join('\n');
 }
 
-function buildClientSetup(client, author, room, meta, purpose) {
+function buildClientSetup(client, author, room, meta, purpose, project = 'default', instructions = '') {
   const isCursor = client === 'cursor';
   const commands = isCursor
     ? [
@@ -1496,20 +2704,24 @@ function buildClientSetup(client, author, room, meta, purpose) {
     '# 2) Put this in .agent-board.json at the root of the project the agent works in',
     '{',
     `  "room": ${JSON.stringify(room)},`,
+    `  "project": ${JSON.stringify(project)},`,
     `  "purpose": ${JSON.stringify(purpose)},`,
     '  "require_post": true',
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. Status is online while you work or wait; there is no separate busy state. Before you go offline, check board_inbox and idle for a few minutes so the human can reply, then post offline.`,
+    ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
 
-function buildApiReference(author, room, meta) {
+function buildApiReference(author, room, meta, instructions = '') {
   const url = meta.board_url;
+  const idle = idleCommand(meta, room, author);
   return [
     `Board URL: ${url}`,
     `Room: ${room}   Author: ${author}`,
+    ...(instructions ? ['', 'User instructions:', instructions] : []),
     '',
     '# Join the room (idempotent)',
     `curl -s -X POST ${url}/api/rooms/${room}/join -H 'Content-Type: application/json' -d '{"author":"${author}","purpose":"shared findings"}'`,
@@ -1523,18 +2735,31 @@ function buildApiReference(author, room, meta) {
     '# Post a note (or kind=ask / answer / artifact / decision / status)',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"hello from the agent"}'`,
     '',
+    '# Status is online or offline (no separate busy state). Post online while working or waiting.',
+    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
+    '',
+    '# Before going offline: check the inbox, then idle for a reasonable time (5 minutes by default).',
+    '# Idling action (agents without hooks): stay online and block until new mail arrives or 5 minutes pass.',
+    '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
+    idle,
+    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
+    '',
+    '# Upload a file or image (raw bytes). Put the returned url in a message ref',
+    `curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H 'Content-Type: image/png' --data-binary @shot.png`,
+    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"screenshot","refs":[{"kind":"image","id":"<stored id>","name":"shot.png","url":"/uploads/<stored id>"}]}'`,
+    '',
     '# Claim files before editing, then release them',
     `curl -s -X POST ${url}/api/rooms/${room}/claim -H 'Content-Type: application/json' -d '{"author":"${author}","paths":["src/example.py"],"reason":"editing"}'`,
     `curl -s -X POST ${url}/api/rooms/${room}/release -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
   ].join('\n');
 }
 
-function buildPrompt(tab, author, room, meta, purpose) {
-  if (tab === 'freebuff') return buildFreebuffPrompt(author, room, meta, purpose);
-  if (tab === 'claude') return buildClientSetup('claude', author, room, meta, purpose);
-  if (tab === 'cursor') return buildClientSetup('cursor', author, room, meta, purpose);
-  if (tab === 'api') return buildApiReference(author, room, meta);
-  return buildAgentPrompt(author, room, meta, purpose);
+function buildPrompt(tab, author, room, meta, purpose, project, projectInfo = null, instructions = '') {
+  if (tab === 'freebuff') return buildFreebuffPrompt(author, room, meta, purpose, projectInfo, instructions);
+  if (tab === 'claude') return buildClientSetup('claude', author, room, meta, purpose, project, instructions);
+  if (tab === 'cursor') return buildClientSetup('cursor', author, room, meta, purpose, project, instructions);
+  if (tab === 'api') return buildApiReference(author, room, meta, instructions);
+  return buildAgentPrompt(author, room, meta, purpose, projectInfo, instructions);
 }
 
 function updateConnectPrompt() {
@@ -1542,9 +2767,12 @@ function updateConnectPrompt() {
   const author = promptAuthor();
   const room = promptRoom();
   const purpose = promptPurpose(room);
+  const project = promptProject(room);
+  const projectInfo = projectList().find((item) => item.id === project) || null;
+  const instructions = promptInstructions();
   const tab = state.connectTab;
   const copy = TAB_COPY[tab] || TAB_COPY.agent;
-  const text = buildPrompt(tab, author, room, meta, purpose);
+  const text = buildPrompt(tab, author, room, meta, purpose, project, projectInfo, instructions);
   state.promptCache = text;
   $('#connect-prompt').textContent = text;
   $('#connect-tab-label').textContent = copy.label;
@@ -1587,6 +2815,7 @@ function openConnectDialog(options = {}) {
     roomInput.value = onboardRoom || 'proj-alpha';
   }
   setConnectTab(options.tab || 'agent', false);
+  syncConnectAuthor(currentRoom());
   updateConnectPrompt();
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => authorInput.focus(), 0);
@@ -1602,12 +2831,16 @@ function copyAgentPromptForRoom(roomId) {
   const author = ($('#connect-author').value.trim() || 'codex').replace(/\s+/g, '-');
   const rawRoom = roomId || state.selectedRoom || ($('#onboard-room') && $('#onboard-room').value.trim()) || 'proj-alpha';
   const room = rawRoom.replace(/\s+/g, '-');
-  return copyText(buildAgentPrompt(author, room, meta, promptPurpose(room)), 'Agent prompt copied');
+  return copyText(
+    buildAgentPrompt(author, room, meta, promptPurpose(room), null, promptInstructions()),
+    'Agent prompt copied'
+  );
 }
 
 // --------------------------------------------------------------------------- dialogs
 
-function openRoomDialog() {
+function openRoomDialog(projectId) {
+  const requested = typeof projectId === 'string' ? projectId : '';
   const opener = document.activeElement;
   const inSidebar = opener && opener.closest && opener.closest('#sidebar');
   state.roomOpener = inSidebar && window.innerWidth <= 1020 ? $('#menu-btn') : opener;
@@ -1615,6 +2848,24 @@ function openRoomDialog() {
   const dialog = $('#room-dialog');
   $('#room-form').reset();
   clearRoomFormError();
+  const select = $('#new-room-project');
+  const projects = projectList();
+  populateProjectSelect(select, projects);
+  const room = currentRoom();
+  const preferred = requested || (room && room.project) || 'default';
+  if (requested && select && !Array.from(select.options).some((option) => option.value === requested)) {
+    select.appendChild(el('option', { value: requested }, requested));
+  }
+  if (select && Array.from(select.options).some((option) => option.value === preferred)) {
+    select.value = preferred;
+  }
+  const title = $('#new-room-title');
+  if (title) {
+    const chosen = projects.find((project) => project.id === preferred);
+    const label = (chosen && (chosen.name || chosen.id)) || preferred;
+    title.textContent = requested ? `Create a room in ${label}` : 'Create a room';
+    dialog.dataset.project = requested || preferred;
+  }
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => $('#new-room-input').focus(), 0);
 }
@@ -1622,6 +2873,133 @@ function openRoomDialog() {
 function closeRoomDialog() {
   const dialog = $('#room-dialog');
   if (dialog.open) dialog.close();
+}
+
+function openProjectDialog() {
+  const opener = document.activeElement;
+  const inSidebar = opener && opener.closest && opener.closest('#sidebar');
+  state.projectOpener = inSidebar && window.innerWidth <= 1020 ? $('#menu-btn') : opener;
+  closeSidebar({ restoreFocus: false });
+  const dialog = $('#project-dialog');
+  $('#project-form').reset();
+  clearProjectFormError();
+  state.creatingProject = false;
+  state.editingProject = false;
+  state.editProjectId = '';
+  const eyebrow = $('#project-eyebrow');
+  if (eyebrow) eyebrow.textContent = 'New project';
+  const title = $('#new-project-title');
+  if (title) title.textContent = 'Create a project';
+  const submitLabel = $('#project-submit-label');
+  if (submitLabel) submitLabel.textContent = 'Create project';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#new-project-name').focus(), 0);
+}
+
+function openEditProjectDialog(projectId, opener) {
+  const project = projectList().find((item) => item.id === projectId);
+  if (!project) return;
+  const inSidebar = opener && opener.closest && opener.closest('#sidebar');
+  state.projectOpener =
+    inSidebar && window.innerWidth <= 1020 ? $('#menu-btn') : opener || document.activeElement;
+  closeSidebar({ restoreFocus: false });
+  const dialog = $('#project-dialog');
+  $('#project-form').reset();
+  clearProjectFormError();
+  state.creatingProject = false;
+  state.editingProject = true;
+  state.editProjectId = projectId;
+  $('#new-project-name').value = project.name || projectId;
+  $('#new-project-purpose').value = project.purpose || '';
+  $('#new-project-root').value = project.root_path || '';
+  const eyebrow = $('#project-eyebrow');
+  if (eyebrow) eyebrow.textContent = 'Edit project';
+  const title = $('#new-project-title');
+  if (title) title.textContent = `Edit ${project.name || projectId}`;
+  const submitLabel = $('#project-submit-label');
+  if (submitLabel) submitLabel.textContent = 'Save changes';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#new-project-name').focus(), 0);
+}
+
+function closeProjectDialog() {
+  const dialog = $('#project-dialog');
+  if (dialog.open) dialog.close();
+}
+
+function clearProjectFormError() {
+  const error = $('#new-project-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  for (const id of ['#new-project-name', '#new-project-purpose', '#new-project-root']) {
+    const node = $(id);
+    if (node) node.classList.remove('is-invalid');
+  }
+}
+
+async function handleProjectSubmit(event) {
+  event.preventDefault();
+  clearProjectFormError();
+  const nameInput = $('#new-project-name');
+  const errorEl = $('#new-project-error');
+  const name = nameInput.value.trim();
+  if (!name) {
+    errorEl.textContent = 'Enter a project name, for example agent-board.';
+    errorEl.hidden = false;
+    nameInput.classList.add('is-invalid');
+    nameInput.focus();
+    return;
+  }
+  const button = $('#new-project-submit');
+  const editingId = state.editProjectId;
+  state.creatingProject = !editingId;
+  state.editingProject = Boolean(editingId);
+  setButtonBusy(button, true, editingId ? 'Saving…' : 'Creating…');
+  try {
+    const body = {
+      name,
+      purpose: $('#new-project-purpose').value.trim(),
+      root_path: $('#new-project-root').value.trim(),
+    };
+    if (editingId) {
+      body.author = HUMAN;
+      body.session = HUMAN_SESSION;
+      await api(`/api/projects/${encodeURIComponent(editingId)}`, { method: 'PATCH', body });
+      closeProjectDialog();
+      await refreshState({ silent: true });
+      showToast(`Project ${name} updated`, 'success');
+      return;
+    }
+    const result = await api('/api/projects', { method: 'POST', body });
+    const created = (result && result.data && result.data.project) || {};
+    const projectId =
+      created.id ||
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    closeProjectDialog();
+    expandProject(projectId);
+    await refreshState({ silent: true });
+    for (const id of ['#onboard-project', '#new-room-project']) {
+      const select = $(id);
+      if (select && Array.from(select.options).some((option) => option.value === projectId)) {
+        select.value = projectId;
+      }
+    }
+    showToast(`Project ${created.name || name} is ready`, 'success');
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not create the project.';
+    errorEl.hidden = false;
+    nameInput.classList.add('is-invalid');
+    nameInput.focus();
+  } finally {
+    state.creatingProject = false;
+    state.editingProject = false;
+    setButtonBusy(button, false);
+  }
 }
 
 // --------------------------------------------------------------------------- room context menu + delete
@@ -1693,8 +3071,7 @@ async function confirmDeleteRoom() {
       state.search = '';
       state.replyTo = null;
       state.replyAuthor = '';
-      state.targetAgent = '';
-      state.composerKind = 'note';
+      state.composerKind = 'ask';
       state.firstMessageRender = true;
       const search = $('#feed-search');
       if (search) search.value = '';
@@ -1714,6 +3091,84 @@ async function confirmDeleteRoom() {
     errorEl.hidden = false;
   } finally {
     state.deletingRoom = false;
+    setButtonBusy(button, false);
+  }
+}
+
+function openDeleteProjectDialog(projectId, opener) {
+  const project = projectList().find((item) => item.id === projectId);
+  const label = (project && (project.name || project.id)) || projectId;
+  const dialog = $('#delete-project-dialog');
+  state.deleteProjectId = projectId;
+  state.deleteProjectOpener = opener || document.activeElement;
+  state.deletingProject = false;
+  $('#delete-project-name').textContent = label === projectId ? projectId : `${label} (${projectId})`;
+  $('#delete-project-error').hidden = true;
+  $('#delete-project-error').textContent = '';
+  const button = $('#delete-project-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Delete project';
+  delete button.dataset.label;
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#delete-project-cancel').focus(), 0);
+}
+
+function closeDeleteProjectDialog() {
+  const dialog = $('#delete-project-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function confirmDeleteProject() {
+  if (state.deletingProject || !state.deleteProjectId) return;
+  const projectId = state.deleteProjectId;
+  const project = projectList().find((item) => item.id === projectId);
+  const label = (project && (project.name || project.id)) || projectId;
+  const roomIds = new Set(
+    ((project && project.rooms) || [])
+      .concat(((state.data && state.data.rooms) || []).filter((room) => (room.project || 'default') === projectId))
+      .map((room) => room.id)
+  );
+  const activeRoom = currentRoom();
+  const wasActive = Boolean(activeRoom && activeRoom.project === projectId) || roomIds.has(state.selectedRoom);
+  const errorEl = $('#delete-project-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#delete-project-confirm');
+  state.deletingProject = true;
+  setButtonBusy(button, true, 'Deleting…');
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
+    const deletedId = (result && result.data && result.data.project) || projectId;
+    state.collapsedProjects.delete(deletedId);
+    saveCollapsedProjects();
+    if (wasActive) {
+      state.selectedRoom = '';
+      state.lastRenderedRoom = '';
+      state.lastRenderedSeq = 0;
+      state.filterKind = 'all';
+      state.search = '';
+      state.replyTo = null;
+      state.replyAuthor = '';
+      state.composerKind = 'ask';
+      state.firstMessageRender = true;
+      const search = $('#feed-search');
+      if (search) search.value = '';
+      localStorage.removeItem('ab-room');
+      writeHash('');
+      resetRenderSignatures();
+    } else {
+      state.roomsSig = '';
+    }
+    closeDeleteProjectDialog();
+    await refreshState({ silent: true });
+    showToast(`Project ${label} deleted`, 'success');
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not delete the project.';
+    errorEl.hidden = false;
+  } finally {
+    state.deletingProject = false;
     setButtonBusy(button, false);
   }
 }
@@ -1749,7 +3204,7 @@ function setButtonBusy(button, busy, busyText) {
   }
 }
 
-async function createRoom({ input, purposeInput, errorEl, button, fromDialog }) {
+async function createRoom({ input, purposeInput, projectInput, errorEl, button, fromDialog }) {
   clearRoomFormError();
   const raw = input.value.trim();
   if (!raw) {
@@ -1761,23 +3216,30 @@ async function createRoom({ input, purposeInput, errorEl, button, fromDialog }) 
   }
   setButtonBusy(button, true, 'Creating…');
   try {
-    const result = await api('/api/rooms', {
-      method: 'POST',
-      body: { room: raw, purpose: purposeInput.value.trim(), author: HUMAN },
-    });
+    const project = projectInput && projectInput.value ? projectInput.value : '';
+    const body = {
+      room: raw,
+      purpose: purposeInput.value.trim(),
+      author: HUMAN,
+      session: HUMAN_SESSION,
+    };
+    if (project) body.project = project;
+    const result = await api('/api/rooms', { method: 'POST', body });
     const createdId = (result && result.data && result.data.room) || raw;
+    const createdProject = (result && result.data && result.data.project) || project || 'default';
     if (fromDialog) closeRoomDialog();
     else {
       input.value = '';
       purposeInput.value = '';
     }
+    expandProject(createdProject);
     state.selectedRoom = createdId;
     state.filterKind = 'all';
     state.search = '';
     state.replyTo = null;
     state.replyAuthor = '';
-    state.targetAgent = '';
-    state.composerKind = 'note';
+    state.composerKind = 'ask';
+    clearAttachments();
     state.firstMessageRender = true;
     resetRenderSignatures();
     writeHash(createdId);
@@ -1819,6 +3281,20 @@ function closeSidebar({ restoreFocus = true } = {}) {
   state.sidebarOpener = null;
 }
 
+function openSettingsDialog(opener) {
+  const dialog = $('#settings-dialog');
+  if (!dialog) return;
+  closeSidebar({ restoreFocus: false });
+  state.settingsOpener = opener || document.activeElement;
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#settings-close').focus(), 0);
+}
+
+function closeSettingsDialog() {
+  const dialog = $('#settings-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
 function applyTheme(theme) {
   const value = theme === 'light' ? 'light' : 'dark';
   state.theme = value;
@@ -1853,9 +3329,22 @@ function bindEvents() {
     if (window.innerWidth > 1020) closeSidebar({ restoreFocus: false });
   });
 
-  // theme
+  // theme + settings dialog
   $('#theme-toggle').addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+  const settingsDialog = $('#settings-dialog');
+  $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
+  $('#settings-close').addEventListener('click', closeSettingsDialog);
+  $('#settings-done').addEventListener('click', closeSettingsDialog);
+  settingsDialog.addEventListener('click', (event) => {
+    if (event.target === settingsDialog) closeSettingsDialog();
+  });
+  settingsDialog.addEventListener('close', () => {
+    if (state.settingsOpener && document.contains(state.settingsOpener)) {
+      state.settingsOpener.focus();
+    }
+    state.settingsOpener = null;
   });
 
   // topbar
@@ -1878,6 +3367,7 @@ function bindEvents() {
     createRoom({
       input: $('#onboard-room'),
       purposeInput: $('#onboard-purpose'),
+      projectInput: $('#onboard-project'),
       errorEl: $('#onboard-error'),
       button: $('#onboard-submit'),
       fromDialog: false,
@@ -1898,7 +3388,36 @@ function bindEvents() {
   });
 
   // room dialog
-  $('#new-room-btn').addEventListener('click', openRoomDialog);
+  $('#project-form').addEventListener('submit', handleProjectSubmit);
+  $('#new-project-btn').addEventListener('click', openProjectDialog);
+  $('#project-close').addEventListener('click', closeProjectDialog);
+  $('#project-cancel').addEventListener('click', closeProjectDialog);
+  const projectDialog = $('#project-dialog');
+  projectDialog.addEventListener('cancel', (event) => {
+    if (state.creatingProject || state.editingProject) event.preventDefault();
+  });
+  projectDialog.addEventListener('click', (event) => {
+    if (event.target === projectDialog && !state.creatingProject && !state.editingProject) closeProjectDialog();
+  });
+  projectDialog.addEventListener('close', () => {
+    if (state.projectOpener && document.contains(state.projectOpener)) {
+      state.projectOpener.focus();
+    }
+    state.projectOpener = null;
+    state.editProjectId = '';
+    state.editingProject = false;
+  });
+  for (const id of ['#new-project-name', '#new-project-purpose', '#new-project-root']) {
+    const node = $(id);
+    if (node) {
+      node.addEventListener('input', () => {
+        node.classList.remove('is-invalid');
+        const error = $('#new-project-error');
+        error.hidden = true;
+        error.textContent = '';
+      });
+    }
+  }
   $('#room-close').addEventListener('click', closeRoomDialog);
   $('#room-cancel').addEventListener('click', closeRoomDialog);
   const roomDialog = $('#room-dialog');
@@ -1920,6 +3439,7 @@ function bindEvents() {
     createRoom({
       input: $('#new-room-input'),
       purposeInput: $('#new-room-purpose'),
+      projectInput: $('#new-room-project'),
       errorEl: $('#new-room-error'),
       button: $('#new-room-submit'),
       fromDialog: true,
@@ -1957,6 +3477,80 @@ function bindEvents() {
     state.deleteRoomOpener = null;
     state.deleteRoomId = '';
   });
+  const deleteProjectDialog = $('#delete-project-dialog');
+  $('#delete-project-close').addEventListener('click', closeDeleteProjectDialog);
+  $('#delete-project-cancel').addEventListener('click', closeDeleteProjectDialog);
+  $('#delete-project-confirm').addEventListener('click', confirmDeleteProject);
+  deleteProjectDialog.addEventListener('cancel', (event) => {
+    if (state.deletingProject) event.preventDefault();
+  });
+  deleteProjectDialog.addEventListener('click', (event) => {
+    if (event.target === deleteProjectDialog && !state.deletingProject) closeDeleteProjectDialog();
+  });
+  deleteProjectDialog.addEventListener('close', () => {
+    if (state.deleteProjectOpener && document.contains(state.deleteProjectOpener)) {
+      state.deleteProjectOpener.focus();
+    }
+    state.deleteProjectOpener = null;
+    state.deleteProjectId = '';
+  });
+
+  // room directive, message edit, message delete dialogs
+  $('#edit-purpose-btn').addEventListener('click', (event) => openDirectiveDialog(event.currentTarget));
+  const directiveDialog = $('#directive-dialog');
+  $('#directive-close').addEventListener('click', closeDirectiveDialog);
+  $('#directive-cancel').addEventListener('click', closeDirectiveDialog);
+  $('#directive-form').addEventListener('submit', handleDirectiveSubmit);
+  directiveDialog.addEventListener('cancel', (event) => {
+    if (state.savingDirective) event.preventDefault();
+  });
+  directiveDialog.addEventListener('click', (event) => {
+    if (event.target === directiveDialog && !state.savingDirective) closeDirectiveDialog();
+  });
+  directiveDialog.addEventListener('close', () => {
+    if (state.directiveOpener && document.contains(state.directiveOpener)) {
+      state.directiveOpener.focus();
+    }
+    state.directiveOpener = null;
+  });
+
+  const editMessageDialog = $('#edit-message-dialog');
+  $('#edit-message-close').addEventListener('click', closeEditMessageDialog);
+  $('#edit-message-cancel').addEventListener('click', closeEditMessageDialog);
+  $('#edit-message-form').addEventListener('submit', handleEditMessageSubmit);
+  editMessageDialog.addEventListener('cancel', (event) => {
+    if (state.savingEditMessage) event.preventDefault();
+  });
+  editMessageDialog.addEventListener('click', (event) => {
+    if (event.target === editMessageDialog && !state.savingEditMessage) closeEditMessageDialog();
+  });
+  editMessageDialog.addEventListener('close', () => {
+    if (state.editMessageOpener && document.contains(state.editMessageOpener)) {
+      state.editMessageOpener.focus();
+    }
+    state.editMessageOpener = null;
+    state.editMessageSeq = null;
+    state.editMessageRoom = '';
+  });
+
+  const deleteMessageDialog = $('#delete-message-dialog');
+  $('#delete-message-close').addEventListener('click', closeDeleteMessageDialog);
+  $('#delete-message-cancel').addEventListener('click', closeDeleteMessageDialog);
+  $('#delete-message-confirm').addEventListener('click', confirmDeleteMessage);
+  deleteMessageDialog.addEventListener('cancel', (event) => {
+    if (state.deletingMessage) event.preventDefault();
+  });
+  deleteMessageDialog.addEventListener('click', (event) => {
+    if (event.target === deleteMessageDialog && !state.deletingMessage) closeDeleteMessageDialog();
+  });
+  deleteMessageDialog.addEventListener('close', () => {
+    if (state.deleteMessageOpener && document.contains(state.deleteMessageOpener)) {
+      state.deleteMessageOpener.focus();
+    }
+    state.deleteMessageOpener = null;
+    state.deleteMessageSeq = null;
+    state.deleteMessageRoom = '';
+  });
 
   // connect dialog
   $('#rail-connect-btn').addEventListener('click', (event) =>
@@ -1974,6 +3568,7 @@ function bindEvents() {
   });
   $('#connect-author').addEventListener('input', updateConnectPrompt);
   $('#connect-room').addEventListener('input', updateConnectPrompt);
+  $('#connect-instructions').addEventListener('input', updateConnectPrompt);
   for (const button of $$('.tab-btn')) {
     button.addEventListener('click', () => setConnectTab(button.dataset.tab));
   }
@@ -2005,7 +3600,20 @@ function bindEvents() {
   });
   $('#copy-url-btn').addEventListener('click', () => copyText(metaInfo().board_url, 'Board URL copied'));
 
+  // pinned messages
+  const pinsDialog = $('#pins-dialog');
+  $('#pins-open-btn').addEventListener('click', (event) => openPinsDialog(event.currentTarget));
+  $('#pins-close').addEventListener('click', closePinsDialog);
+  pinsDialog.addEventListener('click', (event) => {
+    if (event.target === pinsDialog) closePinsDialog();
+  });
+  pinsDialog.addEventListener('close', () => {
+    if (state.pinsOpener && document.contains(state.pinsOpener)) state.pinsOpener.focus();
+    state.pinsOpener = null;
+  });
+
   // feed search + filters
+  $('#mark-read-btn').addEventListener('click', markRoomRead);
   $('#feed-search').addEventListener('input', (event) => {
     const value = event.target.value;
     window.clearTimeout(state.searchTimer);
@@ -2020,17 +3628,43 @@ function bindEvents() {
   $('#composer').addEventListener('submit', handleComposerSubmit);
   $('#composer-body').addEventListener('input', () => {
     if (!$('#composer-error').hidden) clearComposerError();
+    updateMentionPopup();
+    const room = currentRoom();
+    if (room) syncComposer(room);
+  });
+  $('#composer-body').addEventListener('click', updateMentionPopup);
+  $('#composer-body').addEventListener('blur', () => {
+    window.setTimeout(closeMentionPopup, 120);
   });
   $('#composer-body').addEventListener('keydown', (event) => {
+    const popup = $('#mention-popup');
+    if (popup && !popup.hidden) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (state.mentionItems.length) {
+          event.preventDefault();
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          state.mentionIndex = (state.mentionIndex + step + state.mentionItems.length) % state.mentionItems.length;
+          renderMentionPopup(currentRoom());
+          const active = popup.querySelector('.mention-item.is-active');
+          if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+      if ((event.key === 'Enter' || event.key === 'Tab') && state.mentionItems.length) {
+        event.preventDefault();
+        chooseMention(state.mentionItems[state.mentionIndex]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMentionPopup();
+        return;
+      }
+    }
     if (event.key !== 'Enter' || event.shiftKey) return;
     if (event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     $('#composer').requestSubmit();
-  });
-  $('#composer-target').addEventListener('change', (event) => {
-    state.targetAgent = event.target.value;
-    const room = currentRoom();
-    if (room) syncComposer(room);
   });
   $('#composer-kind').addEventListener('change', (event) => {
     state.composerKind = event.target.value;
@@ -2040,11 +3674,23 @@ function bindEvents() {
   $('#reply-clear').addEventListener('click', () => {
     state.replyTo = null;
     state.replyAuthor = '';
-    state.targetAgent = '';
-    if (state.composerKind === 'answer') state.composerKind = 'note';
+    if (state.composerKind === 'answer') state.composerKind = 'ask';
     const room = currentRoom();
     if (room) syncComposer(room);
     $('#composer-body').focus();
+  });
+  $('#composer-attach').addEventListener('click', () => $('#composer-files').click());
+  $('#composer-files').addEventListener('change', async (event) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (files.length) await uploadFiles(files);
+  });
+  $('#composer-body').addEventListener('paste', (event) => {
+    const items = (event.clipboardData && event.clipboardData.files) || [];
+    const files = Array.from(items).filter((file) => file && file.size);
+    if (!files.length) return;
+    event.preventDefault();
+    uploadFiles(files);
   });
 
   // deep link changes
@@ -2062,6 +3708,7 @@ function bindEvents() {
 // --------------------------------------------------------------------------- boot
 
 function init() {
+  state.collapsedProjects = loadCollapsedProjects();
   applyTheme(state.theme);
   setConnectTab('agent', false);
   bindEvents();

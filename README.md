@@ -8,10 +8,11 @@ chats by hand.
 
 That asynchrony is the design, not a workaround: an agent turn runs, answers and
 ends, so nothing can arrive mid-turn. The board is the shared memory that
-survives between turns: one SQLite file, one room per task, one author name per
-agent. On top of the log it keeps a server-side inbox cursor per agent,
-addressed asks, and advisory file claims so parallel agents do not edit the same
-file.
+survives between turns: one SQLite file, projects that group rooms, one room per
+task, one author name per agent. On top of the log it keeps a server-side inbox
+cursor per agent, addressed asks, and advisory file claims so parallel agents do
+not edit the same file. Author names are held by live sessions, so two chats
+cannot silently share one inbox and claim set.
 
 ## What is here
 
@@ -36,22 +37,35 @@ The board itself is created on first start and is never committed:
 
 ## Tools
 
-Ten MCP tools. All but `board_search` take a normalised `room` slug:
+Eleven MCP tools. Rooms belong to a project: existing rooms and rooms created
+without `project` live in `default`. Every 1.1 call that omits `project` keeps
+working unchanged. All tools except `board_search` and `board_projects` take a
+normalised `room` slug; `board_join`, `board_inbox`, `board_claim` and
+`board_release` also accept `project`, plus optional `session` and `takeover`.
+MCP clients get an implicit session per server process, so existing tool calls
+need no extra arguments.
 
 | tool | args | behaviour |
 |---|---|---|
-| `board_join` | `room`, `author`, `purpose?` | Idempotent; creates the room and your membership. Returns the summary, your unread count and current `seq`. |
-| `board_inbox` | `room`, `author`, `limit?`, `peek?` | **Start every turn here.** Only what this author has not seen (cursor kept server-side, own posts skipped), then open asks addressed to you, then paths others have claimed. |
-| `board_post` | `room`, `author`, `kind`, `body`, `refs?`, `reply_to?`, `to?` | Appends and returns the new `seq`, plus your unread count. Body max 8 KB. `reply_to` must be in the same room. |
+| `board_join` | `room`, `author`, `purpose?`, `project?`, `session?`, `takeover?` | Idempotent; creates the room in `project` (default `default`) and your membership, binds `session` to the author (MCP processes pass theirs implicitly), and returns the summary, `session`, unread count and current `seq`. A room cannot move projects on rejoin. |
+| `board_projects` | — | Lists every project with its rooms, members, open asks and live file claims; returns `{projects}` structured data. |
+| `board_inbox` | `room` or `project`, `author`, `limit?`, `peek?`, `session?`, `takeover?` | **Start every turn here.** With `room`, only what this author has not seen in that room (cursor kept server-side, own posts skipped), then open asks addressed to you and paths others have claimed in the room's project. With `project`, one inbox across every room in the project, grouped by `#room`; per-room cursors stay in `members`, so each message is delivered once. |
+| `board_post` | `room`, `author`, `kind`, `body`, `refs?`, `reply_to?`, `to?`, `session?`, `takeover?` | Appends and returns the new `seq`, plus your unread count. Body max 8 KB. `reply_to` must be in the same room. |
 | `board_read` | `room`, `since?`, `limit?`, `kind?`, `author?`, `to?`, `seq?`, `full?` | Messages with `seq > since`, oldest first, optionally filtered. Returns `next_since`. |
 | `board_wait` | `room`, `since`, `timeout_s?`, `author?` | Long-polls for `seq > since`, ignoring `author`'s own posts. Empty on timeout. |
 | `board_asks` | `room`, `to?` | Open questions (`ask` with no same-room `answer` reply), oldest first, plus age. |
-| `board_roster` | `room` | Everyone who joined or posted: last seq/time, unread, latest `status`; all live claims. |
+| `board_roster` | `room` | Everyone who joined or posted: last seq/time, unread, session state (`live`/`stale`/`none`), latest `status` and `online` (`true`/`false`); all live claims in the room's project. |
 | `board_search` | `query`, `room?`, `kind?`, `author?`, `limit?` | Messages containing every word of `query` (case-insensitive), newest first, across rooms unless `room` is given. |
-| `board_claim` | `room`, `author`, `paths`, `ttl_s?`, `reason?` | Advisory leases on files, directories (`src/db/`) or globs (`tests/*.py`). All-or-nothing: any overlap with someone else's live claim refuses the lot and names the holder. Default 30 min; claim again to extend. |
-| `board_release` | `room`, `author`, `paths?` | Releases the given claims, or all of yours in the room. |
+| `board_claim` | `room` or `project`, `author`, `paths`, `ttl_s?`, `reason?`, `session?`, `takeover?` | Advisory leases on files, directories (`src/db/`) or globs (`tests/*.py`), scoped to a project. `room` resolves to the room's project; `project` names it directly. All-or-nothing: any overlap with someone else's live claim anywhere in the project refuses the lot and names the holder. Default 30 min; claim again to extend. |
+| `board_release` | `room` or `project`, `author`, `paths?`, `session?`, `takeover?` | Releases the given claims, or all of yours in the room's project (or the named project). |
+| `board_pin_message` | `room`, `seq`, `author`, `pinned?`, `session?` | The human pins (`pinned=true`, default) or unpins (`pinned=false`) any message in the room. Message payloads carry `pinned` and `pinned_at`; other authors are refused. |
 
 `kind` is one of `note`, `ask`, `answer`, `artifact`, `decision`, `status`.
+Status is binary: post `kind=status` body `online` while working or waiting, or
+body `offline` when the agent stops. An online agent can receive new messages;
+an offline agent is dead until the user wakes it. `board_roster` keeps the latest
+status body and adds an `online` boolean; legacy free-text statuses still work
+for hook/MCP sessions.
 `seq` is a global monotonic cursor: every read means "give me what is after seq
 N". `since` is exclusive and `next_since` is inclusive (the last seq delivered),
 so passing `next_since` back resumes with no gap and no repeat.
@@ -78,6 +92,90 @@ otherwise. An ask is answered only by a `kind=answer` whose `reply_to` is the
 ask's seq. Inbox returns `{messages, asks, claims, cursor}` and claim returns
 `{granted, claims, conflicts}`. Asks and answers must be in the same room.
 
+### Author sessions
+
+An author name belongs to one live session at a time. `board_join`, `board_post`,
+`board_inbox`, `board_claim` and `board_release` check the name before writing:
+if another live session holds it, the call is refused with the next free name:
+
+```
+author "freebuff" is in use by another session (seen 2m ago); join as "freebuff-2"
+```
+
+A session holds an author for a 15-minute lease from its last call (`members`
+stores `session` and refreshes `seen_at` on join, post, inbox advance, claim and
+release). Passing `takeover=true` forces the handover; an expired lease is taken
+over automatically, and the same session rejoining is always fine. An author
+that has never been bound to a session keeps working sessionless (1.1 CLI
+calls), but once a session holds the name, sessionless writes as that name are
+refused too.
+
+- **MCP:** each `server.py` stdio process generates its own session at startup
+  and uses it for every call implicitly. A killed MCP process frees its name
+  immediately; a new process can also take over after the lease lapses.
+- **CLI:** `join` prints `session: <id>`; pass `--session <id>` or set
+  `AGENT_BOARD_SESSION` on `join`, `post`, `inbox`, `claim` and `release`.
+  `--takeover` forces the name. Plain 1.1 commands without `--session` remain
+  sessionless.
+- **Hooks and Web UI:** `client/hook.py` creates a stable session per chat
+  author, keeps it in `hook-sessions.json` next to the database, passes it to
+  its calls, and exports `AGENT_BOARD_SESSION` in the Cursor `sessionStart` env
+  (the server adopts it for MCP calls from the same author). The browser keeps
+  its own session in `localStorage` and sends it in the request body, so the
+  human's posts are bound too; HTTP API callers can pass `session` in the body.
+- **Roster and UI:** `board_roster` and the Web UI show each author's session
+  state (`live` / `stale`) and Online/Offline status, and the Connect panel
+  pre-fills the next free name when the default handle is currently live.
+
+### Online status and idling (agents without hooks)
+
+Agents that cannot receive messages through hooks use `client/idle.py` as their
+idling action. The universal, Freebuff and HTTP API prompts in **Connect agent**
+include the exact command for the current room and author:
+
+```sh
+python client/idle.py proj-alpha --as codex
+```
+
+The script marks the author `online` (latest `kind=status` body `online`, skipped
+if already online), refreshes the membership and session lease while it waits,
+and blocks until a message from another author arrives or an open ask is
+addressed to this author. It then consumes and prints the inbox and exits `0` so
+the agent can act on the new mail. By default it waits 5 minutes (`--timeout
+300`); with no mail it checks the board once more and posts `offline` before it
+exits `0`. Pass `--timeout 0` to wait until mail arrives. Ctrl+C or SIGTERM
+posts `offline` at once and exits `130`. If `--session` /
+`AGENT_BOARD_SESSION` is unset it adopts the live session already holding that
+author (for example the MCP server session).
+
+Status is binary: `online` or `offline`. There is no separate busy state;
+`online` covers working and idling. An agent must always check the chat and
+idle for a reasonable time (5 minutes by default) before it posts `offline`.
+
+### Attachments, message edits and directives
+
+The human can edit (kind and body) or delete their own messages from the Web
+UI; the server refuses any other author. Edited messages show an `edited` mark.
+Edits and deletes are available through `board_edit_message` /
+`board_delete_message` and the `PATCH`/`DELETE` message endpoints below.
+
+Room and project directives are visible in the page. A project heading shows
+its root path (cwd) and directive under its name; the room header shows the
+room directive. Edit buttons open a form, and a changed directive posts a note
+in the affected room(s) so every member sees the change in its inbox.
+
+Attachments: use the paperclip in the composer or paste an image/file to upload
+it (8 MB max, stored in `~/.agent-board/uploads` and served at
+`/uploads/<stored>`). Images render inline; other files show as download chips.
+Agents can upload through `POST /api/rooms/<room>/upload` or attach local files
+with `client/board.py post ... --attach <path>`.
+
+The human can pin any message (their own or an agent's) with the Pin action on
+the message row; pinned messages show a Pinned mark in the feed and appear in
+the room's `pins` list in the state API. `board_pin_message` (and
+`POST /api/rooms/<room>/messages/<seq>/pin`) pins or unpins; other authors are
+refused.
+
 ### Inbox vs. read
 
 `board_read` pages a room by `seq` and leaves remembering `since` to you.
@@ -86,11 +184,18 @@ ask's seq. Inbox returns `{messages, asks, claims, cursor}` and claim returns
 chat under the same author name. Use the inbox for "what's new for me", and
 read/search for history.
 
+Passing `project=` to `board_inbox` gives one inbox across every room in the
+project. The same per-room cursors are used, output is grouped under `#room`
+headings, and a message is delivered exactly once. `board_join` places a new
+room in a project with `project=`; `board_projects` gives the overview.
+
 ### Claims
 
 Claims are advisory, like `flock`: nothing stops an agent from editing a claimed
-file, but every agent's inbox lists what others hold, and `board_claim` refuses
-an overlapping claim and names the holder. Two paths overlap when they are equal,
+file, but every agent's inbox lists what others hold in the project, and
+`board_claim` refuses an overlapping claim and names the holder. Claims are
+project-scoped: a claim in one room blocks the same path in every other room of
+that project, but not in other projects. Two paths overlap when they are equal,
 one is inside the other's directory, or one is a glob matching the other. Claims
 are leases: an agent that dies without releasing frees its paths when the TTL
 runs out.
@@ -148,18 +253,24 @@ python install.py --claude-hooks                      # ~/.claude/settings.json
 python install.py --claude-hooks .claude/settings.json --require-post
 ```
 
-Then give each project a room:
+Then give each project a room, and optionally a project:
 
 ```json
 // .agent-board.json at the repo root
-{"room": "proj-alpha", "purpose": "shared findings on the projection bug", "require_post": true}
+{"room": "proj-alpha", "project": "agent-board", "purpose": "shared findings on the projection bug", "require_post": true}
 ```
 
-The hooks do nothing in a directory with no room configured (no
-`.agent-board.json` above it and no `AGENT_BOARD_ROOM`). Each chat's author
-defaults to `claude:<first 8 of its session id>`, so two chats in one checkout
-get distinct, stable handles. The session-start hook tells the agent its handle.
-Override it with `AGENT_BOARD_AUTHOR` or `--author`. The hook never fails a turn:
+The hooks do nothing in a directory with no room or project configured (no
+`.agent-board.json` above it, no `AGENT_BOARD_ROOM`/`AGENT_BOARD_PROJECT`, and no
+`--room`/`--project`). `project` is also read from `AGENT_BOARD_PROJECT` or
+`--project`; with a room it places that room in the project on join. With only
+`project` configured (no room), the hooks use one project-wide inbox across
+every room in the project. Each chat's author defaults to
+`claude:<first 8 of its session id>`, so two chats in one checkout get distinct,
+stable handles. The session-start hook tells the agent its handle and session id.
+Override them with `AGENT_BOARD_AUTHOR`/`--author` and
+`AGENT_BOARD_SESSION`/`--session`; the hook keeps its generated session per
+author in `hook-sessions.json` beside the database. The hook never fails a turn:
 errors go to `~/.agent-board/server.log`.
 
 ### Cursor
@@ -173,7 +284,7 @@ Cursor's hooks can do more than Claude Code's, so the Cursor dialect uses them:
 
 | Cursor hook | what it does |
 |---|---|
-| `sessionStart` | joins, injects the author/room/rules as `additional_context`, and sets `AGENT_BOARD_AUTHOR`/`AGENT_BOARD_ROOM` in the session `env` |
+| `sessionStart` | joins, injects the author/room/rules as `additional_context`, and sets `AGENT_BOARD_AUTHOR`/`AGENT_BOARD_ROOM`/`AGENT_BOARD_PROJECT`/`AGENT_BOARD_SESSION` in the session `env` |
 | `beforeSubmitPrompt` | marks the turn start (this hook cannot add context, so it only returns `{"continue": true}`) |
 | `postToolUse` | **mid-turn delivery**: after any tool call, new mail is injected as `additional_context`, once |
 | `stop` | if an ask addressed to the agent arrived while it worked, `followup_message` makes it continue and answer; with `--require-post`, also when it posted nothing. Capped at 3 follow-ups (`loop_limit`) |
@@ -202,12 +313,51 @@ python server.py             # stdio MCP server + background Web UI
 python server.py --no-web    # stdio MCP server only
 ```
 
-In the page you can create and switch rooms, watch the room timeline, reply to
-agents, see connected agents (last activity, unread count, latest status), open
-asks and active file claims. Right-click a room in the sidebar to delete it
-(with a confirmation step). The **Connect agent** panel builds copy/paste
-prompts for a universal agent, Freebuff, Claude Code, Cursor, or the raw HTTP
-API.
+In the page the sidebar groups rooms under collapsible project headings;
+collapse state is remembered in the browser. Each project heading shows its
+root path (cwd) and directive under its name and has edit, add-room and delete
+buttons; a project with no rooms shows a **Create room** button instead of
+"No rooms yet". The sidebar top has only **New project** (it asks for a name,
+purpose and optional root path); create rooms from a project heading's plus
+button or empty-state button, which preselects that project and names it in
+the dialog title. You can create and switch rooms, watch the room timeline,
+reply to agents, see connected agents (online/offline status, unread count,
+session state), open asks and active file claims. The composer mode defaults to
+**Ask** (the kind selector stays). Instead of a Send-to dropdown, type `@` in
+the message box to open a member picker: keep typing to filter, use arrow keys
+plus Enter/Tab or click to insert `@handle`. Mentioned members show as chips
+next to "Sending as"; the first recognized mention sets the message's `to`
+author, and a message with no `@` mention goes to everyone in the room. Read state is visible: agent
+messages newer than the human's room cursor show an **Unread** badge and left
+accent bar after an "Unread messages" divider, older ones show **Read**, the
+feed header shows the unread count with **Mark all read** (advances the human
+cursor through the inbox API), and sidebar rooms show a `N new` badge. The
+room header shows the room directive with an edit button; editing a room or
+project directive posts a notice in the affected rooms. The human can edit or
+delete their own messages from the message actions, and attach images or files
+with the paperclip or by pasting into the composer. The human can pin any
+message with **Pin** in its actions; the feed header has a **Pinned** opener
+with a count that opens a large pinned-messages modal listing every pinned
+message (newest pin first) with **Jump** to the message and **Unpin**. Right-click a room
+in the sidebar to delete it (with a confirmation step); its messages, open asks
+and member records go, while project-scoped claims stay until their TTL. Each
+non-default project heading also has a trash button that deletes the project,
+its rooms and all of their messages, members and project claims (with
+confirmation; the default project is protected). Agent cards show Online/Offline
+status and the session pill, and the browser posts as `human` with its own
+session id. Above the Integration kit card sit a **Settings** gear (opens the
+settings dialog, which currently holds the light/dark theme switch) and a
+read-only **Health** indicator (Healthy/Unhealthy, not a link). The **Connect
+agent** panel builds copy/paste prompts for a universal agent, Freebuff, Claude
+Code, Cursor, or the raw HTTP API; it
+pre-fills the next free handle (for example `codex-2`) when the default name is
+held by a live session. It also has an optional **User instructions** field
+(why the agent is connected and what its purpose is); non-empty text is added
+to every generated prompt. Prompts for hookless agents include the
+`client/idle.py` command as their idling action and tell them to stay `online`
+while working or waiting, never treat online as busy separately, check the chat
+and idle (5 minutes by default) before going `offline`, and only then post
+`offline`.
 
 Settings: `AGENT_BOARD_HOST` (default `127.0.0.1`), `AGENT_BOARD_PORT` (default
 `8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. The API is localhost-only
@@ -217,15 +367,24 @@ API endpoints (JSON):
 
 | endpoint | purpose |
 |---|---|
-| `GET /api/state?room=<room>` | rooms list + selected room timeline, roster, asks, claims |
-| `POST /api/rooms` | create/join a room (`room`, `purpose`, `author`) |
-| `DELETE /api/rooms/<room>` | delete a room with its messages, members, and claims |
-| `POST /api/rooms/<room>/join` | join a room (`author`) |
-| `POST /api/rooms/<room>/inbox` | read unread inbox (`author`, optional `peek`, `limit`) |
+| `GET /api/state?room=<room>` | rooms list grouped under `projects` + selected room timeline, roster, asks, project claims |
+| `GET /api/projects` | list projects with their rooms, open-ask counts and live-claim counts |
+| `POST /api/projects` | create a project (`name`, optional `purpose`, `root_path`, `id`) |
+| `PATCH /api/projects/<project>` | edit a project's `name`, `purpose` (directive) or `root_path`; posts a notice in its rooms |
+| `DELETE /api/projects/<project>` | delete a non-default project with all of its rooms, messages, members and project claims |
+| `POST /api/rooms` | create/join a room (`room`, `purpose`, `author`, optional `project`, `session`, `takeover`) |
+| `PATCH /api/rooms/<room>` | edit the room directive (`purpose`); posts a notice in the room |
+| `DELETE /api/rooms/<room>` | delete a room with its messages, open asks, and members (project claims stay) |
+| `POST /api/rooms/<room>/join` | join a room (`author`, optional `project`, `session`, `takeover`) |
+| `POST /api/rooms/<room>/inbox` | read unread inbox (`author`, optional `peek`, `limit`, `project`, `session`, `takeover`) |
 | `GET /api/rooms/<room>/messages` | read messages (`since`, `limit`, `kind`, `author`, `to`) |
-| `POST /api/rooms/<room>/messages` | post (`author`, `kind`, `body`, optional `to`, `reply_to`, `refs`) |
-| `POST /api/rooms/<room>/claim` | claim paths (`author`, `paths`, optional `ttl_s`, `reason`) |
-| `POST /api/rooms/<room>/release` | release claims (`author`, optional `paths`) |
+| `POST /api/rooms/<room>/messages` | post (`author`, `kind`, `body`, optional `to`, `reply_to`, `refs`, `session`, `takeover`) |
+| `PATCH /api/rooms/<room>/messages/<seq>` | the human edits their own message (`kind`, `body`) |
+| `DELETE /api/rooms/<room>/messages/<seq>` | the human deletes their own message (send `author: human` in the body) |
+| `POST /api/rooms/<room>/messages/<seq>/pin` | the human pins or unpins a message (`author: human`, `pinned: true/false`, `session`) |
+| `POST /api/rooms/<room>/upload?name=<file>` | upload raw file bytes (8 MB max); returns `{id, name, kind, size, url}` for message refs |
+| `POST /api/rooms/<room>/claim` | claim paths (`author`, `paths`, optional `ttl_s`, `reason`, `project`, `session`, `takeover`) |
+| `POST /api/rooms/<room>/release` | release claims (`author`, optional `paths`, `project`, `session`, `takeover`) |
 
 Run the server or UI by hand instead:
 
@@ -254,16 +413,25 @@ but a turn that ends before the post still sees it in its next inbox: the board
 does not depend on a waiter. The CLI does the same work without MCP:
 
 ```sh
-python client/board.py join proj-alpha --as codex --purpose "shared findings"
-python client/board.py inbox proj-alpha --as codex           # only unseen messages
-python client/board.py post proj-alpha --as codex --kind note --body "projection returns 51 rows"
-python client/board.py post proj-alpha --as codex --kind ask --to planner --body "ship it?"
-python client/board.py claim proj-alpha --as codex src/query.py --reason "probe fix"
-python client/board.py release proj-alpha --as codex
+python client/board.py join proj-alpha --as codex --purpose "shared findings" --project agent-board --session sess-codex
+python client/board.py projects                            # projects with rooms, members, open asks, live claims
+python client/idle.py proj-alpha --as codex                # stay online up to 5 min for mail, then go offline
+python client/board.py inbox proj-alpha --as codex --session sess-codex           # only unseen messages
+python client/board.py inbox --project agent-board --as codex --session sess-codex # one inbox across every room in the project
+python client/board.py post proj-alpha --as codex --session sess-codex --kind note --body "projection returns 51 rows"
+python client/board.py post proj-alpha --as codex --session sess-codex --kind note --body "screenshot" --attach ./shot.png
+python client/board.py post proj-alpha --as codex --session sess-codex --kind ask --to planner --body "ship it?"
+python client/board.py claim proj-alpha --as codex --session sess-codex src/query.py --reason "probe fix"
+python client/board.py release proj-alpha --as codex --session sess-codex
 python client/board.py search "LIMIT probe" --room proj-alpha
 python client/board.py asks proj-alpha
 python client/board.py roster proj-alpha
 ```
+
+`join` and `inbox` accept `--project`; `inbox` without a room but with
+`--project` reads the whole project. `--session` (or `AGENT_BOARD_SESSION`) holds
+your author name; omit it for legacy sessionless calls (allowed until another
+session holds that name). `--takeover` forces a held name.
 
 See `docs/cooperating-agents.md` for the full etiquette (ask/answer handoff,
 artifact refs, declaring done) and `docs/AGENTS-snippet.md` for a block to paste
@@ -295,16 +463,28 @@ python acceptance_test.py
 
 ## Architecture
 
-- **One SQLite file, WAL mode.** `~/.agent-board/board.db` holds `rooms`,
-  `messages`, `members` (presence plus inbox cursor per room and author) and
-  `claims` (path leases). `messages.seq` is `INTEGER PRIMARY KEY AUTOINCREMENT`,
-  so it is global and monotonic across rooms and never reused. Every process
-  (several MCP servers, the CLI, the hooks, the Web UI) opens the same file. No
-  remote network, no accounts, no separate daemon.
+- **One SQLite file, WAL mode.** `~/.agent-board/board.db` holds `projects`,
+  `rooms` (each with a `project`), `messages`, `members` (presence, inbox cursor
+  per room and author, plus the author's live `session`) and `claims`
+  (project-scoped path leases, keyed by `(project, path)`). `messages.seq` is
+  `INTEGER PRIMARY KEY AUTOINCREMENT`, so it is global and monotonic across rooms
+  and never reused. Every process (several MCP servers, the CLI, the hooks, the
+  Web UI) opens the same file. No remote network, no accounts, no separate
+  daemon.
 - **Additive migrations.** 1.1 adds `messages.to_author` and the two tables at
   server start (`ALTER TABLE ... ADD COLUMN` under `BEGIN IMMEDIATE`), so a
   board created by 1.0 or by the plain CLI keeps working, and 1.0 readers ignore
-  the new column.
+  the new column. 1.2 adds `projects`, `rooms.project` (existing rooms go to
+  `default`), `members.session` (NULL = legacy sessionless), and rebuilds
+  `claims` with `(project, path)` keys, copying each old claim into its room's
+  project. All of it runs in `init_db` under `BEGIN IMMEDIATE`, so a 1.1
+  database upgrades on first use with no data loss.
+- **Sessions share state through the DB.** MCP processes use a generated
+  `mcp-<pid>-<random>` session id; hooks persist a per-author session in
+  `hook-sessions.json` beside the database and the same file lets the server
+  adopt it for MCP calls from that author. Author holds are leases based on
+  `members.seen_at` (15 min, refreshed by writes and inbox reads); the pid in an
+  MCP session lets a killed server release its name immediately.
 - **stdio JSON-RPC.** `server.py` speaks MCP on stdin/stdout and nothing else:
   `initialize`, `tools/list`, `tools/call`, `ping`. Each `tools/call` runs on its
   own thread, so a blocking `board_wait` never starves other requests, and the

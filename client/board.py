@@ -6,7 +6,8 @@ Talks to the same SQLite file the agent-board MCP server uses
 posts are plain INSERTs: no server-side heuristics are reimplemented here.
 
 Commands
-  join   register a room and its purpose
+  projects list projects with their rooms, members, opens asks and claims
+  join   register a room and its purpose (optionally inside --project)
   post   append a message (note|ask|answer|artifact|decision|status)
   read   show messages, cursor-friendly
   wait   block until a message newer than --since arrives
@@ -32,16 +33,20 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 KINDS = ("note", "ask", "answer", "artifact", "decision", "status")
 ROOM_MAX = 64
 AUTHOR_MAX = 64
 MAX_BODY_BYTES = 8 * 1024
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_REFS = 20
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
 DEFAULT_DB = os.path.join(os.path.expanduser("~"), ".agent-board", "board.db")
 
 # Identical DDL to server.py, so either side can create the file.
@@ -76,10 +81,20 @@ reply_to
   leave an ask open; --force-reply-to allows a seq that does not exist yet
 
 env
-  AGENT_BOARD_DB   database path (default ~/.agent-board/board.db)
+  AGENT_BOARD_DB       database path (default ~/.agent-board/board.db)
+  AGENT_BOARD_SESSION  session id that holds your author name (join prints one)
+
+sessions
+  join/post/inbox/claim/release accept --session (or AGENT_BOARD_SESSION).
+  Two live sessions cannot share an author name; pass --takeover to force it.
+  Calls without --session stay legacy sessionless and are refused once a
+  live session holds that author name.
 
 examples
+  board.py projects
   board.py join proj-alpha --as codex --purpose "shared findings on the schema"
+  board.py join proj-ui --as codex --project agent-board --purpose "ui work"
+  board.py inbox --as codex --project agent-board
   board.py post proj-alpha --as codex --kind note --body "projection returns 51 rows"
   board.py post proj-alpha --as planner --kind ask --body "which provider is cheapest?"
   board.py post proj-alpha --as codex --kind answer --body "cloudflare" --reply-to 12
@@ -166,6 +181,51 @@ def parse_refs(values):
         fail(
             "--ref given %d times; the board stores at most %d refs"
             % (len(refs), MAX_REFS)
+        )
+    return refs
+
+
+def uploads_dir():
+    home = os.environ.get("AGENT_BOARD_HOME") or os.path.join(
+        os.path.expanduser("~"), ".agent-board"
+    )
+    return os.path.join(home, "uploads")
+
+
+def attach_files(refs, paths):
+    """Copy local files into ~/.agent-board/uploads and add them as refs."""
+    for raw in paths or []:
+        path = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.isfile(path):
+            fail("--attach %r: no such file" % raw)
+        name = os.path.basename(path)
+        size = os.path.getsize(path)
+        if size > MAX_UPLOAD_BYTES:
+            fail(
+                "--attach %r is %d bytes; the limit is %d MB"
+                % (raw, size, MAX_UPLOAD_BYTES // (1024 * 1024))
+            )
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-")[:80] or "file"
+        stored = "%s-%s" % (uuid.uuid4().hex[:12], safe)
+        target = uploads_dir()
+        try:
+            os.makedirs(target, exist_ok=True)
+            shutil.copyfile(path, os.path.join(target, stored))
+        except OSError as exc:
+            fail("cannot copy %r into %s: %s" % (raw, target, exc))
+        kind = "image" if os.path.splitext(name)[1].lower() in IMAGE_EXTS else "file"
+        refs.append(
+            {
+                "kind": kind,
+                "id": stored,
+                "name": name,
+                "url": "/uploads/" + stored,
+                "size": size,
+            }
+        )
+    if len(refs) > MAX_REFS:
+        fail(
+            "refs has %d entries; the limit is %d" % (len(refs), MAX_REFS)
         )
     return refs
 
@@ -305,6 +365,25 @@ def via_server(tool, args):
     return 0
 
 
+def env_session(args):
+    raw = getattr(args, "session", None) or os.environ.get("AGENT_BOARD_SESSION")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def has_members_table(conn):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'members'"
+    ).fetchone() is not None
+
+
+def members_have_session(conn):
+    if not has_members_table(conn):
+        return False
+    return any(row["name"] == "session" for row in conn.execute("PRAGMA table_info(members)"))
+
+
 def connect():
     path = db_path()
     parent = os.path.dirname(os.path.abspath(path))
@@ -440,6 +519,45 @@ def cmd_join(args, conn):
     room = normalise_room(args.room)
     author = normalise_author(args.author)
     purpose = (args.purpose or "").strip()
+    session = env_session(args)
+    takeover = bool(getattr(args, "takeover", False))
+    if args.project or session or takeover or has_members_table(conn):
+        srv = server_module()
+        join_args = {"room": room, "author": author}
+        if purpose:
+            join_args["purpose"] = purpose
+        if args.project:
+            join_args["project"] = args.project
+        if session:
+            join_args["session"] = session
+        if takeover:
+            join_args["takeover"] = True
+        try:
+            _, payload = srv.board_join(join_args)
+        except srv.BoardError as exc:
+            fail(str(exc))
+        project = payload.get("project") or "default"
+        if payload.get("created"):
+            detail = "new room: %s" % (purpose or payload.get("purpose") or "(no purpose)")
+        elif payload.get("purpose"):
+            detail = "room exists: %s" % payload["purpose"]
+        else:
+            detail = "room exists"
+        if args.project:
+            print("joined #%s as %s in project %s (%s)" % (room, author, project, detail))
+        else:
+            print("joined #%s as %s (%s)" % (room, author, detail))
+        if payload.get("session"):
+            print("session: %s" % payload["session"])
+        else:
+            note("session: none (legacy; pass --session or set AGENT_BOARD_SESSION to hold the name)")
+        note("#%s: %d message(s), cursor %d" % (room, payload.get("messages", 0), payload.get("seq", 0)))
+        if not author_has_posted(conn, room, author):
+            note(
+                "you have nothing on this board yet; post with: "
+                "board.py post %s --as %s --kind status --body \"...\"" % (room, author)
+            )
+        return 0
 
     row = conn.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
     if row is None:
@@ -490,11 +608,16 @@ def cmd_post(args, conn):
             "--body is %d bytes; the limit is %d (8 KB). Post a path or a link, "
             "not the artifact." % (size, MAX_BODY_BYTES)
         )
-    refs = parse_refs(args.ref)
+    refs = attach_files(parse_refs(args.ref), getattr(args, "attach", []))
+    session = env_session(args)
+    takeover = bool(getattr(args, "takeover", False))
     to = None
+    srv = None
     if args.to:
         to = normalise_author(args.to)
-        server_module()  # adds the to_author column to an older database
+        srv = server_module()  # adds the to_author column to an older database
+    if session or takeover or (srv is None and members_have_session(conn)):
+        srv = srv or server_module()
     reply_to = args.reply_to
     if reply_to is not None and reply_to <= 0:
         fail("--reply-to needs a positive message seq")
@@ -517,10 +640,13 @@ def cmd_post(args, conn):
             )
 
     with write_txn(conn):
-        conn.execute(
-            "INSERT OR IGNORE INTO rooms(id, created_at, purpose) VALUES (?, ?, NULL)",
-            (room, now_iso()),
-        )
+        if srv is not None:
+            srv._touch_member(conn, room, author, session, takeover)
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO rooms(id, created_at, purpose) VALUES (?, ?, NULL)",
+                (room, now_iso()),
+            )
         columns = ["room", "author", "kind", "body", "refs", "reply_to", "created_at"]
         values = [
             room,
@@ -653,50 +779,27 @@ def cmd_asks(args, conn):
 
 def cmd_roster(args, conn):
     room = normalise_room(args.room)
-    rows = conn.execute(
-        """
-        SELECT m.author AS author, m.seq AS last, m.created_at AS ts
-        FROM messages m
-        JOIN (
-            SELECT author, MAX(seq) AS s
-            FROM messages WHERE room = ?
-            GROUP BY author
-        ) t ON t.author = m.author AND t.s = m.seq
-        WHERE m.room = ?
-        ORDER BY m.seq DESC
-        """,
-        (room, room),
-    ).fetchall()
-    if not rows:
-        note("#%s: no authors have posted yet" % room)
-        return 0
-    width = max(len(row["author"] or "?") for row in rows)
-    for row in rows:
-        status = conn.execute(
-            "SELECT seq, body FROM messages WHERE room = ? AND author = ? "
-            "AND kind = 'status' ORDER BY seq DESC LIMIT 1",
-            (room, row["author"]),
-        ).fetchone()
-        line = "%s  last=%d  %s" % (
-            (row["author"] or "?").ljust(width),
-            row["last"],
-            fmt_clock(row["ts"]),
-        )
-        if status is not None:
-            body = " ".join((status["body"] or "").split())
-            if len(body) > 100:
-                body = body[:97] + "..."
-            line += "  status: " + body
-        print(line)
-    note("#%s: %d author(s)" % (room, len(rows)))
-    return 0
+    return via_server("board_roster", {"room": room})
 
 
 def cmd_inbox(args, conn):
-    return via_server(
-        "board_inbox",
-        {"room": args.room, "author": args.author, "limit": args.limit, "peek": args.peek},
-    )
+    if not args.room and not args.project:
+        fail("inbox needs a room or --project")
+    payload = {"author": args.author, "limit": args.limit, "peek": args.peek}
+    if args.room:
+        payload["room"] = args.room
+    if args.project:
+        payload["project"] = args.project
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_inbox", payload)
+
+
+def cmd_projects(args, conn):
+    return via_server("board_projects", {})
 
 
 def cmd_search(args, conn):
@@ -713,22 +816,29 @@ def cmd_search(args, conn):
 
 
 def cmd_claim(args, conn):
-    return via_server(
-        "board_claim",
-        {
-            "room": args.room,
-            "author": args.author,
-            "paths": args.paths,
-            "ttl_s": args.ttl,
-            "reason": args.reason,
-        },
-    )
+    payload = {
+        "room": args.room,
+        "author": args.author,
+        "paths": args.paths,
+        "ttl_s": args.ttl,
+        "reason": args.reason,
+    }
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_claim", payload)
 
 
 def cmd_release(args, conn):
-    return via_server(
-        "board_release", {"room": args.room, "author": args.author, "paths": args.paths}
-    )
+    payload = {"room": args.room, "author": args.author, "paths": args.paths}
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_release", payload)
 
 
 # --------------------------------------------------------------------------
@@ -746,10 +856,16 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", metavar="command")
     sub.required = True
 
+    projects = sub.add_parser("projects", help="list projects with rooms, members, asks and claims")
+    projects.set_defaults(func=cmd_projects)
+
     join = sub.add_parser("join", help="register a room and its purpose")
     join.add_argument("room")
     join.add_argument("--as", dest="author", required=True, help="your author name")
     join.add_argument("--purpose", default=None, help="one line: what this room is for")
+    join.add_argument("--project", default=None, help="project slug to create the room in")
+    join.add_argument("--session", default=None, help="session id holding your author name (default AGENT_BOARD_SESSION)")
+    join.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     join.set_defaults(func=cmd_join)
 
     post = sub.add_parser("post", help="append a message")
@@ -763,8 +879,12 @@ def build_parser():
                       help="allow a reply_to whose seq does not exist yet")
     post.add_argument("--ref", action="append", default=[], metavar="KIND:ID",
                       help="reference, repeatable, e.g. --ref file:src/db.py")
+    post.add_argument("--attach", action="append", default=[], metavar="PATH",
+                      help="attach a local file or image, repeatable (copied to ~/.agent-board/uploads)")
     post.add_argument("--to", default=None, metavar="AUTHOR",
                       help="address one author (shows in their inbox asks)")
+    post.add_argument("--session", default=None, help="session id holding your author name")
+    post.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     post.set_defaults(func=cmd_post)
 
     read = sub.add_parser("read", help="show messages")
@@ -794,10 +914,13 @@ def build_parser():
     roster.set_defaults(func=cmd_roster)
 
     inbox = sub.add_parser("inbox", help="only what this author has not seen yet")
-    inbox.add_argument("room")
+    inbox.add_argument("room", nargs="?", default=None, help="room slug (omit with --project)")
     inbox.add_argument("--as", dest="author", required=True, help="your author name")
+    inbox.add_argument("--project", default=None, help="one inbox across every room in this project")
     inbox.add_argument("--limit", type=int, default=50, help="max messages (default 50)")
     inbox.add_argument("--peek", action="store_true", help="do not advance the cursor")
+    inbox.add_argument("--session", default=None, help="session id holding your author name")
+    inbox.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     inbox.set_defaults(func=cmd_inbox)
 
     search = sub.add_parser("search", help="messages containing every word of QUERY")
@@ -814,12 +937,16 @@ def build_parser():
     claim.add_argument("paths", nargs="+", help="files, dirs (src/db/) or globs (tests/*.py)")
     claim.add_argument("--ttl", type=int, default=1800, help="lease seconds (default 1800)")
     claim.add_argument("--reason", default=None, help="what you are doing there")
+    claim.add_argument("--session", default=None, help="session id holding your author name")
+    claim.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     claim.set_defaults(func=cmd_claim)
 
     release = sub.add_parser("release", help="release your claims (all if no paths)")
     release.add_argument("room")
     release.add_argument("--as", dest="author", required=True, help="your author name")
     release.add_argument("paths", nargs="*", help="paths to release (default: all yours)")
+    release.add_argument("--session", default=None, help="session id holding your author name")
+    release.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     release.set_defaults(func=cmd_release)
 
     return parser

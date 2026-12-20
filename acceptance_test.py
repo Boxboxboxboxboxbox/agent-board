@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -141,8 +141,10 @@ def test_surface(home: Path) -> None:
     names = sorted(tool["name"] for tool in reply["result"]["tools"])
     expected = sorted(
         [
-            "board_join", "board_inbox", "board_post", "board_read", "board_wait",
-            "board_asks", "board_roster", "board_search", "board_claim", "board_release",
+            "board_join", "board_projects", "board_inbox", "board_post", "board_read",
+            "board_wait", "board_asks", "board_roster", "board_search", "board_claim",
+            "board_release", "board_update_room", "board_update_project",
+            "board_edit_message", "board_delete_message", "board_pin_message",
         ]
     )
     assert names == expected, f"tools are {names}"
@@ -724,7 +726,9 @@ def test_cursor_hooks(home: Path) -> None:
     base = {"conversation_id": "c0ffee99-1234", "cursor_version": "2.0", "workspace_roots": [str(home)]}
     start = json.loads(_hook(home, "session-start", event={**base, "session_id": "c0ffee99-1234"}))
     assert start["env"]["AGENT_BOARD_AUTHOR"] == "cursor:c0ffee99", start
+    assert start["env"].get("AGENT_BOARD_SESSION"), start
     assert 'author "cursor:c0ffee99"' in start["additional_context"], start
+    assert 'Session id' in start["additional_context"], start
     assert json.loads(_hook(home, "prompt", event={**base, "prompt": "go"})) == {"continue": True}
     assert _hook(home, "tool", event={**base, "tool_name": "Shell"}) == "", "no mail, no output"
 
@@ -782,6 +786,357 @@ def test_cli_on_old_database(home: Path) -> None:
     print("     1.0-shaped db migrated; CLI post --to, inbox, claim, search, release all work")
 
 
+def test_projects_claims_scope(home: Path) -> None:
+    """Claims are project-wide: conflicts cross rooms in one project, not across projects."""
+    a, b = Client(home), Client(home)
+    try:
+        _structured(a, "board_join", room="api", author="alice", project="proj-one", purpose="api work")
+        _structured(a, "board_join", room="ui", author="bob", project="proj-one", purpose="ui work")
+        _structured(a, "board_join", room="web", author="bob", project="proj-two", purpose="web work")
+
+        got = _structured(a, "board_claim", room="api", author="alice", paths=["src/app.py"], reason="p1")
+        assert got["granted"] and got["project"] == "proj-one", got
+        blocked = _structured(a, "board_claim", room="ui", author="bob", paths=["src/app.py"])
+        assert not blocked["granted"] and blocked["conflicts"][0]["author"] == "alice", blocked
+        inbox = _structured(a, "board_inbox", room="ui", author="bob")
+        assert any(c["path"] == "src/app.py" and c["author"] == "alice" for c in inbox["claims"]), inbox
+
+        other = _structured(a, "board_claim", room="web", author="bob", paths=["src/app.py"])
+        assert other["granted"] and other["project"] == "proj-two", other
+        by_project = _structured(a, "board_claim", project="proj-one", author="carol", paths=["src/app.py"])
+        assert not by_project["granted"] and by_project["conflicts"][0]["author"] == "alice", by_project
+        across = _structured(a, "board_claim", project="proj-two", author="alice", paths=["docs/"])
+        assert across["granted"], across
+
+        ask = _structured(a, "board_post", room="api", author="alice", kind="ask", body="who owns api?")
+        projects = _structured(a, "board_projects")
+        by_id = {project["id"]: project for project in projects["projects"]}
+        assert {"default", "proj-one", "proj-two"} <= set(by_id), sorted(by_id)
+        p1, p2 = by_id["proj-one"], by_id["proj-two"]
+        assert {room["id"] for room in p1["rooms"]} == {"api", "ui"}, p1["rooms"]
+        assert {"alice", "bob"} <= set(p1["members"]), p1["members"]
+        assert p1["open_asks"] == 1 and p1["asks"][0]["seq"] == ask["seq"], p1["asks"]
+        assert any(c["path"] == "docs" and c["project"] == "proj-two" for c in p2["claims"]), p2["claims"]
+
+        released = _structured(a, "board_release", project="proj-one", author="alice")
+        assert released["released"] == ["src/app.py"], released
+        freed = _structured(a, "board_claim", room="ui", author="bob", paths=["src/app.py"])
+        assert freed["granted"] and freed["project"] == "proj-one", freed
+    finally:
+        a.close()
+        b.close()
+    print(
+        "     cross-room claim conflict inside proj-one refused; proj-two independent; "
+        "project-wide release and board_projects work"
+    )
+
+
+def test_project_inbox(home: Path) -> None:
+    """A project inbox aggregates rooms, advances per-room cursors, and delivers each once."""
+    a, b = Client(home), Client(home)
+    try:
+        for room, project in (("alpha", "proj-x"), ("beta", "proj-x"), ("outside", "proj-y")):
+            _structured(a, "board_join", room=room, author="a", project=project)
+            _structured(b, "board_join", room=room, author="b", project=project)
+        m1 = _structured(b, "board_post", room="alpha", author="b", kind="note", body="alpha note")["seq"]
+        m2 = _structured(b, "board_post", room="beta", author="b", kind="note", body="beta note")["seq"]
+        _structured(a, "board_post", room="alpha", author="a", kind="note", body="own note")
+        _structured(b, "board_post", room="outside", author="b", kind="note", body="other project")
+        ask_seq = _structured(
+            b, "board_post", room="beta", author="b", kind="ask", body="beta question", to="a"
+        )["seq"]
+
+        peek = _structured(a, "board_inbox", project="proj-x", author="a", peek=True)
+        assert [m["seq"] for m in peek["messages"]] == [m1, m2, ask_seq], peek["messages"]
+        assert {m["room"] for m in peek["messages"]} == {"alpha", "beta"}, peek["messages"]
+        assert [m["body"] for m in peek["asks"]] == ["beta question"], peek["asks"]
+        assert {entry["room"] for entry in peek["rooms"]} == {"alpha", "beta"}, peek["rooms"]
+
+        text = a.tool("board_inbox", project="proj-x", author="a")
+        assert "#alpha" in text and "#beta" in text, text
+        assert "alpha note" in text and "beta note" in text, text
+        assert "other project" not in text and "own note" not in text, text
+        assert _structured(a, "board_inbox", project="proj-x", author="a")["messages"] == []
+        assert "nothing new" in a.tool("board_inbox", room="alpha", author="a")
+
+        m3 = _structured(b, "board_post", room="beta", author="b", kind="note", body="second beta")["seq"]
+        fresh = _structured(a, "board_inbox", project="proj-x", author="a")
+        assert [m["seq"] for m in fresh["messages"]] == [m3], fresh["messages"]
+        assert _structured(a, "board_inbox", project="proj-x", author="a")["messages"] == []
+    finally:
+        a.close()
+        b.close()
+    print("     project inbox grouped #alpha and #beta, skipped own and other-project posts, delivered each once")
+
+
+def test_migrate_11_database(home: Path) -> None:
+    """A 1.1-shaped DB migrates: rooms move into default and claims map to their room's project."""
+    stamp = "2026-12-19T12:00:00Z"
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    con = sqlite3.connect(str(home / "board.db"))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE rooms (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, purpose TEXT);
+            CREATE TABLE messages (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              room TEXT NOT NULL REFERENCES rooms(id),
+              author TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              body TEXT NOT NULL,
+              refs TEXT,
+              reply_to INTEGER,
+              created_at TEXT NOT NULL,
+              to_author TEXT
+            );
+            CREATE INDEX messages_room_seq ON messages(room, seq);
+            CREATE TABLE members (
+              room TEXT NOT NULL REFERENCES rooms(id),
+              author TEXT NOT NULL,
+              joined_at TEXT NOT NULL,
+              seen_at TEXT NOT NULL,
+              cursor INTEGER NOT NULL DEFAULT 0,
+              turn_seq INTEGER,
+              PRIMARY KEY (room, author)
+            );
+            CREATE TABLE claims (
+              room TEXT NOT NULL REFERENCES rooms(id),
+              path TEXT NOT NULL,
+              author TEXT NOT NULL,
+              reason TEXT,
+              claimed_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              PRIMARY KEY (room, path)
+            );
+            """
+        )
+        con.execute(
+            "INSERT INTO rooms (id, created_at, purpose) VALUES ('legacy-room', ?, 'from 1.1')",
+            (stamp,),
+        )
+        con.execute(
+            "INSERT INTO messages (room, author, kind, body, created_at) "
+            "VALUES ('legacy-room', 'old', 'note', 'kept through migration', ?)",
+            (stamp,),
+        )
+        con.execute(
+            "INSERT INTO members (room, author, joined_at, seen_at) VALUES ('legacy-room', 'old', ?, ?)",
+            (stamp, stamp),
+        )
+        con.execute(
+            "INSERT INTO claims (room, path, author, reason, claimed_at, expires_at) "
+            "VALUES ('legacy-room', 'src/old.py', 'old', 'legacy claim', ?, ?)",
+            (stamp, future),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    client = Client(home)
+    try:
+        projects = _structured(client, "board_projects")
+        by_id = {project["id"]: project for project in projects["projects"]}
+        assert "default" in by_id, sorted(by_id)
+        default = by_id["default"]
+        assert [room["id"] for room in default["rooms"]] == ["legacy-room"], default["rooms"]
+        assert any(c["path"] == "src/old.py" and c["author"] == "old" for c in default["claims"]), default["claims"]
+        assert "kept through migration" in client.tool("board_read", room="legacy-room", since=0)
+        refused = _structured(client, "board_claim", room="legacy-room", author="new", paths=["src/old.py"])
+        assert not refused["granted"] and refused["conflicts"][0]["author"] == "old", refused
+        joined = _structured(client, "board_join", room="fresh-room", author="new", project="second")
+        assert joined["project"] == "second", joined
+    finally:
+        client.close()
+
+    con = _connect(home)
+    try:
+        room_columns = {row[1] for row in con.execute("PRAGMA table_info(rooms)")}
+        assert "project" in room_columns, room_columns
+        assert con.execute("SELECT project FROM rooms WHERE id = 'legacy-room'").fetchone()[0] == "default"
+        assert con.execute("SELECT project FROM claims WHERE path = 'src/old.py'").fetchone()[0] == "default"
+        claim_columns = {row[1] for row in con.execute("PRAGMA table_info(claims)")}
+        assert "project" in claim_columns and "room" not in claim_columns, claim_columns
+        member_columns = {row[1] for row in con.execute("PRAGMA table_info(members)")}
+        assert "session" in member_columns, member_columns
+        assert con.execute("SELECT COUNT(*) FROM projects WHERE id = 'default'").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM messages WHERE body = 'kept through migration'").fetchone()[0] == 1
+    finally:
+        con.close()
+    print("     1.1 DB migrated: legacy room and claim moved into default, messages kept, project claims enforced")
+
+
+def test_hook_project_config(home: Path) -> None:
+    """hook.py honours project in .agent-board.json, with a room and with no room at all."""
+    env = dict(os.environ, AGENT_BOARD_HOME=str(home))
+    for key in ("AGENT_BOARD_ROOM", "AGENT_BOARD_AUTHOR", "AGENT_BOARD_PROJECT"):
+        env.pop(key, None)
+    event = {"session_id": "abcd1234-ffff", "cwd": str(home)}
+
+    (home / ".agent-board.json").write_text(
+        json.dumps({"room": "cfg-room", "project": "cfg-project", "purpose": "configured"}),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [PYTHON, str(HERE / "client" / "hook.py"), "session-start"],
+        input=json.dumps(event), capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert '"cfg-room"' in proc.stdout and '"cfg-project"' in proc.stdout, proc.stdout
+
+    client = Client(home)
+    try:
+        projects = _structured(client, "board_projects")
+        by_id = {project["id"]: project for project in projects["projects"]}
+        assert "cfg-project" in by_id, sorted(by_id)
+        assert [room["id"] for room in by_id["cfg-project"]["rooms"]] == ["cfg-room"], by_id["cfg-project"]
+        assert by_id["cfg-project"]["member_count"] >= 1, by_id["cfg-project"]
+        _structured(
+            client, "board_post", room="cfg-room", author="codex", kind="note", body="config mail"
+        )
+    finally:
+        client.close()
+
+    (home / ".agent-board.json").write_text(json.dumps({"project": "cfg-project"}), encoding="utf-8")
+    second_event = {"session_id": "feed5678-0000", "cwd": str(home)}
+    proc = subprocess.run(
+        [PYTHON, str(HERE / "client" / "hook.py"), "session-start"],
+        input=json.dumps(second_event), capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert 'author "claude:feed5678"' in proc.stdout and 'project "cfg-project"' in proc.stdout, proc.stdout
+    assert "config mail" in proc.stdout, proc.stdout
+    print("     hook config placed cfg-room in cfg-project and used a project-wide inbox with no room configured")
+
+
+def test_sessions_author_uniqueness(home: Path) -> None:
+    """Two live sessions cannot share an author; stale leases and takeover=true hand it over."""
+    a, b = Client(home), Client(home)
+    try:
+        joined = _structured(a, "board_join", room="sess-room", author="freebuff", purpose="sessions")
+        first_session = joined["session"]
+        assert first_session, joined
+        again = _structured(a, "board_join", room="sess-room", author="freebuff")
+        assert again["session"] == first_session, again
+
+        result = b.request(
+            "tools/call",
+            {"name": "board_join", "arguments": {"room": "sess-room", "author": "freebuff"}},
+        )["result"]
+        assert result.get("isError"), result
+        message = result["content"][0]["text"]
+        assert 'author "freebuff" is in use by another session' in message, message
+        assert 'join as "freebuff-2"' in message, message
+
+        for tool, args in (
+            ("board_post", {"room": "sess-room", "author": "freebuff", "kind": "note", "body": "hijack"}),
+            ("board_claim", {"room": "sess-room", "author": "freebuff", "paths": ["src/a.py"]}),
+            ("board_release", {"room": "sess-room", "author": "freebuff"}),
+            ("board_inbox", {"room": "sess-room", "author": "freebuff"}),
+        ):
+            denied = b.request("tools/call", {"name": tool, "arguments": args})["result"]
+            assert denied.get("isError"), (tool, denied)
+            text = denied["content"][0]["text"]
+            assert "is in use by another session" in text and "freebuff-2" in text, (tool, text)
+        other = _structured(b, "board_join", room="sess-room", author="freebuff-2")
+        assert other["session"] and other["session"] != first_session, other
+        _structured(b, "board_post", room="sess-room", author="freebuff-2", kind="note", body="ok")
+
+        takeover = _structured(b, "board_join", room="sess-room", author="freebuff", takeover=True)
+        assert takeover["session"] and takeover["session"] != first_session, takeover
+        denied_a = a.request(
+            "tools/call",
+            {
+                "name": "board_post",
+                "arguments": {"room": "sess-room", "author": "freebuff", "kind": "note", "body": "old"},
+            },
+        )["result"]
+        assert denied_a.get("isError"), denied_a
+        assert "is in use by another session" in denied_a["content"][0]["text"], denied_a
+
+        stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = _connect(home)
+        try:
+            con.execute("UPDATE members SET seen_at = ? WHERE author = ?", (stale, "freebuff"))
+            con.commit()
+        finally:
+            con.close()
+        retaken = _structured(a, "board_join", room="sess-room", author="freebuff")
+        assert retaken["session"] == first_session, retaken
+        _structured(a, "board_post", room="sess-room", author="freebuff", kind="note", body="back")
+
+        c = Client(home)
+        try:
+            _structured(c, "board_join", room="sess-room", author="stale-one", session="sess-stale")
+            con = _connect(home)
+            try:
+                con.execute("UPDATE members SET seen_at = ? WHERE author = ?", (stale, "stale-one"))
+                con.commit()
+            finally:
+                con.close()
+            roster = _structured(c, "board_roster", room="sess-room")["roster"]
+            by_author = {entry["author"]: entry for entry in roster}
+            assert by_author["freebuff"]["session_state"] == "live", by_author["freebuff"]
+            assert by_author["stale-one"]["session_state"] == "stale", by_author["stale-one"]
+            text = c.tool("board_roster", room="sess-room")
+            assert "session live" in text and "session stale" in text, text
+        finally:
+            c.close()
+    finally:
+        a.close()
+        b.close()
+    print(
+        "     second MCP process refused with freebuff-2; writes refused; takeover and stale lease "
+        "both hand over; roster shows live/stale"
+    )
+
+
+def test_cli_sessions(home: Path) -> None:
+    """CLI: --session/AGENT_BOARD_SESSION holds a name; sessionless stays legacy until held."""
+    env = dict(os.environ, AGENT_BOARD_HOME=str(home))
+    env.pop("AGENT_BOARD_DB", None)
+    env.pop("AGENT_BOARD_SESSION", None)
+    cli = [PYTHON, str(HERE / "client" / "board.py")]
+
+    def run(*args: str, env_extra: dict | None = None):
+        merged = dict(env, **(env_extra or {}))
+        proc = subprocess.run([*cli, *args], capture_output=True, text=True, env=merged, timeout=60)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    rc, out, err = run("join", "cli-sess", "--as", "legacy", "--purpose", "old style")
+    assert rc == 0, err
+    rc, out, err = run("post", "cli-sess", "--as", "legacy", "--kind", "note", "--body", "legacy post")
+    assert rc == 0 and "posted [" in out, err
+
+    rc, out, err = run("join", "cli-sess", "--as", "codex", "--session", "sess-cli-1", "--purpose", "cli sessions")
+    assert rc == 0, err
+    assert "session: sess-cli-1" in out, out
+    rc, out, err = run("post", "cli-sess", "--as", "codex", "--kind", "note", "--body", "held post", "--session", "sess-cli-1")
+    assert rc == 0 and "posted [" in out, err
+
+    rc, out, err = run("post", "cli-sess", "--as", "codex", "--kind", "note", "--body", "other", "--session", "sess-cli-2")
+    assert rc != 0 and "is in use by another session" in err and "codex-2" in err, (rc, out, err)
+    rc, out, err = run("post", "cli-sess", "--as", "codex", "--kind", "note", "--body", "sessionless")
+    assert rc != 0 and "is in use by another session" in err and "codex-2" in err, (rc, out, err)
+
+    rc, out, err = run(
+        "post", "cli-sess", "--as", "codex", "--kind", "note", "--body", "via env",
+        env_extra={"AGENT_BOARD_SESSION": "sess-cli-1"},
+    )
+    assert rc == 0, err
+    rc, out, err = run("claim", "cli-sess", "--as", "codex", "src/cli.py", "--session", "sess-cli-2", "--takeover")
+    assert rc == 0 and "claimed 1 path" in out, (rc, out, err)
+    rc, out, err = run("release", "cli-sess", "--as", "codex", "--session", "sess-cli-2")
+    assert rc == 0 and "released 1 claim" in out, (rc, out, err)
+    rc, out, err = run("post", "cli-sess", "--as", "codex", "--kind", "note", "--body", "old session", "--session", "sess-cli-1")
+    assert rc != 0 and "is in use by another session" in err, (rc, out, err)
+
+    rc, out, err = run("post", "cli-sess", "--as", "legacy", "--kind", "note", "--body", "still legacy")
+    assert rc == 0, err
+    rc, out, err = run("roster", "cli-sess")
+    assert rc == 0 and "codex" in out and "session live" in out and "session none" in out, (out, err)
+    print("     CLI --session/AGENT_BOARD_SESSION hold names; sessionless legacy works; takeover and roster states work")
+
+
 def main() -> int:
     tests = [
         test_surface,
@@ -800,6 +1155,12 @@ def main() -> int:
         test_hooks,
         test_cursor_hooks,
         test_cli_on_old_database,
+        test_projects_claims_scope,
+        test_project_inbox,
+        test_migrate_11_database,
+        test_hook_project_config,
+        test_sessions_author_uniqueness,
+        test_cli_sessions,
     ]
     print(f"server: {SERVER}")
     print(f"python: {PYTHON}")
