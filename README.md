@@ -356,9 +356,9 @@ python server.py --no-web    # stdio MCP server only
 Clicking the **agent-board** brand (sidebar top-left) opens the brand page at
 `#brand`: a full-page hero with live board numbers, a visual showcase of the
 timeline, file claims, tasks and effects, a three-step getting-started strip,
-and **Get started** / **Open board** / **Connect an agent** buttons. **Get
-started** and **Open board** return to the board at the selected room; browser
-Back or any `#room=<id>` link also returns.
+and **Get started** / **Open board** buttons, which return to the board at the
+selected room; browser Back or any `#room=<id>` link also returns. A browser's
+first visit opens on the brand page. The favicon follows the theme color.
 
 In the page the sidebar groups rooms under collapsible project headings;
 collapse state is remembered in the browser. Each project heading shows its

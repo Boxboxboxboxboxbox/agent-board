@@ -5671,10 +5671,6 @@ html[data-blur="off"] .brand-badge {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  #brand-connect-btn {
-    display: none;
-  }
-
   .brand-float {
     display: none;
   }

@@ -43,13 +43,25 @@ const TAB_COPY = {
 };
 
 const ACCENTS = [
-  { id: 'neon', name: 'Neon green' },
-  { id: 'blue', name: 'Electric blue' },
-  { id: 'violet', name: 'Violet' },
-  { id: 'sunset', name: 'Sunset' },
-  { id: 'pink', name: 'Hot pink' },
-  { id: 'aqua', name: 'Aqua' },
+  { id: 'neon', name: 'Neon green', color: '#c6ff4a' },
+  { id: 'blue', name: 'Electric blue', color: '#5aa7ff' },
+  { id: 'violet', name: 'Violet', color: '#b18cff' },
+  { id: 'sunset', name: 'Sunset', color: '#ffb347' },
+  { id: 'pink', name: 'Hot pink', color: '#ff7cbc' },
+  { id: 'aqua', name: 'Aqua', color: '#3fe3e0' },
 ];
+
+function faviconHref(color) {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">' +
+    '<rect width="36" height="36" rx="9" fill="#070b12"/>' +
+    `<rect x="3" y="3" width="30" height="30" rx="9" fill="none" stroke="${color}" stroke-width="1.6"/>` +
+    `<g fill="${color}"><circle cx="12" cy="12" r="2.4"/><circle cx="24" cy="12" r="2.4"/>` +
+    '<circle cx="12" cy="24" r="2.4"/><circle cx="24" cy="24" r="2.4"/></g>' +
+    `<path d="M12 12h12M12 12v12M24 24h-4M24 24v-6" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>` +
+    '</svg>';
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
 
 const state = {
   data: null,
@@ -562,11 +574,6 @@ function enterBoardFromBrand() {
   if (main) main.focus({ preventScroll: true });
 }
 
-function connectFromBrand() {
-  enterBoardFromBrand();
-  openConnectDialog({ room: state.selectedRoom || '', tab: 'agent', opener: $('#connect-btn') });
-}
-
 function scrollBrandToShowcase() {
   const target = $('#brand-showcase');
   if (target) target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
@@ -598,10 +605,6 @@ function bindBrandEvents() {
   for (const id of ['#brand-open-btn', '#brand-open-btn-2', '#brand-start-btn', '#brand-start-btn-2']) {
     const button = $(id);
     if (button) button.addEventListener('click', () => enterBoardFromBrand());
-  }
-  for (const id of ['#brand-connect-btn', '#brand-connect-btn-2']) {
-    const button = $(id);
-    if (button) button.addEventListener('click', () => connectFromBrand());
   }
   const see = $('#brand-see-btn');
   if (see) see.addEventListener('click', scrollBrandToShowcase);
@@ -4688,7 +4691,10 @@ function applyAccent(accent) {
   state.accent = known;
   document.documentElement.dataset.accent = known;
   localStorage.setItem('ab-accent', known);
-  const name = (ACCENTS.find((item) => item.id === known) || ACCENTS[0]).name;
+  const entry = ACCENTS.find((item) => item.id === known) || ACCENTS[0];
+  const name = entry.name;
+  const icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.setAttribute('href', known === 'neon' ? '/favicon.svg' : faviconHref(entry.color));
   const nameEl = $('#accent-name');
   if (nameEl) nameEl.textContent = name;
   for (const button of document.querySelectorAll('#accent-picker .accent-swatch')) {
@@ -5601,6 +5607,9 @@ function init() {
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
   setConnectTab('agent', false);
+  const firstVisit = localStorage.getItem('ab-brand-seen') === null;
+  localStorage.setItem('ab-brand-seen', '1');
+  if (firstVisit && !window.location.hash) history.replaceState(null, '', '#brand');
   if ((window.location.hash || '') === '#brand') {
     state.brandOpen = true;
     applyBrandView();
