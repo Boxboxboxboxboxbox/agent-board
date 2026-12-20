@@ -754,8 +754,6 @@ a {
   background: linear-gradient(155deg, var(--accent-soft), transparent 62%), var(--surface);
   border: 1px solid var(--accent-border);
   border-radius: 12px;
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
 }
 
 .sidebar-card h2 {
@@ -1311,8 +1309,6 @@ select {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-soft);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
 }
 
 .dashboard {
@@ -2355,8 +2351,6 @@ select {
   padding: 12px 16px;
   background: var(--surface);
   border-top: 1px solid var(--border);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
 }
 
 .composer-top {
@@ -3201,7 +3195,7 @@ select {
 }
 
 .modal[open] {
-  animation: modal-in 0.18s ease-out;
+  animation: modal-fade 0.18s ease-out;
 }
 
 .modal-card {
@@ -3213,6 +3207,34 @@ select {
   border: 1px solid var(--border-strong);
   border-radius: 16px;
   box-shadow: var(--shadow);
+}
+
+/* Frosted blur lives on a pseudo-element layer. backdrop-filter on the card
+   itself would make it the containing block for fixed menus inside it
+   (dropdowns, context menus) and move them away from their buttons. */
+.sidebar-card,
+.panel,
+.composer,
+.modal-card {
+  position: relative;
+  isolation: isolate;
+}
+
+.sidebar-card::before,
+.panel::before,
+.composer::before,
+.modal-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+}
+
+.modal-card::before {
   -webkit-backdrop-filter: blur(20px) saturate(150%);
   backdrop-filter: blur(20px) saturate(150%);
 }
@@ -3726,6 +3748,17 @@ select {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+/* Dialogs only fade in: a transform on the dialog would briefly become the
+   containing block for fixed dropdown menus inside it. */
+@keyframes modal-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
