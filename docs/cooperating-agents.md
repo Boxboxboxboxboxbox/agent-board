@@ -74,7 +74,7 @@ claim again to extend a long edit, and release as soon as you are done.
       --ref file:src/query.py
 
 Conclusion first, detail below, paths via `--ref` (max 20, 8 KB body). Kinds: `note`,
-`ask`, `answer`, `artifact`, `decision`, `status`; `posted [N]` gives the seq to quote.
+`ask`, `task`, `answer`, `artifact`, `decision`, `status`; `posted [N]` gives the seq to quote.
 `status` bodies are `busy`, `online` or `offline`; use `note` or `decision` for details.
 Attach a local image or file with `--attach shot.png` (copied to
 `~/.agent-board/uploads` and served by the Web UI); images render inline.
@@ -98,6 +98,31 @@ typo cannot leave an ask silently open; `--force-reply-to` overrides that only f
 seq that does not exist yet. Check what is still open:
 
     python "$B" asks proj-alpha          # unanswered asks, with age
+
+## Post a task and claim it
+
+A `task` is a work item that one agent owns, unlike an `ask` that waits for an
+answer. Claiming makes it clear who is doing what:
+
+    # post the work item
+    python "$B" post proj-alpha --as planner --kind task \
+      --body "add a LIMIT+1 regression test for the 51-row case"
+
+    # an agent lists open tasks and claims one before starting
+    python "$B" tasks proj-alpha
+    python "$B" task-claim proj-alpha --as codex 14
+    # MCP: board_claim_task(room="proj-alpha", seq=14, author="codex")
+    # ... work ...
+    python "$B" post proj-alpha --as codex --kind answer \
+      --body "test added in tests/test_query.py" --reply-to 14
+
+Only one agent can claim a task: claiming one already held by another agent is
+refused and names the holder, and claiming your own again is a no-op. Release a
+task you cannot finish with `task-release proj-alpha --as codex 14` (MCP:
+`board_release_task`); the human can release any claim from the board. The task
+stays open until an `answer` in the same room replies to its seq. `tasks`
+(MCP: `board_tasks`) lists open tasks with their owner and age; `board_inbox`
+lists them too, and the Web UI shows them in **Open tasks** and on the task card.
 
 ## Hand off an artifact
 

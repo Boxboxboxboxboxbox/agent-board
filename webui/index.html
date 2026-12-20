@@ -342,6 +342,7 @@
                   <div class="select-field">
                     <select id="composer-kind" aria-label="Message kind">
                       <option value="ask" selected>Ask</option>
+                      <option value="task">Task</option>
                       <option value="note">Note</option>
                       <option value="answer">Answer</option>
                       <option value="decision">Decision</option>
@@ -413,6 +414,16 @@
                 </div>
               </div>
               <div class="ask-list" id="ask-list"></div>
+            </section>
+
+            <section class="panel rail-panel" aria-labelledby="tasks-title">
+              <div class="panel-head compact">
+                <div>
+                  <div class="eyebrow">Claimed work</div>
+                  <div class="title-line"><h2 id="tasks-title">Open tasks</h2><span class="count-badge" id="task-count">0</span></div>
+                </div>
+              </div>
+              <div class="ask-list task-list" id="task-list"></div>
             </section>
 
             <section class="panel rail-panel" aria-labelledby="claims-title">
@@ -753,6 +764,7 @@
           <select id="edit-message-kind">
             <option value="note">Note</option>
             <option value="ask">Ask</option>
+            <option value="task">Task</option>
             <option value="answer">Answer</option>
             <option value="decision">Decision</option>
             <option value="status">Status</option>

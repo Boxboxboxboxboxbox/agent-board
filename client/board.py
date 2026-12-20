@@ -8,10 +8,13 @@ posts are plain INSERTs: no server-side heuristics are reimplemented here.
 Commands
   projects list projects with their rooms, members, opens asks and claims
   join   register a room and its purpose (optionally inside --project)
-  post   append a message (note|ask|answer|artifact|decision|status)
+  post   append a message (note|ask|task|answer|artifact|decision|status)
   read   show messages, cursor-friendly
   wait   block until a message newer than --since arrives
   asks   unanswered kind=ask messages, with age
+  tasks  open kind=task messages, with owner and age
+  task-claim   claim an open task message so you own the work
+  task-release release your claim on a task message
   roster authors, their last seq and their latest status
   inbox  only what this author has not seen (server-side cursor)
   search messages containing every word of a query
@@ -40,7 +43,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-KINDS = ("note", "ask", "answer", "artifact", "decision", "status")
+KINDS = ("note", "ask", "task", "answer", "artifact", "decision", "status")
 ROOM_MAX = 64
 AUTHOR_MAX = 64
 MAX_BODY_BYTES = 8 * 1024
@@ -102,6 +105,9 @@ examples
   board.py read proj-alpha --since 40 --limit 20
   board.py wait proj-alpha --since 57 --timeout 30
   board.py asks proj-alpha
+  board.py tasks proj-alpha
+  board.py task-claim proj-alpha --as codex 12
+  board.py task-release proj-alpha --as codex 12
   board.py roster proj-alpha
   board.py post proj-alpha --as planner --kind ask --to codex --body "does staging repro?"
   board.py inbox proj-alpha --as codex
@@ -777,6 +783,34 @@ def cmd_asks(args, conn):
     return 0
 
 
+def cmd_tasks(args, conn):
+    return via_server("board_tasks", {"room": normalise_room(args.room)})
+
+
+def cmd_task_claim(args, conn):
+    if args.seq <= 0:
+        fail("seq must be a positive message seq")
+    payload = {"room": normalise_room(args.room), "seq": args.seq, "author": normalise_author(args.author)}
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_claim_task", payload)
+
+
+def cmd_task_release(args, conn):
+    if args.seq <= 0:
+        fail("seq must be a positive message seq")
+    payload = {"room": normalise_room(args.room), "seq": args.seq, "author": normalise_author(args.author)}
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_release_task", payload)
+
+
 def cmd_roster(args, conn):
     room = normalise_room(args.room)
     return via_server("board_roster", {"room": room})
@@ -908,6 +942,26 @@ def build_parser():
     asks = sub.add_parser("asks", help="unanswered kind=ask messages, with age")
     asks.add_argument("room")
     asks.set_defaults(func=cmd_asks)
+
+    tasks = sub.add_parser("tasks", help="open kind=task messages, with owner and age")
+    tasks.add_argument("room")
+    tasks.set_defaults(func=cmd_tasks)
+
+    task_claim = sub.add_parser("task-claim", help="claim an open task message so you own the work")
+    task_claim.add_argument("room")
+    task_claim.add_argument("seq", type=int, help="the task message seq")
+    task_claim.add_argument("--as", dest="author", required=True, help="your author name")
+    task_claim.add_argument("--session", default=None, help="session id holding your author name")
+    task_claim.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
+    task_claim.set_defaults(func=cmd_task_claim)
+
+    task_release = sub.add_parser("task-release", help="release your claim on a task message")
+    task_release.add_argument("room")
+    task_release.add_argument("seq", type=int, help="the task message seq")
+    task_release.add_argument("--as", dest="author", required=True, help="your author name")
+    task_release.add_argument("--session", default=None, help="session id holding your author name")
+    task_release.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
+    task_release.set_defaults(func=cmd_task_release)
 
     roster = sub.add_parser("roster", help="authors, last seq, latest status")
     roster.add_argument("room")

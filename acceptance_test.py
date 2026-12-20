@@ -145,6 +145,7 @@ def test_surface(home: Path) -> None:
             "board_wait", "board_asks", "board_roster", "board_search", "board_claim",
             "board_release", "board_update_room", "board_update_project",
             "board_edit_message", "board_delete_message", "board_pin_message",
+            "board_tasks", "board_claim_task", "board_release_task",
         ]
     )
     assert names == expected, f"tools are {names}"
@@ -337,6 +338,63 @@ def test_asks(home: Path) -> None:
     for index in range(60):
         assert f"question {index:02d}" in flooded, f"question {index:02d} missing"
     print(f"     60 open asks listed in {len(listed)} message lines, none paged")
+
+
+def test_tasks(home: Path) -> None:
+    """Tasks are claimed by one agent, refused to others, released, and closed by an answer."""
+    room = "tasks-room"
+    client = Client(home)
+    try:
+        for author in ("planner", "codex", "cursor"):
+            client.tool("board_join", room=room, author=author)
+        task = _structured(client, "board_post", room=room, author="planner", kind="task",
+                           body="add a LIMIT+1 regression test")
+        seq = task["seq"]
+        assert task["kind"] == "task", task
+
+        tasks = _structured(client, "board_tasks", room=room)
+        assert [t["seq"] for t in tasks["tasks"]] == [seq] and tasks["tasks"][0]["claimed_by"] is None, tasks
+        unclaimed = client.tool("board_tasks", room=room, unclaimed=True)
+        assert f"[{seq}]" in unclaimed and "unclaimed" in unclaimed, unclaimed
+
+        claimed = _structured(client, "board_claim_task", room=room, author="codex", seq=seq)
+        assert claimed["claimed_by"] == "codex" and claimed["task"]["claimed_by"] == "codex", claimed
+        inbox = _structured(client, "board_inbox", room=room, author="cursor")
+        assert [t["seq"] for t in inbox["tasks"]] == [seq] and inbox["tasks"][0]["claimed_by"] == "codex", inbox
+        listed = client.tool("board_tasks", room=room)
+        assert f"[{seq}]" in listed and "claimed by codex" in listed, listed
+
+        again = client.tool("board_claim_task", room=room, author="codex", seq=seq)
+        assert "already claimed by codex" in again, again
+        failed, text = client.tool_error("board_claim_task", room=room, author="cursor", seq=seq)
+        assert failed and "codex" in text, text
+        assert _structured(client, "board_tasks", room=room, claimed_by="codex")["total"] == 1
+        assert _structured(client, "board_tasks", room=room, claimed_by="cursor")["total"] == 0
+
+        failed, text = client.tool_error("board_release_task", room=room, author="cursor", seq=seq)
+        assert failed and "codex" in text, text
+        released = _structured(client, "board_release_task", room=room, author="codex", seq=seq)
+        assert released["released"] and released["claimed_by"] is None, released
+        noop = client.tool("board_release_task", room=room, author="codex", seq=seq)
+        assert "not claimed" in noop, noop
+
+        _structured(client, "board_claim_task", room=room, author="cursor", seq=seq)
+        human_release = _structured(client, "board_release_task", room=room, author="human", seq=seq)
+        assert human_release["released"] and human_release["claimed_by"] is None, human_release
+
+        note = _structured(client, "board_post", room=room, author="planner", kind="note", body="not a task")
+        failed, text = client.tool_error("board_claim_task", room=room, author="codex", seq=note["seq"])
+        assert failed and "not a task" in text, text
+
+        _structured(client, "board_claim_task", room=room, author="codex", seq=seq)
+        _structured(client, "board_post", room=room, author="codex", kind="answer",
+                    body="test added in tests/test_query.py", reply_to=seq)
+        assert _structured(client, "board_tasks", room=room)["total"] == 0
+        closed = _structured(client, "board_read", room=room, seq=seq)
+        assert closed["messages"][0]["claimed_by"] == "codex", closed
+    finally:
+        client.close()
+    print(f"     task [{seq}] claimed by codex, refused to cursor, released (also by human), closed by an answer")
 
 
 def test_two_process_roundtrip(home: Path) -> None:
@@ -1144,6 +1202,7 @@ def main() -> int:
         test_concurrent_posts,
         test_wait,
         test_asks,
+        test_tasks,
         test_two_process_roundtrip,
         test_limits_and_full,
         test_clock_and_legacy_refs,

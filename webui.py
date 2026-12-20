@@ -676,6 +676,25 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._tool("board_pin_message", args))
             return
 
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "messages"
+            and parts[5] in ("claim", "release")
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            room, raw_seq = parts[2], parts[4]
+            body = self._read_json()
+            args = {"room": room, "seq": raw_seq, "author": body.get("author") or HUMAN_AUTHOR}
+            for key in ("session", "takeover"):
+                if body.get(key) is not None:
+                    args[key] = body[key]
+            tool = "board_claim_task" if parts[5] == "claim" else "board_release_task"
+            self._send_json(HTTPStatus.OK, self._tool(tool, args))
+            return
+
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "agents":
             if method != "DELETE":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -778,12 +797,18 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
         if method != "POST":
-            if method == "GET" and action in ("roster", "asks"):
+            if method == "GET" and action in ("roster", "asks", "tasks"):
                 args = {"room": room}
                 if action == "asks":
                     to = _first(qs, "to")
                     if to:
                         args["to"] = to
+                elif action == "tasks":
+                    claimed_by = _first(qs, "claimed_by")
+                    if claimed_by:
+                        args["claimed_by"] = claimed_by
+                    if _qs_bool(qs, "unclaimed"):
+                        args["unclaimed"] = True
                 self._send_json(HTTPStatus.OK, self._tool(f"board_{action}", args))
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -878,6 +903,20 @@ class BoardHandler(BaseHTTPRequestHandler):
                     """
                 )
             }
+            open_task_counts = {
+                row["room"]: row["n"]
+                for row in con.execute(
+                    """
+                    SELECT m.room AS room, COUNT(*) AS n
+                    FROM messages m
+                    WHERE m.kind = 'task' AND NOT EXISTS (
+                        SELECT 1 FROM messages a
+                        WHERE a.room = m.room AND a.kind = 'answer' AND a.reply_to = m.seq
+                    )
+                    GROUP BY m.room
+                    """
+                )
+            }
             claim_counts = {
                 row["project"]: row["n"]
                 for row in con.execute(
@@ -903,6 +942,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 item = dict(row)
                 item["project"] = item.get("project") or "default"
                 item["open_asks"] = open_counts.get(item["id"], 0)
+                item["open_tasks"] = open_task_counts.get(item["id"], 0)
                 item["claims"] = claim_counts.get(item["project"], 0)
                 item["unread"] = human_unread(item["id"])
                 rooms.append(item)
@@ -915,6 +955,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 project["rooms"] = [room for room in rooms if room["project"] == project["id"]]
                 project["claim_count"] = claim_counts.get(project["id"], 0)
                 project["open_asks"] = sum(room["open_asks"] for room in project["rooms"])
+                project["open_tasks"] = sum(room["open_tasks"] for room in project["rooms"])
                 projects.append(project)
             for room in rooms:
                 if room["project"] in known:
@@ -931,6 +972,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         "rooms": group,
                         "claim_count": claim_counts.get(room["project"], 0),
                         "open_asks": sum(item["open_asks"] for item in group),
+                        "open_tasks": sum(item["open_tasks"] for item in group),
                     }
                 )
 
@@ -939,7 +981,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 selected = requested if requested and any(item["id"] == requested for item in rooms) else rooms[0]["id"]
 
             if not selected:
-                return projects, rooms, None, None, [], 0, {}, [], 0, 0
+                return projects, rooms, None, None, [], 0, {}, [], 0, 0, []
 
             room_row = next(item for item in rooms if item["id"] == selected)
             message_rows = [
@@ -975,6 +1017,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                     (room_row["project"], now),
                 )
             ]
+            tasks = board._open_tasks(con, selected)
             human_cursor = human_cursors.get(selected, 0)
             unread_count = human_unread(selected)
             return (
@@ -989,6 +1032,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 claims,
                 human_cursor,
                 unread_count,
+                tasks,
             )
 
         (
@@ -1003,7 +1047,8 @@ class BoardHandler(BaseHTTPRequestHandler):
             claims,
             human_cursor,
             unread_count,
-        ) = board._read(read) or ([], [], None, None, [], [], 0, {}, [], 0, 0)
+            tasks,
+        ) = board._read(read) or ([], [], None, None, [], [], 0, {}, [], 0, 0, [])
 
         note_exists = (
             bool(
@@ -1028,7 +1073,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             "projects": projects,
             "rooms": rooms,
             "room": None,
-            "stats": {"messages": 0, "agents": 0, "open_asks": 0, "claims": 0, "shown_messages": 0, "unread": 0, "pins": 0},
+            "stats": {"messages": 0, "agents": 0, "open_asks": 0, "open_tasks": 0, "claims": 0, "shown_messages": 0, "unread": 0, "pins": 0},
         }
 
         if selected and room_row is not None:
@@ -1058,11 +1103,13 @@ class BoardHandler(BaseHTTPRequestHandler):
                 "roster": roster,
                 "claims": [board._claim_payload(row) for row in claims],
                 "asks": asks,
+                "tasks": [board._message_payload(row) for row in tasks],
             }
             state["stats"] = {
                 "messages": total_messages,
                 "agents": sum(1 for entry in roster if entry.get("author") != HUMAN_AUTHOR),
                 "open_asks": len(asks),
+                "open_tasks": len(tasks),
                 "claims": len(claims),
                 "shown_messages": len(message_rows),
                 "unread": unread_count,

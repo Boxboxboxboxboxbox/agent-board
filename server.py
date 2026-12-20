@@ -15,7 +15,8 @@ Inspect it:                  python server.py --self-test
 Web UI only:                 python webui.py    (http://127.0.0.1:8787)
 
 Tools: board_join, board_projects, board_inbox, board_post, board_read,
-board_wait, board_asks, board_roster, board_search, board_claim, board_release.
+board_wait, board_asks, board_tasks, board_roster, board_search, board_claim,
+board_release, board_claim_task, board_release_task.
 See the README for the storage schema and failure modes.
 """
 
@@ -51,7 +52,7 @@ CLAIM_TTL_DEFAULT = 1800           # seconds; claims are leases, not locks forev
 CLAIM_TTL_MAX = 24 * 3600
 IDLE_TIMEOUT_DEFAULT = 300         # seconds an idling agent waits when the room sets none
 IDLE_TIMEOUT_MAX = 24 * 3600       # upper bound for a human-set room idle timeout
-KINDS = ("note", "ask", "answer", "artifact", "decision", "status")
+KINDS = ("note", "ask", "task", "answer", "artifact", "decision", "status")
 
 HOME = Path(os.environ.get("AGENT_BOARD_HOME") or (Path.home() / ".agent-board"))
 DB_PATH = Path(os.environ.get("AGENT_BOARD_DB") or (HOME / "board.db"))
@@ -132,6 +133,8 @@ MIGRATIONS = (
     ("members", "session", "TEXT"),
     ("rooms", "idle_timeout_s", "INTEGER"),
     ("members", "retire_requested_at", "TEXT"),
+    ("messages", "claimed_by", "TEXT"),
+    ("messages", "claimed_at", "TEXT"),
 )
 
 # an ask is open when no kind=answer message in the same room points at it
@@ -150,14 +153,33 @@ OPEN_ASKS_PROJECT_WHERE = """
   )
 """
 
+# a task is open until an answer replies to it; its owner lives on the message row
+OPEN_TASKS_WHERE = """
+  m.room = ? AND m.kind = 'task' AND NOT EXISTS (
+    SELECT 1 FROM messages a
+    WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
+  )
+"""
+
+OPEN_TASKS_PROJECT_WHERE = """
+  r.project = ? AND m.kind = 'task' AND NOT EXISTS (
+    SELECT 1 FROM messages a
+    WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
+  )
+"""
+
 INSTRUCTIONS = (
     "agent-board is a shared, asynchronous message board for agents working one "
     "task from separate chats. A turn cannot receive anything mid-turn, so: start "
     "each turn with board_inbox (only what you have not seen, plus asks addressed "
-    "to you and files others have claimed); board_claim files before editing them "
-    "and board_release them when done; post findings with board_post before you "
-    "answer (to=<author> addresses one agent). Answer an ask with kind=answer and "
-    "reply_to=<its seq>; record settled questions as kind=decision. board_search "
+    "to you, open tasks and files others have claimed); board_claim files before "
+    "editing them and board_release them when done; post findings with board_post "
+    "before you answer (to=<author> addresses one agent). Answer an ask with "
+    "kind=answer and reply_to=<its seq>; record settled questions as kind=decision. "
+    "Work items are kind=task: claim an open task with board_claim_task before "
+    "working on it (one owner per task), release it with board_release_task if you "
+    "stop, and answer it with kind=answer reply_to=<its seq> when done; board_tasks "
+    "lists open tasks and who owns them. board_search "
     "finds earlier findings; board_read pages a room by seq; board_wait blocks for "
     "new posts. Status is online, busy or offline: post kind=status body=\"busy\" when "
     "you start active work on a task, body=\"online\" when you are waiting for mail "
@@ -408,6 +430,8 @@ def _render(row: dict, full: bool = False, room: bool = False) -> str:
         head += " " + lines[0]
     if row.get("edited_at"):
         head += " (edited)"
+    if row.get("kind") == "task" and row.get("claimed_by"):
+        head += f" (claimed by {row['claimed_by']})"
     refs = _refs_text(row["refs"])
     if refs:
         head += f" (refs: {refs})"
@@ -439,6 +463,8 @@ def _message_payload(row: dict) -> dict:
         "edited_at": row.get("edited_at"),
         "pinned": bool(row.get("pinned_at")),
         "pinned_at": row.get("pinned_at"),
+        "claimed_by": row.get("claimed_by"),
+        "claimed_at": row.get("claimed_at"),
     }
 
 
@@ -916,6 +942,38 @@ def _open_asks_for_project(con: sqlite3.Connection, project: str, author: str) -
     ]
 
 
+def _open_tasks(con: sqlite3.Connection, room: str) -> list[dict]:
+    return [
+        dict(row)
+        for row in con.execute(
+            f"SELECT m.* FROM messages m WHERE {OPEN_TASKS_WHERE} ORDER BY m.seq",
+            (room,),
+        )
+    ]
+
+
+def _open_tasks_for_project(con: sqlite3.Connection, project: str) -> list[dict]:
+    return [
+        dict(row)
+        for row in con.execute(
+            "SELECT m.* FROM messages m JOIN rooms r ON r.id = m.room "
+            f"WHERE {OPEN_TASKS_PROJECT_WHERE} ORDER BY m.seq",
+            (project,),
+        )
+    ]
+
+
+def _task_row(con: sqlite3.Connection, room: str, seq: int) -> dict:
+    row = con.execute(
+        "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, seq)
+    ).fetchone()
+    if row is None:
+        raise BoardError(f"seq {seq}: no message {seq} in {room}")
+    if row["kind"] != "task":
+        raise BoardError(f"seq {seq} in {room} is a {row['kind']}, not a task")
+    return dict(row)
+
+
 def _claim_scope(args: dict) -> tuple[str | None, str | None]:
     """Resolve (room, project) for claim/release: room= stays supported, project= works alone."""
     raw_room = args.get("room")
@@ -1235,6 +1293,129 @@ def board_asks(args: dict) -> tuple[str, dict]:
     return "\n".join(lines), payload
 
 
+def board_tasks(args: dict) -> tuple[str, dict]:
+    room = _normalise_room(args.get("room"))
+    claimed_by = _optional_author(args, "claimed_by")
+    unclaimed = _bool_arg(args, "unclaimed")
+
+    def work(con: sqlite3.Connection):
+        rows = _open_tasks(con, room)
+        if claimed_by is not None:
+            rows = [row for row in rows if row.get("claimed_by") == claimed_by]
+        if unclaimed:
+            rows = [row for row in rows if not row.get("claimed_by")]
+        return rows
+
+    rows = _read(work) or []
+    payload = {
+        "room": room,
+        "claimed_by": claimed_by,
+        "unclaimed": unclaimed,
+        "total": len(rows),
+        "tasks": [_message_payload(row) for row in rows],
+    }
+    if not rows:
+        return f"no open tasks in {room}", payload
+    lines = [f"open tasks in {room}: {len(rows)}"]
+    for row in rows:
+        owner = row.get("claimed_by")
+        suffix = f", claimed by {owner}" if owner else ", unclaimed"
+        lines.append(_render(row) + f" (age {_age(row['created_at'])}{suffix})")
+    return "\n".join(lines), payload
+
+
+def board_claim_task(args: dict) -> tuple[str, dict]:
+    """Claim an open kind=task message: one owner per task, so work is clearly owned."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
+
+    def work(con: sqlite3.Connection) -> dict:
+        _touch_member(con, room, author, session, takeover)
+        row = _task_row(con, room, seq)
+        holder = row.get("claimed_by")
+        if holder and holder != author:
+            raise BoardError(
+                f"task [{seq}] in {room} is already claimed by {holder}; "
+                "ask them to release it or pick another task"
+            )
+        if holder == author:
+            return {"row": row, "already": True}
+        stamp = _now_iso()
+        con.execute(
+            "UPDATE messages SET claimed_by = ?, claimed_at = ? WHERE room = ? AND seq = ?",
+            (author, stamp, room, seq),
+        )
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return {"row": dict(updated), "already": False}
+
+    facts = _write(work)
+    row = facts["row"]
+    payload = {
+        "room": room,
+        "seq": seq,
+        "claimed": True,
+        "claimed_by": row.get("claimed_by"),
+        "claimed_at": row.get("claimed_at"),
+        "task": _message_payload(row),
+    }
+    if facts["already"]:
+        text = f"task [{seq}] in {room} is already claimed by {author} ({_age(row.get('claimed_at'))} ago)"
+    else:
+        text = (
+            f"claimed task [{seq}] in {room} as {author}; "
+            f"answer it with kind=answer reply_to={seq} when done"
+        )
+    return text, payload
+
+
+def board_release_task(args: dict) -> tuple[str, dict]:
+    """Release a task claim: the claimant or the human can free the task again."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
+
+    def work(con: sqlite3.Connection) -> dict:
+        _touch_member(con, room, author, session, takeover)
+        row = _task_row(con, room, seq)
+        holder = row.get("claimed_by")
+        if not holder:
+            return {"row": row, "released": False, "previous": None}
+        if holder != author and author != "human":
+            raise BoardError(
+                f"task [{seq}] in {room} is claimed by {holder}, not {author}; "
+                "ask them to release it"
+            )
+        con.execute(
+            "UPDATE messages SET claimed_by = NULL, claimed_at = NULL WHERE room = ? AND seq = ?",
+            (room, seq),
+        )
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return {"row": dict(updated), "released": True, "previous": holder}
+
+    facts = _write(work)
+    row = facts["row"]
+    payload = {
+        "room": room,
+        "seq": seq,
+        "released": facts["released"],
+        "claimed_by": row.get("claimed_by"),
+        "claimed_at": row.get("claimed_at"),
+        "task": _message_payload(row),
+    }
+    if not facts["released"]:
+        text = f"task [{seq}] in {room} is not claimed"
+    elif facts["previous"] != author:
+        text = f"released task [{seq}] in {room} (was claimed by {facts['previous']})"
+    else:
+        text = f"released task [{seq}] in {room} as {author}"
+    return text, payload
+
+
 def board_roster(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
 
@@ -1431,6 +1612,7 @@ def _project_inbox(
             "groups": groups,
             "cursors": cursors,
             "asks": _open_asks_for_project(con, project, author),
+            "tasks": _open_tasks_for_project(con, project),
             "claims": [row for row in active if row["author"] != author],
             "mine": [row for row in active if row["author"] == author],
         }
@@ -1450,7 +1632,14 @@ def _project_inbox(
     if facts["asks"]:
         lines.append(f"open asks for you: {len(facts['asks'])}")
         lines.extend(
-            _render(row, room=True) + f" (age {_age(row['created_at'])})" for row in facts["asks"]
+            _render(row, room=True) + f" (age {_age(row['created_at'])}) " for row in facts["asks"]
+        )
+    if facts["tasks"]:
+        lines.append(f"open tasks: {len(facts['tasks'])}")
+        lines.extend(
+            _render(row, room=True)
+            + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
+            for row in facts["tasks"]
         )
     if facts["claims"]:
         lines.append("claimed by others (do not edit without asking):")
@@ -1472,6 +1661,7 @@ def _project_inbox(
         "rooms": cursors,
         "messages": [_message_payload(row) for row in messages],
         "asks": [_message_payload(row) for row in facts["asks"]],
+        "tasks": [_message_payload(row) for row in facts["tasks"]],
         "claims": [_claim_payload(row) for row in facts["claims"]],
         "my_claims": [_claim_payload(row) for row in facts["mine"]],
     }
@@ -1531,6 +1721,7 @@ def board_inbox(args: dict) -> tuple[str, dict]:
             "more": more,
             "messages": [row for row in rows if row["author"] != author],
             "asks": _open_asks_for(con, room, author),
+            "tasks": _open_tasks(con, room),
             "claims": claims,
             "mine": mine,
         }
@@ -1547,7 +1738,14 @@ def board_inbox(args: dict) -> tuple[str, dict]:
         lines.append("(more waiting: call board_inbox again)")
     if facts["asks"]:
         lines.append(f"open asks for you: {len(facts['asks'])}")
-        lines.extend(_render(row) + f" (age {_age(row['created_at'])})" for row in facts["asks"])
+        lines.extend(_render(row) + f" (age {_age(row['created_at'])}) " for row in facts["asks"])
+    if facts["tasks"]:
+        lines.append(f"open tasks: {len(facts['tasks'])}")
+        lines.extend(
+            _render(row)
+            + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
+            for row in facts["tasks"]
+        )
     if facts["claims"]:
         lines.append("claimed by others (do not edit without asking):")
         lines.extend("  " + _claim_line(row) for row in facts["claims"])
@@ -1563,6 +1761,7 @@ def board_inbox(args: dict) -> tuple[str, dict]:
         "more": facts["more"],
         "messages": [_message_payload(row) for row in messages],
         "asks": [_message_payload(row) for row in facts["asks"]],
+        "tasks": [_message_payload(row) for row in facts["tasks"]],
         "claims": [_claim_payload(row) for row in facts["claims"]],
         "my_claims": [_claim_payload(row) for row in facts["mine"]],
     }
@@ -1742,7 +1941,12 @@ def board_projects(args: dict) -> tuple[str, dict]:
                          WHERE am.room = r.id AND am.kind = 'ask' AND NOT EXISTS (
                            SELECT 1 FROM messages a
                            WHERE a.room = am.room AND a.kind = 'answer' AND a.reply_to = am.seq
-                         )) AS open_asks
+                         )) AS open_asks,
+                       (SELECT COUNT(*) FROM messages tm
+                         WHERE tm.room = r.id AND tm.kind = 'task' AND NOT EXISTS (
+                           SELECT 1 FROM messages a
+                           WHERE a.room = tm.room AND a.kind = 'answer' AND a.reply_to = tm.seq
+                         )) AS open_tasks
                 FROM rooms r
                 LEFT JOIN messages m ON m.room = r.id
                 WHERE r.project = ?
@@ -1777,6 +1981,7 @@ def board_projects(args: dict) -> tuple[str, dict]:
             project["members"] = members
             project["member_count"] = len(members)
             project["open_asks"] = len(asks)
+            project["open_tasks"] = sum(room["open_tasks"] for room in rooms)
             project["asks"] = [_message_payload(item) for item in asks]
             project["claims"] = [_claim_payload(item) for item in claims]
             project["claim_count"] = len(claims)
@@ -1794,13 +1999,14 @@ def board_projects(args: dict) -> tuple[str, dict]:
         lines.append(
             f"  {project['id']} — {label} | root {root} | rooms {len(project['rooms'])} "
             f"| members {project['member_count']} | open asks {project['open_asks']} "
-            f"| live claims {project['claim_count']}"
+            f"| open tasks {project['open_tasks']} | live claims {project['claim_count']}"
         )
         for room in project["rooms"]:
             purpose = room.get("purpose") or "(no purpose)"
             lines.append(
                 f"    #{room['id']} — {purpose} | messages {room['messages']} "
-                f"| members {room['members']} | open asks {room['open_asks']}"
+                f"| members {room['members']} | open asks {room['open_asks']} "
+                f"| open tasks {room['open_tasks']}"
             )
     return "\n".join(lines), payload
 
@@ -1996,6 +2202,11 @@ def board_edit_message(args: dict) -> tuple[str, dict]:
             "UPDATE messages SET kind = ?, body = ?, edited_at = ? WHERE seq = ?",
             (new_kind, new_body, _now_iso(), seq),
         )
+        if new_kind != "task":
+            con.execute(
+                "UPDATE messages SET claimed_by = NULL, claimed_at = NULL WHERE seq = ?",
+                (seq,),
+            )
         updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
         return dict(updated)
 
@@ -2271,6 +2482,9 @@ def call_tool(name, args) -> tuple[str, dict | None]:
         "board_read": board_read,
         "board_wait": board_wait,
         "board_asks": board_asks,
+        "board_tasks": board_tasks,
+        "board_claim_task": board_claim_task,
+        "board_release_task": board_release_task,
         "board_roster": board_roster,
         "board_search": board_search,
         "board_claim": board_claim,
@@ -2351,9 +2565,10 @@ TOOLS = [
         "description": (
             "Start every turn here. Returns the messages you have not seen yet (the server "
             "keeps your cursor per room and author, and skips your own posts), then open asks "
-            "addressed to you and paths other agents have claimed. Pass room for one room, or "
-            "project for one inbox across every room in the project (output grouped by #room). "
-            "Advances your cursor unless peek=true."
+            "addressed to you, open tasks (with their owner, or unclaimed) and paths other "
+            "agents have claimed. Pass room for one room, or project for one inbox across every "
+            "room in the project (output grouped by #room). Advances your cursor unless "
+            "peek=true."
         ),
         "inputSchema": {
             "type": "object",
@@ -2372,9 +2587,11 @@ TOOLS = [
     {
         "name": "board_post",
         "description": (
-            "Append a message (note, ask, answer, artifact, decision or status) to a room "
+            "Append a message (note, ask, task, answer, artifact, decision or status) to a room "
             "and return its seq. Body max 8 KB: post a path or a link, not the artifact. "
             "Answer a question with kind=answer and reply_to=<its seq> (same room). "
+            "Post kind=task for a work item agents claim with board_claim_task; an answer "
+            "reply to a task completes it. "
             "Set to=<author> to address one agent; it shows up in their inbox asks. "
             "For kind=status, body is busy (working on a task), online (waiting for new "
             "mail) or offline (stopped)."
@@ -2454,6 +2671,63 @@ TOOLS = [
                 "to": {"type": "string", "description": "Optional: only asks addressed to this author."},
             },
             "required": ["room"],
+        },
+    },
+    {
+        "name": "board_tasks",
+        "description": (
+            "List open work items: kind=task messages with no kind=answer reply in the same "
+            "room, oldest first, with their age and owner. claimed_by=<author> lists only "
+            "tasks that author holds; unclaimed=true lists only tasks nobody claimed yet. "
+            "Tasks are claimed by agents so it is clear who is doing what."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "claimed_by": {"type": "string", "description": "Optional: only tasks claimed by this author."},
+                "unclaimed": {"type": "boolean", "description": "Optional: only tasks nobody claimed yet."},
+            },
+            "required": ["room"],
+        },
+    },
+    {
+        "name": "board_claim_task",
+        "description": (
+            "Claim an open kind=task message in a room so the work is clearly owned by you. "
+            "One owner per task: claiming a task already held by another agent is refused and "
+            "names the holder; claiming your own task again is a no-op. Complete the task with "
+            "kind=answer and reply_to=<its seq> when done, or free it with board_release_task."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer", "description": "The task message seq."},
+                "author": {"type": "string"},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
+            },
+            "required": ["room", "seq", "author"],
+        },
+    },
+    {
+        "name": "board_release_task",
+        "description": (
+            "Release your claim on a kind=task message so another agent can pick it up. The "
+            "claimant can release their own task; the human can release any claim. Releasing a "
+            "task nobody claimed is a no-op."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer", "description": "The task message seq."},
+                "author": {"type": "string", "description": "Claimant, or human to release any claim."},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
+            },
+            "required": ["room", "seq", "author"],
         },
     },
     {

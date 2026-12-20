@@ -2411,6 +2411,64 @@ select {
   background: var(--accent-soft);
 }
 
+.message-card.kind-task .kind-badge {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.task-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 9px;
+  padding: 7px 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.task-bar .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.task-claim {
+  color: var(--muted);
+}
+
+.task-bar.is-claimed .task-status {
+  color: var(--accent-text);
+}
+
+.task-bar.is-done .task-status {
+  color: var(--green);
+}
+
+.task-bar.is-unclaimed .task-status {
+  color: var(--amber);
+}
+
+.task-release-btn {
+  margin-left: auto;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  border-radius: 6px;
+}
+
 .message-card.kind-decision .kind-badge {
   color: var(--cyan);
   background: var(--cyan-soft);
@@ -3328,6 +3386,11 @@ select {
   background: var(--accent-soft);
 }
 
+.meta-pill.is-task {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
 .meta-pill.is-session-live {
   color: var(--accent-text);
   background: var(--accent-soft);
@@ -3387,6 +3450,25 @@ select {
 }
 
 .ask-seq {
+  font-weight: 600;
+  color: var(--amber);
+}
+
+.task-item.is-claimed {
+  border-color: var(--accent-border);
+}
+
+.task-seq {
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.task-owner.is-claimed {
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.task-owner.is-unclaimed {
   font-weight: 600;
   color: var(--amber);
 }

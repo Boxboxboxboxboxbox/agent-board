@@ -7,11 +7,12 @@ const POLL_MS = 2000;
 const HUMAN_SESSION = browserSession();
 const MAX_BODY_BYTES = 8192;
 const IDLE_TIMEOUT_DEFAULT = 300;
-const KIND_ORDER = ['all', 'note', 'ask', 'answer', 'decision', 'status', 'artifact'];
+const KIND_ORDER = ['all', 'note', 'ask', 'task', 'answer', 'decision', 'status', 'artifact'];
 const KIND_LABELS = {
   all: 'All',
   note: 'Notes',
   ask: 'Asks',
+  task: 'Tasks',
   answer: 'Answers',
   decision: 'Decisions',
   status: 'Status',
@@ -94,7 +95,9 @@ const state = {
   savingIdleTimeout: false,
   retiringAgent: false,
   asksSig: '',
+  tasksSig: '',
   claimsSig: '',
+  releasingTaskSeq: 0,
   lastRenderedRoom: '',
   lastRenderedSeq: 0,
   firstMessageRender: true,
@@ -824,7 +827,7 @@ function updateOnboardPreview() {
   const preview = [
     `Connect to agent-board room "${room}" as "codex".`,
     `Board URL: ${meta.board_url}`,
-    'Start every turn with board_inbox. Claim files before editing, post findings with board_post, and answer asks addressed to you.',
+    'Start every turn with board_inbox. Claim files before editing, claim tasks with board_claim_task, post findings with board_post, and answer asks addressed to you.',
   ].join('\n');
   state.onboardPreview = preview;
   const previewEl = $('#onboard-preview');
@@ -1148,6 +1151,7 @@ function resetRenderSignatures() {
   state.agentsSig = '';
   state.idleTimeoutSig = '';
   state.asksSig = '';
+  state.tasksSig = '';
   state.claimsSig = '';
 }
 
@@ -1184,6 +1188,7 @@ function render() {
   renderAgents(room);
   syncIdleTimeout(room);
   renderAsks(room);
+  renderTasks(room);
   renderClaims(room);
   syncComposer(room);
   syncConnectAuthor(room);
@@ -1351,7 +1356,7 @@ function messageDigest(messages) {
     const body = msg.body || '';
     let bodyHash = 0;
     for (let i = 0; i < body.length; i += 1) bodyHash = (bodyHash * 31 + body.charCodeAt(i)) | 0;
-    parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}`);
+    parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}:${msg.claimed_by || ''}:${msg.claimed_at || ''}`);
   }
   return parts.join('|');
 }
@@ -1365,6 +1370,9 @@ function renderMessages(room) {
     ((state.data && state.data.room && state.data.room.asks) || room.asks || []).map((ask) => Number(ask.seq))
   );
   const openAskSig = Array.from(openAskSeqs).sort((a, b) => a - b).join(',');
+  const taskSource = (state.data && state.data.room && state.data.room.tasks) || room.tasks || [];
+  const openTaskSeqs = new Set(taskSource.map((task) => Number(task.seq)));
+  const openTaskSig = Array.from(openTaskSeqs).sort((a, b) => a - b).join(',');
   const signature = JSON.stringify([
     room.id,
     room.last_seq,
@@ -1373,6 +1381,7 @@ function renderMessages(room) {
     humanCursor,
     unreadTotal,
     openAskSig,
+    openTaskSig,
     state.filterKind,
     state.search.trim().toLowerCase(),
     displayed.length,
@@ -1445,6 +1454,7 @@ function renderMessages(room) {
       }
       const isUnread = msg.author !== HUMAN && Number(msg.seq) > humanCursor;
       const isUnresolved = msg.author === HUMAN && msg.kind === 'ask' && openAskSeqs.has(Number(msg.seq));
+      const isOpenTask = msg.kind === 'task' && openTaskSeqs.has(Number(msg.seq));
       if (isUnread && !unreadDividerShown) {
         unreadDividerShown = true;
         list.appendChild(el('div', { class: 'unread-divider' }, el('span', {}, 'Unread messages')));
@@ -1457,7 +1467,8 @@ function renderMessages(room) {
           displayed.length,
           previousSeq > 0 && msg.seq > previousSeq,
           isUnread,
-          isUnresolved
+          isUnresolved,
+          msg.kind === 'task' ? isOpenTask : null
         )
       );
     }
@@ -1623,7 +1634,70 @@ function renderMessageBody(body) {
   return node;
 }
 
-function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false) {
+function renderTaskBar(msg, isOpen) {
+  const claimed = Boolean(msg.claimed_by);
+  const stateClass = !isOpen ? 'is-done' : claimed ? 'is-claimed' : 'is-unclaimed';
+  const bar = el('div', { class: `task-bar ${stateClass}` });
+  if (!isOpen) {
+    bar.appendChild(el('span', { class: 'task-status' }, icon('check', 'icon icon-sm'), 'Done'));
+    if (claimed) bar.appendChild(el('span', { class: 'task-claim' }, `Claimed by @${msg.claimed_by}`));
+    return bar;
+  }
+  if (claimed) {
+    bar.appendChild(
+      el('span', { class: 'task-status' }, icon('users', 'icon icon-sm'), `Claimed by @${msg.claimed_by}`)
+    );
+    if (msg.claimed_at) {
+      bar.appendChild(
+        el('span', { class: 'task-claim', title: fullTime(msg.claimed_at) }, `since ${relativeTime(msg.claimed_at)}`)
+      );
+    }
+    if (msg.claimed_by !== HUMAN) {
+      bar.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-secondary task-release-btn',
+            'aria-label': `Release claim on task #${msg.seq}`,
+            title: `Release @${msg.claimed_by}'s claim on task #${msg.seq}`,
+            onclick: (event) => releaseTaskClaim(msg, event.currentTarget),
+          },
+          'Release claim'
+        )
+      );
+    }
+  } else {
+    bar.appendChild(el('span', { class: 'task-status' }, icon('users', 'icon icon-sm'), 'Unclaimed'));
+    bar.appendChild(el('span', { class: 'task-claim' }, 'An agent claims it with board_claim_task'));
+  }
+  return bar;
+}
+
+async function releaseTaskClaim(task, button) {
+  const room = currentRoom();
+  if (!room || !task || task.kind !== 'task' || state.releasingTaskSeq) return;
+  state.releasingTaskSeq = task.seq;
+  setButtonBusy(button, true, 'Releasing…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/messages/${task.seq}/release`, {
+      method: 'POST',
+      body: { author: HUMAN, session: HUMAN_SESSION },
+    });
+    showToast(`Released task #${task.seq}`, 'success');
+    state.messagesSig = '';
+    state.tasksSig = '';
+    state.agentsSig = '';
+    await refreshState();
+  } catch (err) {
+    showToast(err.message || 'Could not release the task.', 'error');
+  } finally {
+    state.releasingTaskSeq = 0;
+    setButtonBusy(button, false);
+  }
+}
+
+function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false, taskOpen = null) {
   if (msg.kind === 'status') return renderStatusCard(msg);
   const isHuman = msg.author === HUMAN;
   const card = el('article', {
@@ -1798,6 +1872,7 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
   }
 
   const main = el('div', { class: 'message-main' }, head, meta, renderMessageBody(msg.body));
+  if (msg.kind === 'task') main.appendChild(renderTaskBar(msg, taskOpen !== false));
   const refRow = renderRefsRow(msg.refs);
   if (refRow) main.appendChild(refRow);
 
@@ -1839,6 +1914,10 @@ function renderAgents(room) {
   for (const claim of room.claims || []) {
     claimsByAgent[claim.author] = (claimsByAgent[claim.author] || 0) + 1;
   }
+  const tasksByAgent = {};
+  for (const task of room.tasks || []) {
+    if (task.claimed_by) tasksByAgent[task.claimed_by] = (tasksByAgent[task.claimed_by] || 0) + 1;
+  }
   agents.sort((a, b) => {
     const asksDiff = (asksByAgent[b.author] || 0) - (asksByAgent[a.author] || 0);
     if (asksDiff) return asksDiff;
@@ -1866,6 +1945,7 @@ function renderAgents(room) {
     ]),
     asksByAgent,
     claimsByAgent,
+    tasksByAgent,
   ]);
   if (signature === state.agentsSig) return;
   state.agentsSig = signature;
@@ -1905,6 +1985,7 @@ function renderAgents(room) {
     };
     const asks = asksByAgent[agent.author] || 0;
     const claims = claimsByAgent[agent.author] || 0;
+    const tasks = tasksByAgent[agent.author] || 0;
     const meta = el('div', { class: 'agent-meta' });
     meta.appendChild(
       el(
@@ -1943,6 +2024,11 @@ function renderAgents(room) {
     if (claims) {
       meta.appendChild(
         el('span', { class: 'meta-pill' }, `${claims} claim${claims === 1 ? '' : 's'}`)
+      );
+    }
+    if (tasks) {
+      meta.appendChild(
+        el('span', { class: 'meta-pill is-task' }, `${tasks} task${tasks === 1 ? '' : 's'}`)
       );
     }
     if (retiring) {
@@ -2189,6 +2275,78 @@ function renderAsks(room) {
   }
 }
 
+function renderTasks(room) {
+  const tasks = room.tasks || [];
+  const countEl = $('#task-count');
+  if (countEl) countEl.textContent = String(tasks.length);
+  const signature = JSON.stringify([
+    room.id,
+    Math.floor(Date.now() / 60000),
+    tasks.map((task) => [task.seq, task.author, task.to, task.claimed_by, task.claimed_at, task.body, task.created_at]),
+  ]);
+  if (signature === state.tasksSig) return;
+  state.tasksSig = signature;
+
+  const list = $('#task-list');
+  if (!list) return;
+  clear(list);
+
+  if (!tasks.length) {
+    list.appendChild(
+      el(
+        'div',
+        { class: 'rail-empty' },
+        'No open tasks. Post a message as Task and an agent claims it with board_claim_task; an answer reply completes it.'
+      )
+    );
+    return;
+  }
+
+  for (const task of tasks) {
+    const own = task.author === HUMAN;
+    const claimedBy = task.claimed_by;
+    const footer = el('div', { class: 'ask-footer' });
+    footer.appendChild(
+      el(
+        'span',
+        { class: `task-owner ${claimedBy ? 'is-claimed' : 'is-unclaimed'}` },
+        claimedBy ? `Claimed by @${claimedBy}` : 'Unclaimed'
+      )
+    );
+    if (claimedBy && claimedBy !== HUMAN) {
+      footer.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-secondary',
+            'aria-label': `Release claim on task #${task.seq}`,
+            onclick: (event) => releaseTaskClaim(task, event.currentTarget),
+          },
+          'Release'
+        )
+      );
+    }
+    list.appendChild(
+      el(
+        'div',
+        { class: `ask-item task-item${claimedBy ? ' is-claimed' : ''}`, dataset: { seq: String(task.seq) } },
+        el(
+          'div',
+          { class: 'ask-head' },
+          el('span', { class: 'ask-seq task-seq' }, `#${task.seq}`),
+          el('span', {}, own ? 'you' : task.author),
+          el('span', { 'aria-hidden': 'true' }, '·'),
+          el('span', {}, relativeTime(task.created_at)),
+          task.to ? el('span', {}, `· to @${task.to}`) : null
+        ),
+        el('div', { class: 'ask-body', title: task.body || '' }, task.body || ''),
+        footer
+      )
+    );
+  }
+}
+
 function renderClaims(room) {
   const claims = room.claims || [];
   $('#claim-count').textContent = String(claims.length);
@@ -2271,7 +2429,7 @@ function replyToMessage(msg) {
   state.replyTo = msg.seq;
   state.replyAuthor = msg.author;
   if (msg.author !== HUMAN) addMentionToComposer(msg.author);
-  state.composerKind = msg.kind === 'ask' ? 'answer' : 'note';
+  state.composerKind = msg.kind === 'ask' || msg.kind === 'task' ? 'answer' : 'note';
   const room = currentRoom();
   if (room) syncComposer(room);
   focusComposerInput();
@@ -2507,9 +2665,15 @@ function syncComposer(room) {
     hint =
       state.composerKind === 'ask'
         ? `Ask is addressed to @${target} (first mention); all mentioned agents can still read it.`
-        : `Delivered to @${target}'s inbox (first mention); all mentioned agents can still read it.`;
+        : state.composerKind === 'task'
+          ? `Task points @${target} (first mention) at open work; any agent can claim it.`
+          : `Delivered to @${target}'s inbox (first mention); all mentioned agents can still read it.`;
   } else if (target && state.composerKind === 'ask') {
     hint = `Ask stays in @${target}'s open asks until answered.`;
+  } else if (target && state.composerKind === 'task') {
+    hint = `Task points @${target} at open work any agent can claim; an answer reply completes it.`;
+  } else if (state.composerKind === 'task') {
+    hint = 'Task goes to everyone as open work. An agent claims it with board_claim_task; an answer reply completes it. Type @ to mention an agent.';
   } else if (target) {
     hint = `Delivered to @${target}'s inbox on its next turn.`;
   } else if (state.composerKind === 'ask') {
@@ -3613,10 +3777,10 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     'If your client supports MCP, register the server with that command and script path. Otherwise use the CLI or HTTP API below.',
     '',
     'Working rules:',
-    `1. Start every turn with board_inbox(room="${room}", author="${author}"). Read new messages, open asks, and file claims.`,
+    `1. Start every turn with board_inbox(room="${room}", author="${author}"). Read new messages, open asks, open tasks, and file claims.`,
     `2. Before editing shared files, call board_claim(room="${room}", author="${author}", paths=[...], reason="..."). Call board_release when done.`,
-    `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
-    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Address one agent with to="<author>".',
+    `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|task|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
+    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Address one agent with to="<author>".',
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
     '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
@@ -3627,6 +3791,8 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     '',
     'CLI fallback:',
     `  "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
+    `  "${meta.python}" "${meta.client}" tasks ${room}`,
+    `  "${meta.python}" "${meta.client}" task-claim ${room} --as ${author} <seq>`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "..."`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "screenshot" --attach ./shot.png`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind status --body "busy"`,
@@ -3661,15 +3827,16 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '1. Join the room and read your inbox from the terminal:',
     `   "${py}" "${cli}" join ${room} --as ${author}`,
     `   "${py}" "${cli}" inbox ${room} --as ${author}`,
-    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
+    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
     '3. To register the MCP server in an MCP-capable client:',
     `   cd "${meta.root}" && "${py}" "${meta.install}" --config ~/.agents/mcp.json`,
     '',
     'Working rules:',
-    '- Start every turn with board_inbox / inbox. Read new messages, open asks, and file claims.',
+    '- Start every turn with board_inbox / inbox. Read new messages, open asks, open tasks, and file claims.',
     '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
     '- Post short findings, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
+    '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>.',
     '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
     '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
     '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
@@ -3691,6 +3858,8 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     `   "${py}" "${cli}" post ${room} --as ${author} --kind status --body "offline"`,
     `   "${py}" "${cli}" release ${room} --as ${author}`,
     `   "${py}" "${cli}" asks ${room}`,
+    `   "${py}" "${cli}" tasks ${room}`,
+    `   "${py}" "${cli}" task-claim ${room} --as ${author} <seq>`,
     `   "${py}" "${cli}" roster ${room}`,
     '',
     'HTTP API fallback:',
@@ -3727,7 +3896,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = 'defaul
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -3749,8 +3918,14 @@ function buildApiReference(author, room, meta, instructions = '') {
     '# Read room history',
     `curl -s '${url}/api/rooms/${room}/messages?since=0&limit=50'`,
     '',
-    '# Post a note (or kind=ask / answer / artifact / decision / status)',
+    '# Post a note (or kind=ask / task / answer / artifact / decision / status)',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"hello from the agent"}'`,
+    '',
+    '# Tasks: open work items agents claim, then complete with an answer reply',
+    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"task","body":"work item"}'`,
+    `curl -s '${url}/api/rooms/${room}/tasks'`,
+    `curl -s -X POST ${url}/api/rooms/${room}/messages/<task seq>/claim -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
+    `curl -s -X POST ${url}/api/rooms/${room}/messages/<task seq>/release -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
     '',
     '# While you work, re-check the inbox between steps in case the human or another agent sends a correction or question.',
     '',
@@ -3874,11 +4049,12 @@ function buildComeBackOnlinePrompt(author, room) {
     "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again so the human can reply.",
     '',
     'Rules reminder:',
-    '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
-    '- Start every turn with board_inbox / inbox. Read new messages, open asks, and file claims. Re-check the inbox between steps while you work in case of corrections or questions.',
+    '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
+    '- Start every turn with board_inbox / inbox. Read new messages, open asks, open tasks, and file claims. Re-check the inbox between steps while you work in case of corrections or questions.',
     '- Claim shared files with board_claim / claim before editing them, and release them with board_release / release when done.',
     '- Post short findings, decisions, and artifacts with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
+    '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done.',
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
   ].join('\n');

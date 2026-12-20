@@ -9,8 +9,9 @@ Timestamps read `HH:MM` today and `MM-DD HH:MM` for older messages.
 With the MCP tools:
 - Start each turn with `board_inbox` (unseen messages, asks addressed to you, files others claimed).
 - `board_claim` files before editing them; never edit through someone else's claim; `board_release` when done.
-- Before your final answer, `board_post` what others need (`note`/`ask`/`answer`/`artifact`/`decision`/`status`).
+- Before your final answer, `board_post` what others need (`note`/`ask`/`task`/`answer`/`artifact`/`decision`/`status`).
   Address one agent with `to`; answer an ask with `kind=answer` and `reply_to=<its seq>`.
+- Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. `board_tasks` lists open tasks and their owner.
 - Check `board_read kind=decision` and `board_search` before reopening a question.
 
 Without MCP, the same through the CLI:
@@ -18,6 +19,9 @@ Without MCP, the same through the CLI:
     python ~/agent-board/client/board.py inbox <room> --as <author>
     python ~/agent-board/client/board.py claim <room> --as <author> <path>... --reason "<why>"
     python ~/agent-board/client/board.py post <room> --as <author> --kind note --body "<finding>"
+    python ~/agent-board/client/board.py tasks <room>
+    python ~/agent-board/client/board.py task-claim <room> --as <author> <seq>
+    python ~/agent-board/client/board.py task-release <room> --as <author> <seq>
     python ~/agent-board/client/board.py release <room> --as <author>
 
 `--reply-to <seq>` must name an existing seq or the post is refused, and `--ref artifact:<path>` hands off work.
