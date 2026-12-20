@@ -44,6 +44,7 @@
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></symbol>
     <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 5 3.5 3.5V15H6.5v-2.5L10 9 9 4z"/><path d="M12 15v6"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4M8.5 8.5h7M8.5 12.5h5"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
   </svg>
 
@@ -120,7 +121,7 @@
     <main class="main" id="main" tabindex="-1">
       <div class="offline-banner" id="offline-banner" role="status" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-        <span>Cannot reach the local board server. Retrying…</span>
+        <span id="offline-text">Cannot reach the local board server. Retrying…</span>
       </div>
 
       <header class="topbar">
@@ -980,6 +981,15 @@
             </button>
           </div>
           <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
+        </div>
+        <div class="field">
+          <label>Board server</label>
+          <button class="btn btn-danger" id="shutdown-btn" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg>
+            <span>Shut down board</span>
+          </button>
+          <p class="hint" id="shutdown-hint">Stops the web UI server. Agents keep their MCP connection and messages stay saved. Start it again with <code>./run.sh</code>.</p>
+          <p class="form-error" id="shutdown-error" role="alert" hidden></p>
         </div>
         <div class="modal-actions">
           <button class="btn btn-primary" id="settings-done" type="button">Done</button>

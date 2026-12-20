@@ -554,6 +554,18 @@ class BoardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parts == ["api", "shutdown"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            if self._read_json().get("confirm") is not True:
+                raise ApiError(HTTPStatus.BAD_REQUEST, 'send {"confirm": true} to shut down the web ui')
+            self.board.log(f"web ui shutdown requested from {self.client_address[0]}")
+            self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True})
+            self.server.stopped_by_request = True
+            # shutdown() waits for serve_forever to return, so it cannot run on a handler thread.
+            threading.Thread(target=self.server.shutdown, name="agent-board-webui-stop", daemon=True).start()
+            return
+
         if parts == ["api", "state"]:
             if method != "GET":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -1127,6 +1139,7 @@ class BoardHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, board):
         self.board = board
+        self.stopped_by_request = False
         super().__init__(address, BoardHandler)
 
 
@@ -1155,12 +1168,15 @@ def start_background(server_module=None) -> BoardHTTPServer | None:
     except Exception:
         board.log("web ui failed to start:\n" + traceback.format_exc())
         return None
-    thread = threading.Thread(
-        target=httpd.serve_forever,
-        kwargs={"poll_interval": 0.5},
-        name="agent-board-webui",
-        daemon=True,
-    )
+    def serve():
+        try:
+            httpd.serve_forever(poll_interval=0.5)
+        finally:
+            httpd.server_close()
+            if httpd.stopped_by_request:
+                board.log("web ui stopped from the settings page; the MCP server keeps running")
+
+    thread = threading.Thread(target=serve, name="agent-board-webui", daemon=True)
     thread.start()
     port = httpd.server_address[1]
     board.log(f"web ui listening on {board_url(port=port)}")
@@ -1196,6 +1212,9 @@ def main(argv: list[str] | None = None) -> int:
     board.log(f"web ui foreground on {board_url(host, bound_port)} pid={os.getpid()}")
     try:
         httpd.serve_forever(poll_interval=0.5)
+        if httpd.stopped_by_request:
+            print("agent-board: web ui shut down from the settings page")
+            board.log("web ui foreground stopped from the settings page")
     except KeyboardInterrupt:
         print("\nagent-board: web ui stopped")
     finally:

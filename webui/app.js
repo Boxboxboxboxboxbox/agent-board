@@ -68,6 +68,8 @@ const state = {
   polling: false,
   loadToken: 0,
   offline: false,
+  shutDown: false,
+  shutdownArmTimer: null,
   brandOpen: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
   accent: localStorage.getItem('ab-accent') || 'neon',
@@ -779,6 +781,13 @@ function setOffline(offline) {
   $('#board-status').classList.toggle('is-offline', offline);
   $('#live-label').textContent = offline ? 'Board offline' : 'Board live';
   $('#offline-banner').hidden = !offline;
+  if (!offline) state.shutDown = false;
+  const offlineText = $('#offline-text');
+  if (offlineText) {
+    offlineText.textContent = state.shutDown
+      ? 'Board shut down. Start it again with ./run.sh; this page reconnects on its own.'
+      : 'Cannot reach the local board server. Retrying…';
+  }
   if (state.brandOpen) {
     const brandLive = $('#brand-live');
     if (brandLive) brandLive.classList.toggle('is-offline', offline);
@@ -4620,6 +4629,46 @@ function openSettingsDialog(opener) {
 function closeSettingsDialog() {
   const dialog = $('#settings-dialog');
   if (dialog && dialog.open) dialog.close();
+  disarmShutdown();
+}
+
+function disarmShutdown() {
+  window.clearTimeout(state.shutdownArmTimer);
+  state.shutdownArmTimer = null;
+  const button = $('#shutdown-btn');
+  if (!button || button.disabled) return;
+  delete button.dataset.armed;
+  button.querySelector('span').textContent = 'Shut down board';
+}
+
+async function shutdownBoard() {
+  const button = $('#shutdown-btn');
+  const errorEl = $('#shutdown-error');
+  if (!button || button.disabled) return;
+  if (!button.dataset.armed) {
+    button.dataset.armed = 'true';
+    button.querySelector('span').textContent = 'Click again to shut down';
+    state.shutdownArmTimer = window.setTimeout(disarmShutdown, 5000);
+    return;
+  }
+  window.clearTimeout(state.shutdownArmTimer);
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  setButtonBusy(button, true, 'Shutting down…');
+  try {
+    await api('/api/shutdown', { method: 'POST', body: { confirm: true } });
+    state.shutDown = true;
+    setButtonBusy(button, false);
+    disarmShutdown();
+    closeSettingsDialog();
+    setOffline(true);
+    showToast('Board shut down. Start it again with ./run.sh.', 'success');
+  } catch (err) {
+    setButtonBusy(button, false);
+    disarmShutdown();
+    errorEl.textContent = err.message || 'Could not shut down the board.';
+    errorEl.hidden = false;
+  }
 }
 
 function applyTheme(theme) {
@@ -4729,6 +4778,7 @@ function bindEvents() {
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   $('#settings-close').addEventListener('click', closeSettingsDialog);
   $('#settings-done').addEventListener('click', closeSettingsDialog);
+  $('#shutdown-btn').addEventListener('click', shutdownBoard);
   settingsDialog.addEventListener('click', (event) => {
     if (event.target === settingsDialog) closeSettingsDialog();
   });

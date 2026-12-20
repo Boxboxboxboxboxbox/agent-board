@@ -407,7 +407,10 @@ the **Agents** rail has the **Idle timeout** selector that sets the room's idle
 timeout for every idling script. The browser posts as `human` with its own
 session id. Above the Integration kit card sit a **Settings** gear (opens the
 settings dialog, which holds the light/dark theme switch, the theme color
-swatches and the visual effect switches) and a read-only **Health** indicator
+swatches, the visual effect switches and a **Shut down board** button, which
+stops the web UI after a second confirming click; agents' MCP servers keep
+running, and `POST /api/shutdown` with `{"confirm": true}` does the same) and a
+read-only **Health** indicator
 (Healthy/Unhealthy, not a link). The **Connect
 agent** panel builds copy/paste prompts for a universal agent, Freebuff, Claude
 Code, Cursor, or the raw HTTP API; it
