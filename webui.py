@@ -243,9 +243,12 @@ class BoardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle("POST")
 
+    def do_DELETE(self):
+        self._handle("DELETE")
+
     def do_OPTIONS(self):
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Allow", "GET, HEAD, POST")
+        self.send_header("Allow", "GET, HEAD, POST, DELETE")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -282,12 +285,51 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         return {"ok": True, "text": text, "data": payload}
 
+    def _delete_room(self, raw_room: str) -> dict:
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+
+        def work(con):
+            row = con.execute("SELECT id FROM rooms WHERE id = ?", (room,)).fetchone()
+            if row is None:
+                raise board.BoardError(f"room {room} does not exist")
+            deleted = {
+                "messages": con.execute(
+                    "SELECT COUNT(*) FROM messages WHERE room = ?", (room,)
+                ).fetchone()[0],
+                "members": con.execute(
+                    "SELECT COUNT(*) FROM members WHERE room = ?", (room,)
+                ).fetchone()[0],
+                "claims": con.execute(
+                    "SELECT COUNT(*) FROM claims WHERE room = ?", (room,)
+                ).fetchone()[0],
+            }
+            con.execute("DELETE FROM claims WHERE room = ?", (room,))
+            con.execute("DELETE FROM members WHERE room = ?", (room,))
+            con.execute("DELETE FROM messages WHERE room = ?", (room,))
+            con.execute("DELETE FROM rooms WHERE id = ?", (room,))
+            return {"room": room, "deleted": deleted}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
     def _handle_api(self, method: str, parsed):
         path = parsed.path.rstrip("/") or "/"
         parts = [unquote(part) for part in path.split("/") if part]
         qs = parse_qs(parsed.query, keep_blank_values=True)
 
-        if method == "POST":
+        if method in ("POST", "DELETE"):
             self._check_origin()
 
         if parts == ["api", "health"]:
@@ -331,6 +373,23 @@ class BoardHandler(BaseHTTPRequestHandler):
                             "purpose": body.get("purpose"),
                         },
                     ),
+                )
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "rooms":
+            if method == "DELETE":
+                data = self._delete_room(parts[2])
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "text": (
+                            f"room {data['room']} deleted "
+                            f"({data['deleted']['messages']} messages removed)"
+                        ),
+                        "data": data,
+                    },
                 )
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")

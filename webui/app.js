@@ -15,11 +15,15 @@ const KIND_LABELS = {
   status: 'Status',
   artifact: 'Artifacts',
 };
-const TABS = ['agent', 'claude', 'cursor', 'api'];
+const TABS = ['agent', 'freebuff', 'claude', 'cursor', 'api'];
 const TAB_COPY = {
   agent: {
     label: 'UNIVERSAL AGENT PROMPT',
     note: 'Paste this into any AI that can use tools or a terminal.',
+  },
+  freebuff: {
+    label: 'FREEBUFF PROMPT',
+    note: 'Paste this into a Freebuff chat. It uses MCP when present, with CLI and HTTP fallbacks.',
   },
   claude: {
     label: 'CLAUDE CODE SETUP',
@@ -61,6 +65,10 @@ const state = {
   connectTab: 'agent',
   connectOpener: null,
   roomOpener: null,
+  roomMenu: null,
+  deleteRoomId: '',
+  deleteRoomOpener: null,
+  deletingRoom: false,
   sidebarOpener: null,
   onboardPreview: '',
   promptCache: '',
@@ -436,7 +444,20 @@ function renderRooms(rooms) {
         type: 'button',
         class: `room-item${active ? ' is-active' : ''}`,
         'aria-current': active ? 'true' : null,
+        'aria-haspopup': 'menu',
+        title: 'Right-click to delete room',
         onclick: () => selectRoom(room.id),
+        oncontextmenu: (event) => {
+          event.preventDefault();
+          openRoomMenu(room.id, event.clientX, event.clientY, event.currentTarget);
+        },
+        onkeydown: (event) => {
+          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            event.preventDefault();
+            const rect = event.currentTarget.getBoundingClientRect();
+            openRoomMenu(room.id, rect.left + 12, rect.bottom - 4, event.currentTarget);
+          }
+        },
       },
       el(
         'span',
@@ -1412,6 +1433,49 @@ function buildAgentPrompt(author, room, meta, purpose) {
   ].join('\n');
 }
 
+function buildFreebuffPrompt(author, room, meta, purpose) {
+  const url = meta.board_url;
+  const py = meta.python;
+  const cli = meta.client;
+  return [
+    `You are Freebuff, working in a terminal with file access. Connect to the local agent-board room "${room}" as author "${author}" and keep the room updated while you work.`,
+    '',
+    `Board URL: ${url}`,
+    `Python: ${py}`,
+    `MCP server: ${meta.server}`,
+    `CLI: ${cli}`,
+    `Purpose: ${purpose}`,
+    '',
+    'First turn:',
+    '1. Join the room and read your inbox from the terminal:',
+    `   "${py}" "${cli}" join ${room} --as ${author}`,
+    `   "${py}" "${cli}" inbox ${room} --as ${author}`,
+    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API.',
+    '3. To register the MCP server in an MCP-capable client:',
+    `   cd "${meta.root}" && "${py}" "${meta.install}" --config ~/.agents/mcp.json`,
+    '',
+    'Working rules:',
+    '- Start every turn with board_inbox / inbox. Read new messages, open asks, and file claims.',
+    '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
+    '- Post short findings, status, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
+    '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
+    '- You cannot receive messages mid-turn. Read at the start of a turn and post before you finish.',
+    '',
+    'CLI quick reference:',
+    `   "${py}" "${cli}" claim ${room} --as ${author} <path> --reason "why"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind note --body "finding"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind ask --to codex --body "question"`,
+    `   "${py}" "${cli}" release ${room} --as ${author}`,
+    `   "${py}" "${cli}" asks ${room}`,
+    `   "${py}" "${cli}" roster ${room}`,
+    '',
+    'HTTP API fallback:',
+    `  curl -s -X POST ${url}/api/rooms/${room}/inbox -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
+    `  curl -s -X POST ${url}/api/rooms/${room}/messages -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
+    `  curl -s "${url}/api/rooms/${room}/messages?since=0&limit=50"`,
+  ].join('\n');
+}
+
 function buildClientSetup(client, author, room, meta, purpose) {
   const isCursor = client === 'cursor';
   const commands = isCursor
@@ -1466,6 +1530,7 @@ function buildApiReference(author, room, meta) {
 }
 
 function buildPrompt(tab, author, room, meta, purpose) {
+  if (tab === 'freebuff') return buildFreebuffPrompt(author, room, meta, purpose);
   if (tab === 'claude') return buildClientSetup('claude', author, room, meta, purpose);
   if (tab === 'cursor') return buildClientSetup('cursor', author, room, meta, purpose);
   if (tab === 'api') return buildApiReference(author, room, meta);
@@ -1489,6 +1554,9 @@ function updateConnectPrompt() {
 function setConnectTab(tab, updatePrompt = true) {
   if (!TABS.includes(tab)) tab = 'agent';
   state.connectTab = tab;
+  if (updatePrompt && tab === 'freebuff' && $('#connect-author').value.trim() === 'codex') {
+    $('#connect-author').value = 'freebuff';
+  }
   for (const button of $$('.tab-btn')) {
     const active = button.dataset.tab === tab;
     button.classList.toggle('is-active', active);
@@ -1554,6 +1622,100 @@ function openRoomDialog() {
 function closeRoomDialog() {
   const dialog = $('#room-dialog');
   if (dialog.open) dialog.close();
+}
+
+// --------------------------------------------------------------------------- room context menu + delete
+
+function openRoomMenu(roomId, x, y, opener) {
+  const menu = $('#room-menu');
+  state.roomMenu = { roomId, opener: opener || null };
+  $('#room-menu-title').textContent = `#${roomId}`;
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  const left = Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad));
+  const top = Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+  $('#room-menu-delete').focus({ preventScroll: true });
+}
+
+function closeRoomMenu({ restoreFocus = false } = {}) {
+  const menu = $('#room-menu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  const info = state.roomMenu;
+  state.roomMenu = null;
+  if (restoreFocus && info && info.opener && document.contains(info.opener)) {
+    info.opener.focus();
+  }
+}
+
+function openDeleteRoomDialog(roomId, opener) {
+  const dialog = $('#delete-room-dialog');
+  state.deleteRoomId = roomId;
+  state.deleteRoomOpener = opener || document.activeElement;
+  state.deletingRoom = false;
+  $('#delete-room-name').textContent = `#${roomId}`;
+  $('#delete-room-error').hidden = true;
+  $('#delete-room-error').textContent = '';
+  const button = $('#delete-room-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Delete room';
+  delete button.dataset.label;
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#delete-room-cancel').focus(), 0);
+}
+
+function closeDeleteRoomDialog() {
+  const dialog = $('#delete-room-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function confirmDeleteRoom() {
+  if (state.deletingRoom || !state.deleteRoomId) return;
+  const roomId = state.deleteRoomId;
+  const errorEl = $('#delete-room-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#delete-room-confirm');
+  state.deletingRoom = true;
+  setButtonBusy(button, true, 'Deleting…');
+  try {
+    const result = await api(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' });
+    const deletedId = (result && result.data && result.data.room) || roomId;
+    const wasActive = state.selectedRoom === deletedId;
+    if (wasActive) {
+      state.selectedRoom = '';
+      state.lastRenderedRoom = '';
+      state.lastRenderedSeq = 0;
+      state.filterKind = 'all';
+      state.search = '';
+      state.replyTo = null;
+      state.replyAuthor = '';
+      state.targetAgent = '';
+      state.composerKind = 'note';
+      state.firstMessageRender = true;
+      const search = $('#feed-search');
+      if (search) search.value = '';
+      localStorage.removeItem('ab-room');
+      writeHash('');
+      resetRenderSignatures();
+    } else {
+      state.roomsSig = '';
+    }
+    closeDeleteRoomDialog();
+    await refreshState({ silent: true });
+    showToast(`Room #${deletedId} deleted`, 'success');
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not delete the room.';
+    errorEl.hidden = false;
+  } finally {
+    state.deletingRoom = false;
+    setButtonBusy(button, false);
+  }
 }
 
 function clearRoomFormError() {
@@ -1677,9 +1839,17 @@ function bindEvents() {
   $('#sidebar-close').addEventListener('click', () => closeSidebar());
   $('#sidebar-scrim').addEventListener('click', () => closeSidebar());
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeSidebar();
+    if (event.key === 'Escape') {
+      if (!$('#room-menu').hidden) {
+        event.preventDefault();
+        closeRoomMenu({ restoreFocus: true });
+        return;
+      }
+      closeSidebar();
+    }
   });
   window.addEventListener('resize', () => {
+    closeRoomMenu();
     if (window.innerWidth > 1020) closeSidebar({ restoreFocus: false });
   });
 
@@ -1754,6 +1924,38 @@ function bindEvents() {
       button: $('#new-room-submit'),
       fromDialog: true,
     });
+  });
+
+  // room context menu + delete dialog
+  $('#room-menu').addEventListener('contextmenu', (event) => event.preventDefault());
+  $('#room-menu-delete').addEventListener('click', () => {
+    const info = state.roomMenu;
+    if (!info) return;
+    closeRoomMenu({ restoreFocus: false });
+    openDeleteRoomDialog(info.roomId, info.opener);
+  });
+  document.addEventListener('pointerdown', (event) => {
+    const menu = $('#room-menu');
+    if (menu && !menu.hidden && !menu.contains(event.target)) closeRoomMenu();
+  });
+  document.addEventListener('scroll', () => closeRoomMenu(), true);
+  window.addEventListener('blur', () => closeRoomMenu());
+  const deleteRoomDialog = $('#delete-room-dialog');
+  $('#delete-room-close').addEventListener('click', closeDeleteRoomDialog);
+  $('#delete-room-cancel').addEventListener('click', closeDeleteRoomDialog);
+  $('#delete-room-confirm').addEventListener('click', confirmDeleteRoom);
+  deleteRoomDialog.addEventListener('cancel', (event) => {
+    if (state.deletingRoom) event.preventDefault();
+  });
+  deleteRoomDialog.addEventListener('click', (event) => {
+    if (event.target === deleteRoomDialog && !state.deletingRoom) closeDeleteRoomDialog();
+  });
+  deleteRoomDialog.addEventListener('close', () => {
+    if (state.deleteRoomOpener && document.contains(state.deleteRoomOpener)) {
+      state.deleteRoomOpener.focus();
+    }
+    state.deleteRoomOpener = null;
+    state.deleteRoomId = '';
   });
 
   // connect dialog
@@ -1838,6 +2040,8 @@ function bindEvents() {
   $('#reply-clear').addEventListener('click', () => {
     state.replyTo = null;
     state.replyAuthor = '';
+    state.targetAgent = '';
+    if (state.composerKind === 'answer') state.composerKind = 'note';
     const room = currentRoom();
     if (room) syncComposer(room);
     $('#composer-body').focus();

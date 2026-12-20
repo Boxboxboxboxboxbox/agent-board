@@ -642,6 +642,18 @@ a {
   border-color: var(--border-strong);
 }
 
+.btn-danger {
+  color: var(--rose);
+  background: var(--rose-soft);
+  border-color: var(--rose);
+}
+
+.btn-danger:hover:not(:disabled) {
+  color: var(--rose);
+  background: var(--surface-3);
+  border-color: var(--rose);
+}
+
 .btn-ghost {
   color: var(--text-2);
   background: transparent;
@@ -2225,6 +2237,83 @@ select {
   gap: 8px;
   margin-top: 2px;
 }
+
+.confirm-copy {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.confirm-copy strong {
+  font-family: var(--font-mono);
+  color: var(--rose);
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ room context menu */
+
+.context-menu {
+  position: fixed;
+  z-index: 110;
+  min-width: 190px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  animation: modal-in 0.12s ease-out;
+}
+
+.context-menu-title {
+  margin-bottom: 4px;
+  padding: 5px 9px 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 9px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--text-2);
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+}
+
+.context-menu-item:hover,
+.context-menu-item:focus-visible {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.context-menu-item.is-danger {
+  color: var(--rose);
+}
+
+.context-menu-item.is-danger:hover,
+.context-menu-item.is-danger:focus-visible {
+  color: var(--rose);
+  background: var(--rose-soft);
+}
+
+.context-menu-item .icon {
+  width: 15px;
+  height: 15px;
+}
+
+/* ------------------------------------------------------------------ toasts */
 
 /* ------------------------------------------------------------------ toasts */
 
