@@ -993,7 +993,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 selected = requested if requested and any(item["id"] == requested for item in rooms) else rooms[0]["id"]
 
             if not selected:
-                return projects, rooms, None, None, [], 0, {}, [], 0, 0, []
+                return projects, rooms, None, None, [], [], 0, {}, [], 0, 0, []
 
             room_row = next(item for item in rooms if item["id"] == selected)
             message_rows = [
