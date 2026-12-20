@@ -69,6 +69,8 @@ const state = {
   offline: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
   accent: localStorage.getItem('ab-accent') || 'neon',
+  codeFx: localStorage.getItem('ab-fx-code') !== 'off',
+  glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
   roomsSig: '',
   filtersSig: '',
   messagesSig: '',
@@ -4377,6 +4379,29 @@ function applyAccent(accent) {
   }
 }
 
+let codeFxControl = null;
+
+function applyCodeFx(enabled, persist = true) {
+  const on = enabled !== false;
+  state.codeFx = on;
+  if (persist) localStorage.setItem('ab-fx-code', on ? 'on' : 'off');
+  if (on) delete document.documentElement.dataset.code;
+  else document.documentElement.dataset.code = 'off';
+  const button = $('#fx-code-toggle');
+  if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+  if (codeFxControl) codeFxControl.setEnabled(on);
+}
+
+function applyGlassBlur(enabled) {
+  const on = enabled !== false;
+  state.glassBlur = on;
+  localStorage.setItem('ab-fx-blur', on ? 'on' : 'off');
+  if (on) delete document.documentElement.dataset.blur;
+  else document.documentElement.dataset.blur = 'off';
+  const button = $('#fx-blur-toggle');
+  if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+
 // --------------------------------------------------------------------------- events
 
 function bindEvents() {
@@ -4426,6 +4451,10 @@ function bindEvents() {
       next.focus();
     });
   }
+  const codeFxToggle = $('#fx-code-toggle');
+  if (codeFxToggle) codeFxToggle.addEventListener('click', () => applyCodeFx(!state.codeFx));
+  const glassBlurToggle = $('#fx-blur-toggle');
+  if (glassBlurToggle) glassBlurToggle.addEventListener('click', () => applyGlassBlur(!state.glassBlur));
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   $('#settings-close').addEventListener('click', closeSettingsDialog);
@@ -4866,8 +4895,7 @@ function bindEvents() {
 // --------------------------------------------------------------------------- background code highlight
 
 function initCodeFx() {
-  if (!document.body || document.querySelector('.code-fx') || !window.requestAnimationFrame) return;
-  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (!document.body || document.querySelector('.code-fx') || !window.requestAnimationFrame || codeFxControl) return;
 
   const SRC = [
     "import { board } from 'agent-board'",
@@ -4903,6 +4931,9 @@ function initCodeFx() {
   const IDLE_MS = 2500;
   const FADE_MS = 450;
   const RING = 512;
+  const FRAME_MS = 33;
+  const DRIFT_FRAME_MS = 66;
+  const MAX_DPR = 1.5;
 
   const canvas = document.createElement('canvas');
   canvas.className = 'code-fx';
@@ -4926,6 +4957,10 @@ function initCodeFx() {
   const owner = new Int32Array(RING).fill(-1);
   let paletteKey = '';
   let palette = { bright: '#d7ff75', dim: '#a6d83e' };
+  let dirty = null;
+  let enabled = state.codeFx !== false;
+  let rafId = 0;
+  let lastFrameMs = -1e9;
 
   function refreshPalette() {
     const theme = document.documentElement.dataset.theme || 'dark';
@@ -4947,7 +4982,7 @@ function initCodeFx() {
   }
 
   function layout() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
     W = window.innerWidth;
     H = window.innerHeight;
     canvas.width = Math.round(W * dpr);
@@ -4963,6 +4998,7 @@ function initCodeFx() {
     flick = new Uint8Array(cols * RING);
     noise = new Uint8Array(cols * RING);
     owner.fill(-1);
+    dirty = null;
   }
 
   function codeAt(column, row) {
@@ -5038,23 +5074,22 @@ function initCodeFx() {
   let lastY = 0;
   let hasLast = false;
   let lastMove = -1e9;
-  let skip = false;
+  let mouseDirty = false;
   const bursts = [];
   const now = () => performance.now();
 
-  function frame(nowMs) {
-    const wander = nowMs - lastMove > IDLE_MS;
-    if (wander && (skip = !skip)) {
-      window.requestAnimationFrame(frame);
-      return;
-    }
+  function draw(nowMs, wander) {
     refreshPalette();
     const scrollY = window.scrollY || window.pageYOffset || 0;
 
     if (!wander) {
       const pageY = mouseY + scrollY;
-      if (hasLast) stroke(lastX, lastY, mouseX, pageY, RADIUS, 1, nowMs);
-      else brush(mouseX, pageY, RADIUS, 1, nowMs);
+      if (!hasLast) {
+        brush(mouseX, pageY, RADIUS, 1, nowMs);
+      } else if (mouseDirty || pageY !== lastY) {
+        stroke(lastX, lastY, mouseX, pageY, RADIUS, 1, nowMs);
+      }
+      mouseDirty = false;
       lastX = mouseX;
       lastY = pageY;
       hasLast = true;
@@ -5070,8 +5105,16 @@ function initCodeFx() {
       brush(point[0], point[1] + scrollY, RADIUS * 1.7, 1, nowMs, false);
     }
 
-    ctx.clearRect(0, 0, W, H);
+    // Clear only the area drawn last time, not the whole screen.
+    if (dirty) {
+      ctx.clearRect(dirty.x0 - 2, dirty.y0 - 2, dirty.x1 - dirty.x0 + 4, dirty.y1 - dirty.y0 + 4);
+      dirty = null;
+    }
 
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
     const firstRow = Math.floor(scrollY / ROW);
     const shift = firstRow * ROW - scrollY;
     for (let r = 0; r < rows; r += 1) {
@@ -5082,7 +5125,7 @@ function initCodeFx() {
       for (let c = 0; c < cols; c += 1) {
         const index = slot * cols + c;
         const heat = heatOf(index, nowMs);
-        if (heat < 0.02) {
+        if (heat < 0.05) {
           if (lit[index]) lit[index] = 0;
           continue;
         }
@@ -5097,11 +5140,56 @@ function initCodeFx() {
         if (ch === ' ') continue;
         ctx.globalAlpha = Math.min(1, heat * 1.25) * (scrambling ? 0.75 : 1);
         ctx.fillStyle = heat > 0.72 ? palette.bright : palette.dim;
-        ctx.fillText(ch, c * cw, y);
+        const x = c * cw;
+        ctx.fillText(ch, x, y);
+        if (x < x0) x0 = x;
+        if (x + cw > x1) x1 = x + cw;
+        if (y < y0) y0 = y;
+        if (y + ROW > y1) y1 = y + ROW;
       }
     }
+    if (x1 > x0) dirty = { x0, y0, x1, y1 };
     ctx.globalAlpha = 1;
-    window.requestAnimationFrame(frame);
+  }
+
+  function frame(nowMs) {
+    rafId = 0;
+    if (!enabled) return;
+    const wander = nowMs - lastMove > IDLE_MS;
+    // Cap the frame rate: 30 fps while the pointer is active, 15 fps for the
+    // idle drift. High refresh screens (144 Hz and up) no longer redraw the
+    // canvas and re-blur the glass panels on every hardware frame.
+    if (nowMs - lastFrameMs >= (wander ? DRIFT_FRAME_MS : FRAME_MS)) {
+      lastFrameMs = nowMs;
+      draw(nowMs, wander);
+    }
+    rafId = window.requestAnimationFrame(frame);
+  }
+
+  function setEnabled(on) {
+    const next = on !== false;
+    if (next === enabled) return;
+    enabled = next;
+    bursts.length = 0;
+    if (enabled) {
+      layout();
+      refreshPalette();
+      lastMove = -1e9;
+      hasLast = false;
+      mouseDirty = false;
+      lastFrameMs = -1e9;
+      if (!rafId) rafId = window.requestAnimationFrame(frame);
+    } else {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (canvas.width) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      dirty = null;
+    }
   }
 
   window.addEventListener('pointermove', (event) => {
@@ -5110,10 +5198,14 @@ function initCodeFx() {
     mouseX = event.clientX;
     mouseY = event.clientY;
     over = true;
+    mouseDirty = true;
     lastMove = now();
   }, { passive: true });
   window.addEventListener('scroll', () => {
-    if (over) lastMove = now();
+    if (over) {
+      lastMove = now();
+      mouseDirty = true;
+    }
   }, { passive: true });
   window.addEventListener('pointerdown', (event) => {
     bursts.push([event.clientX, event.clientY]);
@@ -5121,6 +5213,7 @@ function initCodeFx() {
       mouseX = event.clientX;
       mouseY = event.clientY;
       over = true;
+      mouseDirty = true;
       lastMove = now();
     }
   }, { passive: true });
@@ -5136,6 +5229,7 @@ function initCodeFx() {
       mouseX = touch.clientX;
       mouseY = touch.clientY;
       over = true;
+      mouseDirty = true;
       lastMove = now();
     }
   }, { passive: true });
@@ -5144,6 +5238,7 @@ function initCodeFx() {
     if (touch) {
       mouseX = touch.clientX;
       mouseY = touch.clientY;
+      mouseDirty = true;
       lastMove = now();
     }
   }, { passive: true });
@@ -5155,11 +5250,14 @@ function initCodeFx() {
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(layout, 150);
+    resizeTimer = window.setTimeout(() => {
+      if (enabled) layout();
+    }, 150);
   });
   layout();
   refreshPalette();
-  window.requestAnimationFrame(frame);
+  if (enabled) rafId = window.requestAnimationFrame(frame);
+  codeFxControl = { setEnabled };
 }
 
 // --------------------------------------------------------------------------- boot
@@ -5168,6 +5266,9 @@ function init() {
   state.collapsedProjects = loadCollapsedProjects();
   applyTheme(state.theme);
   applyAccent(state.accent);
+  if (localStorage.getItem('ab-fx-code') === null && reducedMotion()) state.codeFx = false;
+  applyCodeFx(state.codeFx, false);
+  applyGlassBlur(state.glassBlur);
   setConnectTab('agent', false);
   initCustomSelects();
   initCodeFx();
