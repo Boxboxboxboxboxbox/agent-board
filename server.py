@@ -10,8 +10,9 @@ Storage: one SQLite file (WAL), no network, no accounts.
     ~/.agent-board/board.db     (override: AGENT_BOARD_HOME, AGENT_BOARD_DB)
     ~/.agent-board/server.log   (stderr + diagnostics, appended)
 
-Run as a stdio MCP server:   python server.py
+Run as a stdio MCP server:   python server.py   (also starts the local web UI)
 Inspect it:                  python server.py --self-test
+Web UI only:                 python webui.py    (http://127.0.0.1:8787)
 
 Tools: board_join, board_inbox, board_post, board_read, board_wait,
 board_asks, board_roster, board_search, board_claim, board_release.
@@ -1414,6 +1415,15 @@ def main(argv: list[str]) -> int:
 
     if "--self-test" in argv:
         return self_test()
+
+    # The localhost web UI is on by default; --no-web or AGENT_BOARD_WEB=0 disables it.
+    if "--no-web" not in argv:
+        try:
+            import webui
+
+            webui.start_background(sys.modules[__name__])
+        except Exception:
+            log("web ui failed to start:\n" + traceback.format_exc())
 
     # readline(), not iteration: iteration may read ahead and delay a reply.
     while True:

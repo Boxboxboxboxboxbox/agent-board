@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# agent-board launcher: creates .venv on first run, then starts the MCP server.
-# Flags are passed through to server.py, e.g. ./run.sh --self-test
+# agent-board launcher: creates .venv on first run, then starts the local web UI.
+#   ./run.sh              start the Web UI (http://127.0.0.1:8787)
+#   ./run.sh --serve      start the stdio MCP server (Web UI also starts in background)
+#   ./run.sh --self-test  show board status
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -17,16 +19,13 @@ fi
 if [[ ! -x "$PYTHON" ]]; then
     echo "agent-board: building .venv ..." >&2
     python3 -m venv "$VENV"
-    "$PYTHON" -m compileall -q "$ROOT/server.py" "$ROOT/client"
+    "$PYTHON" -m compileall -q "$ROOT/server.py" "$ROOT/webui.py" "$ROOT/client"
 fi
 
-# Bare interactive run: show board status and usage instead of waiting silently on stdin.
+# Bare interactive run: show the Web UI.
 if [[ $# -eq 0 && -t 0 && -t 1 ]]; then
-    "$PYTHON" "$ROOT/server.py" --self-test
-    printf '\nagent-board MCP server uses stdin/stdout. Start it with: ./run.sh --serve\n'
-    printf 'Register it: .venv/bin/python install.py\n'
-    printf 'CLI:         .venv/bin/python client/board.py --help\n'
-    exit 0
+    exec "$PYTHON" "$ROOT/webui.py"
 fi
 
+# Flags and piped calls go to server.py (--serve, --self-test, MCP stdio).
 exec "$PYTHON" "$ROOT/server.py" "$@"

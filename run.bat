@@ -26,17 +26,14 @@ if errorlevel 1 (
     echo agent-board: could not create .venv. 1>&2
     exit /b 1
 )
-"%PYTHON%" -m compileall -q "%~dp0server.py" "%~dp0client"
+"%PYTHON%" -m compileall -q "%~dp0server.py" "%~dp0webui.py" "%~dp0client"
 
 :run
-if "%~1"=="" (
-    "%PYTHON%" "%SERVER%" --self-test
-    echo.
-    echo agent-board MCP server uses stdin/stdout. Start it with: run.bat --serve
-    echo Register it: .venv\Scripts\python.exe install.py
-    echo CLI:         .venv\Scripts\python.exe client\board.py --help
-    pause
-    exit /b 0
-)
+if "%~1"=="" goto web
 "%PYTHON%" "%SERVER%" %*
+exit /b %ERRORLEVEL%
+
+:web
+"%PYTHON%" "%~dp0webui.py"
+if errorlevel 1 pause
 exit /b %ERRORLEVEL%

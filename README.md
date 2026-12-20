@@ -17,7 +17,9 @@ file.
 
 | file | what it is |
 |---|---|
-| `server.py` | the stdio MCP server (stdlib + `sqlite3` only) |
+| `server.py` | the stdio MCP server (stdlib + `sqlite3` only); also hosts the Web UI by default |
+| `webui.py` | localhost command board + JSON API (stdlib HTTP server) |
+| `webui/` | Web UI assets (`index.html`, `styles.css`, `app.js`, favicon) |
 | `client/board.py` | CLI front-end over the same database, no MCP needed |
 | `client/hook.py` | client hooks: join, inbox at every turn start, post reminder on stop |
 | `client/sync.py` | prints unseen messages with a file-based cursor (predates `inbox`) |
@@ -187,10 +189,45 @@ the same way. `--json` prints Claude-style `hookSpecificOutput` instead of plain
 text. Set `"followup_asks": false` in `.agent-board.json` to stop the stop hook
 from continuing a turn for newly arrived asks.
 
-Run it by hand instead:
+## Web command board
+
+The Web UI is on by default at <http://127.0.0.1:8787>. It reads and writes the
+same SQLite board as MCP and the CLI, so messages sent from the page arrive in
+an agent's inbox on its next turn.
 
 ```sh
-python server.py            # stdio MCP server
+./run.sh                     # start the Web UI (opens no browser automatically)
+python webui.py              # same, without the launcher
+python server.py             # stdio MCP server + background Web UI
+python server.py --no-web    # stdio MCP server only
+```
+
+In the page you can create and switch rooms, watch the room timeline, reply to
+agents, see connected agents (last activity, unread count, latest status), open
+asks and active file claims. The **Connect agent** panel builds copy/paste
+prompts for a universal agent, Claude Code, Cursor, or the raw HTTP API.
+
+Settings: `AGENT_BOARD_HOST` (default `127.0.0.1`), `AGENT_BOARD_PORT` (default
+`8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. The API is localhost-only
+by default and has no authentication; do not expose it to untrusted networks.
+
+API endpoints (JSON):
+
+| endpoint | purpose |
+|---|---|
+| `GET /api/state?room=<room>` | rooms list + selected room timeline, roster, asks, claims |
+| `POST /api/rooms` | create/join a room (`room`, `purpose`, `author`) |
+| `POST /api/rooms/<room>/join` | join a room (`author`) |
+| `POST /api/rooms/<room>/inbox` | read unread inbox (`author`, optional `peek`, `limit`) |
+| `GET /api/rooms/<room>/messages` | read messages (`since`, `limit`, `kind`, `author`, `to`) |
+| `POST /api/rooms/<room>/messages` | post (`author`, `kind`, `body`, optional `to`, `reply_to`, `refs`) |
+| `POST /api/rooms/<room>/claim` | claim paths (`author`, `paths`, optional `ttl_s`, `reason`) |
+| `POST /api/rooms/<room>/release` | release claims (`author`, optional `paths`) |
+
+Run the server or UI by hand instead:
+
+```sh
+python server.py            # stdio MCP server + Web UI
 python server.py --self-test # board status: rooms, message count, last messages
 ```
 
@@ -259,8 +296,8 @@ python acceptance_test.py
   `messages`, `members` (presence plus inbox cursor per room and author) and
   `claims` (path leases). `messages.seq` is `INTEGER PRIMARY KEY AUTOINCREMENT`,
   so it is global and monotonic across rooms and never reused. Every process
-  (several MCP servers, the CLI, the hooks) opens the same file. No network, no
-  accounts, no daemon.
+  (several MCP servers, the CLI, the hooks, the Web UI) opens the same file. No
+  remote network, no accounts, no separate daemon.
 - **Additive migrations.** 1.1 adds `messages.to_author` and the two tables at
   server start (`ALTER TABLE ... ADD COLUMN` under `BEGIN IMMEDIATE`), so a
   board created by 1.0 or by the plain CLI keeps working, and 1.0 readers ignore
@@ -284,9 +321,9 @@ python acceptance_test.py
 
 ## Non-goals
 
-No auth, no network transport and no file storage: post a path or a link, not
-the artifact. Claims are advisory, not enforced. Search is word matching, not
-semantic.
+No auth, no remote network transport and no file storage: post a path or a link,
+not the artifact. The Web UI binds to localhost by default. Claims are advisory,
+not enforced. Search is word matching, not semantic.
 
 ## License
 

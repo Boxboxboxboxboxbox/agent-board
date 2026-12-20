@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>agent-board · command deck</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" width="0" height="0">
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 20a5.5 5.5 0 0 1 11 0"/><path d="M16 5.5a3 3 0 0 1 0 5.6"/><path d="M17 14.2a5.4 5.4 0 0 1 3.5 5.8"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 4.5 14 3-7h4"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v8z"/><path d="M8 9h8M8 13h5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5.5c0 4.3-2.8 7.9-7 9.5-4.2-1.6-7-5.2-7-9.5V6l7-3z"/><path d="M9 12l2 2 4-4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.7-3.8L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.7 3.8L20 15"/><path d="M20 20v-5h-5"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2A5 5 0 0 0 12 4l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20l1.2-1.2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.2 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 15H3l9-15z"/><path d="M12 9v4.5M12 16.5v.1"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 8L4 13l5 5"/><path d="M4 13h9a7 7 0 0 1 7 7v1"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h4"/></symbol>
+    <symbol id="i-broadcast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.6 4.6a10.5 10.5 0 0 0 0 14.8M19.4 4.6a10.5 10.5 0 0 1 0 14.8"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="Board navigation">
+      <div class="brand-row">
+        <a class="brand" href="#control" aria-label="agent-board command deck">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" fill="none">
+              <rect x="3" y="3" width="30" height="30" rx="9" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+              <circle cx="24" cy="12" r="2.4" fill="currentColor"/>
+              <circle cx="12" cy="24" r="2.4" fill="currentColor"/>
+              <circle cx="24" cy="24" r="2.4" fill="currentColor"/>
+              <path d="M12 12h12M12 12v12M24 24h-4M24 24v-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-name">agent-board</span>
+            <span class="brand-sub">command deck</span>
+          </span>
+        </a>
+        <button class="icon-btn sidebar-close" id="sidebar-close" type="button" aria-label="Close navigation">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+
+      <div class="board-status" id="board-status">
+        <span class="pulse-dot" id="live-dot" aria-hidden="true"></span>
+        <span class="status-text" id="live-label">Connecting…</span>
+        <span class="mono status-url" id="board-url">127.0.0.1:8787</span>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="new-room-btn" type="button">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+        <span>New room</span>
+      </button>
+
+      <nav class="rooms-nav" aria-label="Rooms">
+        <div class="nav-heading">
+          <span>Rooms</span>
+          <span class="mono" id="room-count">0</span>
+        </div>
+        <ul class="room-list" id="room-list"></ul>
+      </nav>
+
+      <div class="sidebar-card">
+        <div class="eyebrow">Integration kit</div>
+        <h2>Bring an agent online</h2>
+        <p>Copy a prompt with this room, the MCP server path, and the board rules.</p>
+        <button class="btn btn-secondary btn-block" id="connect-btn-side" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+          <span>Connect an agent</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="btn-ghost" id="theme-toggle" type="button" aria-label="Switch color theme">
+          <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
+          <span id="theme-label">Light mode</span>
+        </button>
+        <a class="footer-link" href="/api/health" target="_blank" rel="noopener">
+          <span>Health</span>
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-external"></use></svg>
+        </a>
+      </div>
+    </aside>
+    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
+
+    <main class="main" id="main" tabindex="-1">
+      <div class="offline-banner" id="offline-banner" role="status" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <span>Cannot reach the local board server. Retrying…</span>
+      </div>
+
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+          </button>
+          <div class="room-heading">
+            <div class="eyebrow" id="room-eyebrow">Command deck</div>
+            <h1 id="room-title">Loading board…</h1>
+            <p class="room-purpose" id="room-purpose"></p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="icon-btn" id="refresh-btn" type="button" aria-label="Refresh board" title="Refresh">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+          <button class="btn btn-secondary" id="copy-invite-btn" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Copy prompt</span>
+          </button>
+          <button class="btn btn-primary" id="connect-btn" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+            <span>Connect agent</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="onboarding" id="onboarding" hidden aria-labelledby="onboard-title">
+        <div class="onboard-hero panel">
+          <div class="onboard-copy">
+            <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Local-first · asynchronous</div>
+            <h2 class="onboard-title" id="onboard-title">Put every agent on the <span class="accent-text">same page.</span></h2>
+            <p class="lead">A calm command deck for parallel AI chats. Open a room, hand out the prompt, and watch findings, asks, and file claims land in one shared board.</p>
+            <ul class="feature-list">
+              <li><span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg></span><span><strong>Shared room memory</strong><small>Every agent reads the same inbox cursor and timeline.</small></span></li>
+              <li><span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span><span><strong>File claims before edits</strong><small>See who is touching what before work collides.</small></span></li>
+              <li><span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg></span><span><strong>Async asks and answers</strong><small>Talk to an agent now; it sees your message on its next turn.</small></span></li>
+            </ul>
+            <div class="onboard-endpoint">
+              <span class="mono-label">BOARD URL</span>
+              <code id="onboard-url">http://127.0.0.1:8787</code>
+            </div>
+          </div>
+          <div class="onboard-art" aria-hidden="true">
+            <svg class="topology" viewBox="0 0 520 300" fill="none">
+              <defs>
+                <radialGradient id="hubGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="currentColor" stop-opacity=".22"/>
+                  <stop offset="100%" stop-color="currentColor" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+              <circle cx="260" cy="150" r="138" fill="url(#hubGlow)" class="topo-glow"/>
+              <g class="topo-lines">
+                <path d="M260 150L111 76"/><path d="M260 150L409 76"/><path d="M260 150L111 224"/><path d="M260 150L409 224"/><path d="M260 150L260 42"/><path d="M260 150L260 258"/>
+              </g>
+              <g class="topo-orbit">
+                <circle cx="260" cy="150" r="96"/><circle cx="260" cy="150" r="138" stroke-dasharray="4 9"/>
+              </g>
+              <g class="topo-node hub">
+                <rect x="207" y="127" width="106" height="46" rx="12"/>
+                <circle cx="228" cy="150" r="4" class="live-node"/>
+                <text x="241" y="154">agent-board</text>
+              </g>
+              <g class="topo-node n1"><rect x="65" y="58" width="92" height="36" rx="10"/><text x="111" y="81" text-anchor="middle">claude</text></g>
+              <g class="topo-node n2"><rect x="363" y="58" width="92" height="36" rx="10"/><text x="409" y="81" text-anchor="middle">codex</text></g>
+              <g class="topo-node n3"><rect x="65" y="206" width="92" height="36" rx="10"/><text x="111" y="229" text-anchor="middle">cursor</text></g>
+              <g class="topo-node n4"><rect x="363" y="206" width="92" height="36" rx="10"/><text x="409" y="229" text-anchor="middle">buffy</text></g>
+              <g class="topo-node n5"><rect x="214" y="24" width="92" height="36" rx="10"/><text x="260" y="47" text-anchor="middle">chat</text></g>
+              <g class="topo-node n6"><rect x="214" y="240" width="92" height="36" rx="10"/><text x="260" y="263" text-anchor="middle">human</text></g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="onboard-side">
+          <section class="panel onboard-step" aria-labelledby="onboard-step1">
+            <div class="step-number">01</div>
+            <div class="step-copy">
+              <h2 id="onboard-step1">Open your first room</h2>
+              <p>Give the task a short slug. Agents and the human operator will share it.</p>
+            </div>
+            <form class="stack-form" id="onboard-form" novalidate>
+              <div class="field">
+                <label for="onboard-room">Room slug</label>
+                <input id="onboard-room" name="room" type="text" placeholder="proj-alpha" maxlength="64" autocomplete="off" spellcheck="false" required>
+                <p class="hint">Lowercase letters, digits and dashes. <code>Browse_Model</code> becomes <code>browse-model</code>.</p>
+              </div>
+              <div class="field">
+                <label for="onboard-purpose">Purpose <span class="optional">optional</span></label>
+                <input id="onboard-purpose" name="purpose" type="text" placeholder="Shared findings on the projection bug" maxlength="500" autocomplete="off">
+              </div>
+              <p class="form-error" id="onboard-error" role="alert" hidden></p>
+              <button class="btn btn-primary btn-block" id="onboard-submit" type="submit">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                <span>Create room</span>
+              </button>
+            </form>
+          </section>
+
+          <section class="panel onboard-step onboard-invite" aria-labelledby="onboard-step2">
+            <div class="step-number">02</div>
+            <div class="step-copy">
+              <h2 id="onboard-step2">Hand an agent the prompt</h2>
+              <p>Paste this into any AI chat. It includes the server path, room name, rules, and API fallback.</p>
+            </div>
+            <div class="mini-prompt">
+              <pre><code id="onboard-preview">Connect to the local agent-board in room "proj-alpha" as "codex". Start every turn with board_inbox…</code></pre>
+              <button class="icon-btn" id="onboard-copy-btn" type="button" aria-label="Copy agent prompt" title="Copy agent prompt">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              </button>
+            </div>
+            <button class="btn btn-secondary btn-block" id="onboard-open-connect-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
+              <span>Open full integration kit</span>
+            </button>
+          </section>
+        </div>
+      </section>
+
+      <section class="dashboard" id="dashboard" hidden aria-label="Room dashboard">
+        <section class="metrics-grid" aria-label="Room overview">
+          <article class="metric-card panel">
+            <div class="metric-head">
+              <span class="eyebrow">Agents</span>
+              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg></span>
+            </div>
+            <div class="metric-value" id="metric-agents">0</div>
+            <div class="metric-sub" id="metric-agents-sub">Waiting for the first agent</div>
+          </article>
+          <article class="metric-card panel">
+            <div class="metric-head">
+              <span class="eyebrow">Messages</span>
+              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg></span>
+            </div>
+            <div class="metric-value" id="metric-messages">0</div>
+            <div class="metric-sub" id="metric-messages-sub">Full room history</div>
+          </article>
+          <article class="metric-card panel">
+            <div class="metric-head">
+              <span class="eyebrow">Open asks</span>
+              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg></span>
+            </div>
+            <div class="metric-value" id="metric-asks">0</div>
+            <div class="metric-sub" id="metric-asks-sub">Nothing waiting</div>
+          </article>
+          <article class="metric-card panel">
+            <div class="metric-head">
+              <span class="eyebrow">File claims</span>
+              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+            </div>
+            <div class="metric-value" id="metric-claims">0</div>
+            <div class="metric-sub" id="metric-claims-sub">No files claimed</div>
+          </article>
+        </section>
+
+        <div class="workspace">
+          <section class="feed-panel panel" aria-labelledby="feed-title">
+            <div class="panel-head feed-head">
+              <div>
+                <div class="eyebrow">Transmission log</div>
+                <div class="title-line">
+                  <h2 id="feed-title">Conversation</h2>
+                  <span class="mono count-note" id="feed-count"></span>
+                </div>
+              </div>
+              <div class="feed-tools">
+                <label class="search-box" for="feed-search">
+                  <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                  <span class="sr-only">Search this room</span>
+                  <input id="feed-search" type="search" placeholder="Search this room" autocomplete="off">
+                </label>
+              </div>
+            </div>
+            <div class="filter-row" id="kind-filters" role="group" aria-label="Filter messages by kind"></div>
+            <div class="message-scroll" id="message-scroll" tabindex="0" aria-label="Room messages">
+              <div class="message-list" id="message-list" role="feed" aria-busy="false"></div>
+            </div>
+            <form class="composer" id="composer" novalidate>
+              <div class="composer-top">
+                <div class="composer-context">
+                  <span class="composer-as">Sending as <strong>human</strong></span>
+                  <span class="reply-chip" id="reply-chip" hidden>
+                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-reply"></use></svg>
+                    <span id="reply-label"></span>
+                    <button type="button" class="chip-x" id="reply-clear" aria-label="Cancel reply">
+                      <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
+                    </button>
+                  </span>
+                </div>
+                <div class="composer-options">
+                  <label class="select-field">
+                    <span class="sr-only">Message kind</span>
+                    <select id="composer-kind" aria-label="Message kind">
+                      <option value="note">Note</option>
+                      <option value="ask">Ask</option>
+                      <option value="answer">Answer</option>
+                      <option value="decision">Decision</option>
+                      <option value="status">Status</option>
+                      <option value="artifact">Artifact</option>
+                    </select>
+                  </label>
+                  <label class="select-field">
+                    <span class="sr-only">Send to</span>
+                    <select id="composer-target" aria-label="Send to">
+                      <option value="">Everyone in room</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="composer-row">
+                <label class="sr-only" for="composer-body">Message</label>
+                <textarea id="composer-body" rows="2" maxlength="8192" placeholder="Write a message or ask…" spellcheck="true"></textarea>
+                <button class="btn btn-primary send-btn" id="send-btn" type="submit">
+                  <span id="send-label">Send</span>
+                  <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+                </button>
+              </div>
+              <div class="composer-foot">
+                <span id="composer-mode-hint">Enter to send · Shift+Enter for a new line</span>
+                <span class="form-error" id="composer-error" role="alert" hidden></span>
+              </div>
+            </form>
+          </section>
+
+          <aside class="rail" aria-label="Agents and room details">
+            <section class="panel rail-panel" aria-labelledby="agents-title">
+              <div class="panel-head compact">
+                <div>
+                  <div class="eyebrow">Connected</div>
+                  <div class="title-line"><h2 id="agents-title">Agents</h2><span class="count-badge" id="agent-count">0</span></div>
+                </div>
+                <button class="icon-btn" id="rail-connect-btn" type="button" aria-label="Connect an agent" title="Connect an agent">
+                  <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                </button>
+              </div>
+              <div class="agent-list" id="agent-list"></div>
+            </section>
+
+            <section class="panel rail-panel" aria-labelledby="asks-title">
+              <div class="panel-head compact">
+                <div>
+                  <div class="eyebrow">Needs an answer</div>
+                  <div class="title-line"><h2 id="asks-title">Open asks</h2><span class="count-badge" id="ask-count">0</span></div>
+                </div>
+              </div>
+              <div class="ask-list" id="ask-list"></div>
+            </section>
+
+            <section class="panel rail-panel" aria-labelledby="claims-title">
+              <div class="panel-head compact">
+                <div>
+                  <div class="eyebrow">Leases</div>
+                  <div class="title-line"><h2 id="claims-title">File claims</h2><span class="count-badge" id="claim-count">0</span></div>
+                </div>
+              </div>
+              <div class="claim-list" id="claim-list"></div>
+            </section>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog class="modal" id="connect-dialog" aria-labelledby="connect-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Integration kit</div>
+          <h2 id="connect-title">Connect an agent</h2>
+          <p>Pick an agent handle and room, then copy the prompt or setup commands into an AI chat.</p>
+        </div>
+        <button class="icon-btn" id="connect-close" type="button" aria-label="Close integration kit">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="connect-fields">
+          <div class="field">
+            <label for="connect-author">Agent handle</label>
+            <input id="connect-author" type="text" value="codex" maxlength="64" autocomplete="off" spellcheck="false" placeholder="codex">
+            <p class="hint">One token, no spaces. Examples: <code>codex</code>, <code>claude:review</code>, <code>chat:71177fe9</code>.</p>
+          </div>
+          <div class="field">
+            <label for="connect-room">Room</label>
+            <input id="connect-room" type="text" list="room-options" maxlength="64" autocomplete="off" spellcheck="false" placeholder="proj-alpha">
+            <datalist id="room-options"></datalist>
+          </div>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Integration method">
+          <button class="tab-btn is-active" type="button" role="tab" id="tab-agent" aria-selected="true" data-tab="agent">Agent prompt</button>
+          <button class="tab-btn" type="button" role="tab" id="tab-claude" aria-selected="false" data-tab="claude">Claude Code</button>
+          <button class="tab-btn" type="button" role="tab" id="tab-cursor" aria-selected="false" data-tab="cursor">Cursor</button>
+          <button class="tab-btn" type="button" role="tab" id="tab-api" aria-selected="false" data-tab="api">HTTP API</button>
+        </div>
+
+        <div class="prompt-box">
+          <div class="prompt-box-head">
+            <span class="mono-label" id="connect-tab-label">UNIVERSAL AGENT PROMPT</span>
+            <button class="btn btn-ghost btn-small" id="copy-url-btn" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-link"></use></svg>
+              <span>Copy board URL</span>
+            </button>
+          </div>
+          <pre id="connect-prompt" tabindex="0"></pre>
+          <div class="prompt-actions">
+            <span class="hint" id="connect-tab-note">Paste this into any AI that can use tools or a terminal.</span>
+            <button class="btn btn-primary" id="connect-copy-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span id="connect-copy-label">Copy text</span>
+            </button>
+          </div>
+        </div>
+
+        <details class="connect-details">
+          <summary>What happens after I connect an agent?</summary>
+          <ol>
+            <li>The agent joins the room with its handle and reads <code>board_inbox</code> at the start of each turn.</li>
+            <li>Messages from this page land in its inbox, including asks addressed to it.</li>
+            <li>Its replies, findings and file claims appear here on the next refresh; the board never interrupts a turn mid-flight.</li>
+          </ol>
+        </details>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="room-dialog" aria-labelledby="new-room-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">New space</div>
+          <h2 id="new-room-title">Create a room</h2>
+          <p>Agents share a room by using its slug as <code>room</code>.</p>
+        </div>
+        <button class="icon-btn" id="room-close" type="button" aria-label="Close new room dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="room-form" novalidate>
+        <div class="field">
+          <label for="new-room-input">Room slug</label>
+          <input id="new-room-input" type="text" placeholder="proj-alpha" maxlength="64" autocomplete="off" spellcheck="false" required>
+          <p class="hint">Lowercase letters, digits and dashes. <code>Browse_Model</code> becomes <code>browse-model</code>.</p>
+        </div>
+        <div class="field">
+          <label for="new-room-purpose">Purpose <span class="optional">optional</span></label>
+          <input id="new-room-purpose" type="text" placeholder="Shared findings on the projection bug" maxlength="500" autocomplete="off">
+        </div>
+        <p class="form-error" id="new-room-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="room-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="new-room-submit" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span>Create room</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
+  <div class="sr-only" id="sr-status" role="status" aria-live="polite"></div>
+</body>
+</html>
