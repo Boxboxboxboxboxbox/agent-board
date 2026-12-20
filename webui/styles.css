@@ -2799,6 +2799,11 @@ select {
   padding-right: 48px;
 }
 
+.composer-input.is-dictating textarea::placeholder {
+  color: transparent;
+  opacity: 0;
+}
+
 .composer-highlight {
   position: absolute;
   inset: 0;

@@ -85,6 +85,8 @@ const state = {
   voiceBase: '',
   voiceFinalParts: [],
   voiceInterim: '',
+  sendAfterVoice: false,
+  voiceStopTimer: null,
   agentsSig: '',
   idleTimeoutSig: '',
   savingIdleTimeout: false,
@@ -2628,7 +2630,11 @@ function setSending(sending) {
 
 async function handleComposerSubmit(event) {
   event.preventDefault();
-  if (state.sending) return;
+  if (state.sending || state.sendAfterVoice) return;
+  if (state.voice) {
+    requestVoiceStopForSend();
+    return;
+  }
   const room = currentRoom();
   if (!room) return;
   const bodyEl = $('#composer-body');
@@ -2819,14 +2825,51 @@ function voiceErrorMessage(code) {
   return `Voice typing stopped (${code || 'error'}).`;
 }
 
+function clearVoiceSendWait() {
+  state.sendAfterVoice = false;
+  if (state.voiceStopTimer) {
+    window.clearTimeout(state.voiceStopTimer);
+    state.voiceStopTimer = null;
+  }
+}
+
+function flushVoiceSendIfNeeded() {
+  if (!state.sendAfterVoice) return;
+  clearVoiceSendWait();
+  const form = $('#composer');
+  if (form && typeof form.requestSubmit === 'function' && currentRoom()) {
+    form.requestSubmit();
+  }
+}
+
+function requestVoiceStopForSend() {
+  if (!state.voice) return;
+  state.sendAfterVoice = true;
+  const recognition = state.voice;
+  if (state.voiceStopTimer) window.clearTimeout(state.voiceStopTimer);
+  state.voiceStopTimer = window.setTimeout(() => {
+    state.voiceStopTimer = null;
+    if (!state.sendAfterVoice) return;
+    if (state.voice === recognition) finalizeVoiceTyping();
+    else flushVoiceSendIfNeeded();
+  }, 2500);
+  try {
+    recognition.stop();
+  } catch (err) {
+    if (state.voice === recognition) finalizeVoiceTyping();
+    else flushVoiceSendIfNeeded();
+  }
+}
+
 function finalizeVoiceTyping() {
   const input = $('#composer-body');
   const finalText = state.voiceFinalParts.join(' ');
-  const hadText = Boolean(finalText || state.voiceInterim);
+  const interimText = state.voiceInterim || '';
+  const hadText = Boolean(finalText || interimText);
   state.voice = null;
   state.voiceListening = false;
   if (input) {
-    const value = joinVoiceText(state.voiceBase, finalText, '');
+    const value = joinVoiceText(state.voiceBase, finalText, interimText);
     if (input.value !== value) input.value = value;
     if (hadText) {
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2837,6 +2880,7 @@ function finalizeVoiceTyping() {
   state.voiceFinalParts = [];
   state.voiceInterim = '';
   setVoiceUi(false);
+  flushVoiceSendIfNeeded();
 }
 
 function cancelVoiceTyping() {
@@ -2846,6 +2890,7 @@ function cancelVoiceTyping() {
   state.voiceBase = '';
   state.voiceFinalParts = [];
   state.voiceInterim = '';
+  clearVoiceSendWait();
   if (recognition) {
     try {
       recognition.abort();

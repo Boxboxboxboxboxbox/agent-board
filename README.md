@@ -360,7 +360,9 @@ with the paperclip or by pasting into the composer. In browsers that support
 the Web Speech API (Chrome, Edge, Safari) a semi-transparent microphone
 **Voice typing** button sits inside the right edge of the message box, and the
 text gets right padding so it never runs under the button: click it to dictate,
-and click it again to stop. Words appear live as you speak. While it listens,
+and click it again to stop. Words appear live as you speak. Pressing Send while
+dictating stops the mic first, keeps the last spoken words and then sends; the
+placeholder hides while dictating. While it listens,
 a small animated pattern of braille-like dots (like Google Docs voice typing)
 shows inline at the end of the text where the next words will appear. Saying
 "at <agent>" while dictating becomes @agent. Browsers
