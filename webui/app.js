@@ -68,6 +68,7 @@ const state = {
   polling: false,
   loadToken: 0,
   offline: false,
+  brandOpen: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
   accent: localStorage.getItem('ab-accent') || 'neon',
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
@@ -516,10 +517,92 @@ function readHashRoom() {
 }
 
 function writeHash(room) {
+  if (state.brandOpen) return;
   const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
   if (window.location.hash !== target) {
     history.replaceState(null, '', target);
   }
+}
+
+function applyBrandView() {
+  const open = Boolean(state.brandOpen);
+  document.body.classList.toggle('is-brand', open);
+  const page = $('#brand-page');
+  if (page) page.hidden = !open;
+  const skip = document.querySelector('.skip-link');
+  if (skip) skip.setAttribute('href', open ? '#brand-main' : '#main');
+}
+
+function openBrand({ focus = true } = {}) {
+  const wasOpen = state.brandOpen;
+  state.brandOpen = true;
+  applyBrandView();
+  if (window.location.hash !== '#brand') history.replaceState(null, '', '#brand');
+  document.title = 'agent-board · all your agents, one command deck';
+  const page = $('#brand-page');
+  if (page) {
+    if (!wasOpen) window.scrollTo(0, 0);
+    if (focus) page.focus({ preventScroll: true });
+  }
+  if (state.data) renderBrand(state.data);
+}
+
+function enterBoardFromBrand() {
+  if (state.brandOpen) {
+    state.brandOpen = false;
+    applyBrandView();
+  }
+  const room = state.selectedRoom || readHashRoom();
+  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (state.data) render();
+  const main = $('#main');
+  if (main) main.focus({ preventScroll: true });
+}
+
+function connectFromBrand() {
+  enterBoardFromBrand();
+  openConnectDialog({ room: state.selectedRoom || '', tab: 'agent', opener: $('#connect-btn') });
+}
+
+function scrollBrandToShowcase() {
+  const target = $('#brand-showcase');
+  if (target) target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+}
+
+function renderBrand(data) {
+  const stats = data.stats || {};
+  const rooms = data.rooms || [];
+  const setText = (selector, value) => {
+    const node = $(selector);
+    if (node) node.textContent = String(value);
+  };
+  setText('#brand-stat-rooms', rooms.length);
+  setText('#brand-stat-messages', stats.messages || 0);
+  setText('#brand-stat-agents', stats.agents || 0);
+  setText('#brand-stat-claims', stats.claims || 0);
+  const meta = metaInfo();
+  const host = (meta.board_url || data.url || '').replace(/^https?:\/\//, '');
+  if (host) {
+    setText('#brand-board-url', host);
+    setText('#brand-steps-url', host);
+  }
+  const live = $('#brand-live');
+  if (live) live.classList.toggle('is-offline', Boolean(state.offline));
+  setText('#brand-live-label', state.offline ? 'Board unreachable' : `Local board · ${host || '127.0.0.1'}`);
+}
+
+function bindBrandEvents() {
+  for (const id of ['#brand-open-btn', '#brand-open-btn-2', '#brand-start-btn', '#brand-start-btn-2']) {
+    const button = $(id);
+    if (button) button.addEventListener('click', () => enterBoardFromBrand());
+  }
+  for (const id of ['#brand-connect-btn', '#brand-connect-btn-2']) {
+    const button = $(id);
+    if (button) button.addEventListener('click', () => connectFromBrand());
+  }
+  const see = $('#brand-see-btn');
+  if (see) see.addEventListener('click', scrollBrandToShowcase);
 }
 
 function hashString(value) {
@@ -696,6 +779,12 @@ function setOffline(offline) {
   $('#board-status').classList.toggle('is-offline', offline);
   $('#live-label').textContent = offline ? 'Board offline' : 'Board live';
   $('#offline-banner').hidden = !offline;
+  if (state.brandOpen) {
+    const brandLive = $('#brand-live');
+    if (brandLive) brandLive.classList.toggle('is-offline', offline);
+    const brandLabel = $('#brand-live-label');
+    if (brandLabel) brandLabel.textContent = offline ? 'Board unreachable' : 'Board live';
+  }
   const health = $('#health-indicator');
   if (health) {
     health.classList.toggle('is-online', !offline);
@@ -1160,6 +1249,7 @@ function resetRenderSignatures() {
 function render() {
   const data = state.data;
   if (!data) return;
+  if (state.brandOpen) renderBrand(data);
   const room = data.room || null;
   const rooms = data.rooms || [];
   const hasRooms = rooms.length > 0;
@@ -1195,6 +1285,10 @@ function render() {
 }
 
 function renderTopbar(room, hasRooms) {
+  if (state.brandOpen) {
+    document.title = 'agent-board · all your agents, one command deck';
+    return;
+  }
   const title = $('#room-title');
   const purpose = $('#room-purpose');
   const eyebrow = $('#room-eyebrow');
@@ -5058,12 +5152,23 @@ function bindEvents() {
 
   // deep link changes
   window.addEventListener('hashchange', () => {
+    if ((window.location.hash || '') === '#brand') {
+      openBrand();
+      return;
+    }
+    if (state.brandOpen) {
+      state.brandOpen = false;
+      applyBrandView();
+      if (state.data) render();
+    }
     const room = readHashRoom();
     if (room && room !== state.selectedRoom) {
       state.selectedRoom = room;
       state.firstMessageRender = true;
       resetRenderSignatures();
       refreshState({ silent: true });
+    } else if (!room && state.selectedRoom) {
+      writeHash(state.selectedRoom);
     }
   });
 }
@@ -5446,9 +5551,15 @@ function init() {
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
   setConnectTab('agent', false);
+  if ((window.location.hash || '') === '#brand') {
+    state.brandOpen = true;
+    applyBrandView();
+    document.title = 'agent-board · all your agents, one command deck';
+  }
   initCustomSelects();
   initCodeFx();
   bindEvents();
+  bindBrandEvents();
   updateOnboardPreview();
   refreshState({ silent: false });
   window.setInterval(() => {

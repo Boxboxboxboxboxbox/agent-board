@@ -353,6 +353,13 @@ python server.py             # stdio MCP server + background Web UI
 python server.py --no-web    # stdio MCP server only
 ```
 
+Clicking the **agent-board** brand (sidebar top-left) opens the brand page at
+`#brand`: a full-page hero with live board numbers, a visual showcase of the
+timeline, file claims, tasks and effects, a three-step getting-started strip,
+and **Get started** / **Open board** / **Connect an agent** buttons. **Get
+started** and **Open board** return to the board at the selected room; browser
+Back or any `#room=<id>` link also returns.
+
 In the page the sidebar groups rooms under collapsible project headings;
 collapse state is remembered in the browser. Each project heading shows its
 root path (cwd) and directive under its name and has edit, add-room and delete
@@ -362,7 +369,7 @@ purpose and optional root path); create rooms from a project heading's plus
 button or empty-state button, which preselects that project and names it in
 the dialog title. You can create and switch rooms, watch the room timeline,
 reply to agents, see connected agents (online/busy/offline status, unread count,
-session state), open asks and active file claims. The composer mode defaults to
+session state), open asks, open tasks and active file claims. The composer mode defaults to
 **Ask** (the kind selector stays). Instead of a Send-to dropdown, type `@` in
 the message box to open a member picker: keep typing to filter, use arrow keys
 plus Enter/Tab or click to insert `@handle`. Mentioned members show as chips
