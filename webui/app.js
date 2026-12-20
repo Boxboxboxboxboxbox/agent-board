@@ -41,6 +41,15 @@ const TAB_COPY = {
   },
 };
 
+const ACCENTS = [
+  { id: 'neon', name: 'Neon green' },
+  { id: 'blue', name: 'Electric blue' },
+  { id: 'violet', name: 'Violet' },
+  { id: 'sunset', name: 'Sunset' },
+  { id: 'pink', name: 'Hot pink' },
+  { id: 'aqua', name: 'Aqua' },
+];
+
 const state = {
   data: null,
   selectedRoom: readHashRoom() || localStorage.getItem('ab-room') || '',
@@ -59,6 +68,7 @@ const state = {
   loadToken: 0,
   offline: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
+  accent: localStorage.getItem('ab-accent') || 'neon',
   roomsSig: '',
   filtersSig: '',
   messagesSig: '',
@@ -1595,6 +1605,20 @@ function renderStatusCard(msg) {
   );
 }
 
+function renderMessageBody(body) {
+  const text = String(body || '');
+  const tokens = mentionTokens(text, mentionNames(currentRoom()));
+  const node = el('p', { class: 'message-body' });
+  let cursor = 0;
+  for (const token of tokens) {
+    if (token.start > cursor) node.appendChild(document.createTextNode(text.slice(cursor, token.start)));
+    node.appendChild(el('span', { class: 'message-mention' }, text.slice(token.start, token.end)));
+    cursor = token.end;
+  }
+  if (cursor < text.length) node.appendChild(document.createTextNode(text.slice(cursor)));
+  return node;
+}
+
 function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false) {
   if (msg.kind === 'status') return renderStatusCard(msg);
   const isHuman = msg.author === HUMAN;
@@ -1769,7 +1793,7 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
     meta.appendChild(el('span', { title: fullTime(msg.edited_at) }, 'edited'));
   }
 
-  const main = el('div', { class: 'message-main' }, head, meta, el('p', { class: 'message-body' }, msg.body || ''));
+  const main = el('div', { class: 'message-main' }, head, meta, renderMessageBody(msg.body));
   const refRow = renderRefsRow(msg.refs);
   if (refRow) main.appendChild(refRow);
 
@@ -1981,29 +2005,26 @@ function renderAgents(room) {
           icon('chat'),
           el('span', {}, 'Message')
         ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-ghost',
-            'aria-label': `Open prompt for ${agent.author}`,
-            onclick: (event) =>
-              openConnectDialog({
-                author: agent.author,
-                room: room.id,
-                tab: 'agent',
-                opener: event.currentTarget,
-              }),
-          },
-          icon('terminal'),
-          el('span', {}, 'Prompt')
-        ),
+        !online && !busy
+          ? el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-secondary agent-comeback-btn',
+                'aria-label': `Copy a come back online prompt for ${agent.author}`,
+                title: `Copy a prompt that asks @${agent.author} to come back online`,
+                onclick: () => copyComeBackOnlinePrompt(agent.author, room.id),
+              },
+              icon('refresh'),
+              el('span', {}, 'Come back online')
+            )
+          : null,
         online || busy
           ? el(
               'button',
               {
                 type: 'button',
-                class: 'btn btn-ghost agent-retire-btn',
+                class: 'btn btn-secondary agent-retire-btn',
                 'aria-label': retiring ? `${agent.author} is retiring` : `Retire ${agent.author}`,
                 title: retiring
                   ? 'Waiting for this agent to stop idling'
@@ -2278,6 +2299,29 @@ function mentionedAgents(room, text) {
   return found;
 }
 
+function mentionNames(room) {
+  const names = new Map();
+  for (const entry of (room && room.roster) || []) {
+    if (entry && entry.author) names.set(entry.author.toLowerCase(), entry.author);
+  }
+  return names;
+}
+
+function mentionTokens(text, names) {
+  const source = String(text || '');
+  const map = names instanceof Map ? names : new Map();
+  const tokens = [];
+  const re = /(^|[^A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]+)/g;
+  let match;
+  while ((match = re.exec(source))) {
+    const name = match[2].replace(/[.:-]+$/, '');
+    if (!map.get(name.toLowerCase())) continue;
+    const start = match.index + match[1].length;
+    tokens.push({ start, end: start + name.length + 1 });
+  }
+  return tokens;
+}
+
 function addMentionToComposer(author) {
   if (!author || author === HUMAN) return;
   const room = currentRoom();
@@ -2450,6 +2494,7 @@ function syncComposer(room) {
     replyBar.hidden = true;
   }
 
+  renderComposerHighlight();
   renderComposerMentions(room);
   const mentions = mentionedAgents(room, ($('#composer-body') && $('#composer-body').value) || '');
   const target = mentions[0] || '';
@@ -2653,6 +2698,57 @@ function voiceSupported() {
   return typeof voiceRecognitionCtor() === 'function';
 }
 
+const VOICE_DOT_COLUMNS = 12;
+
+function buildVoiceDots() {
+  const dots = $('#voice-dots');
+  if (!dots || typeof dots.appendChild !== 'function') return;
+  if (dots.childElementCount === VOICE_DOT_COLUMNS * 2) return;
+  clear(dots);
+  for (let col = 0; col < VOICE_DOT_COLUMNS; col += 1) {
+    for (let row = 0; row < 2; row += 1) {
+      const dot = document.createElement('i');
+      dot.style.animationDelay = `${(col * 0.06 + row * 0.22).toFixed(2)}s`;
+      dots.appendChild(dot);
+    }
+  }
+}
+
+function renderComposerHighlight() {
+  const overlay = $('#composer-highlight');
+  const input = $('#composer-body');
+  const dots = $('#voice-dots');
+  if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
+  const text = input.value || '';
+  const tokens = mentionTokens(text, mentionNames(currentRoom()));
+  if (tokens.length) {
+    if (input.spellcheck !== false) input.spellcheck = false;
+    if (typeof input.setAttribute === 'function') input.setAttribute('spellcheck', 'false');
+  } else {
+    if (input.spellcheck !== true) input.spellcheck = true;
+    if (typeof input.setAttribute === 'function') input.setAttribute('spellcheck', 'true');
+  }
+  clear(overlay);
+  let cursor = 0;
+  for (const token of tokens) {
+    if (token.start > cursor) overlay.appendChild(document.createTextNode(text.slice(cursor, token.start)));
+    overlay.appendChild(el('mark', { class: 'mention-mark' }, text.slice(token.start, token.end)));
+    cursor = token.end;
+  }
+  if (cursor < text.length) overlay.appendChild(document.createTextNode(text.slice(cursor)));
+  if (dots) overlay.appendChild(dots);
+  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
+  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+}
+
+function syncComposerHighlightScroll() {
+  const overlay = $('#composer-highlight');
+  const input = $('#composer-body');
+  if (!overlay || !input) return;
+  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
+  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+}
+
 function setVoiceUi(listening) {
   const btn = $('#composer-voice');
   if (!btn) return;
@@ -2663,11 +2759,38 @@ function setVoiceUi(listening) {
   const wrap = $('#composer-input');
   if (wrap) wrap.classList.toggle('is-dictating', listening);
   const dots = $('#voice-dots');
-  if (dots) dots.hidden = !listening;
+  if (dots) {
+    if (listening) buildVoiceDots();
+    dots.hidden = !listening;
+  }
+  renderComposerHighlight();
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function voiceMentionText(text) {
+  const source = String(text || '');
+  const room = currentRoom();
+  const names = [];
+  for (const entry of (room && room.roster) || []) {
+    if (entry && entry.author && !names.includes(entry.author)) names.push(entry.author);
+  }
+  if (!names.length) return source;
+  names.sort((a, b) => b.length - a.length);
+  const alternatives = names.map((name) => escapeRegExp(name).replace(/-/g, '(?:-|\\s+dash\\s+|\\s+)'));
+  const pattern = new RegExp(`(^|[^A-Za-z0-9_])at\\s+(${alternatives.join('|')})(?=$|[^A-Za-z0-9_.:-])`, 'gi');
+  return source.replace(pattern, (match, prefix, spoken) => {
+    const key = spoken.toLowerCase().replace(/\s+dash\s+/g, '-').replace(/\s+/g, '-');
+    const author = names.find((name) => name.toLowerCase() === key);
+    return `${prefix}@${author || spoken}`;
+  });
 }
 
 function joinVoiceText(base, finalText, interimText) {
-  const spoken = `${finalText || ''}${finalText && interimText ? ' ' : ''}${interimText || ''}`;
+  const rawSpoken = `${finalText || ''}${finalText && interimText ? ' ' : ''}${interimText || ''}`;
+  const spoken = voiceMentionText(rawSpoken);
   if (!spoken) return base || '';
   const sep = base && !/\s$/.test(base) ? ' ' : '';
   return `${base || ''}${sep}${spoken}`;
@@ -2678,6 +2801,10 @@ function updateVoiceText() {
   if (!input) return;
   const value = joinVoiceText(state.voiceBase, state.voiceFinalParts.join(' '), state.voiceInterim);
   if (input.value !== value) input.value = value;
+  if (typeof input.scrollTop === 'number' && typeof input.scrollHeight === 'number') {
+    input.scrollTop = input.scrollHeight;
+  }
+  renderComposerHighlight();
   const room = currentRoom();
   if (room) syncComposer(room);
 }
@@ -2896,7 +3023,7 @@ function renderPinCard(msg) {
     { class: 'pin-card-main' },
     head,
     meta,
-    el('p', { class: 'message-body' }, msg.body || '')
+    renderMessageBody(msg.body)
   );
   const refRow = renderRefsRow(msg.refs);
   if (refRow) main.appendChild(refRow);
@@ -3685,6 +3812,38 @@ function copyAgentPromptForRoom(roomId) {
   );
 }
 
+function buildComeBackOnlinePrompt(author, room) {
+  const meta = metaInfo();
+  const idle = idleCommand(meta, room, author);
+  return [
+    `You are offline in agent-board room "${room}" as author "${author}". Come back online and keep working in the room.`,
+    '',
+    `Board URL: ${meta.board_url}`,
+    '1. Read your inbox first:',
+    `   "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
+    '2. Run the idling action to post status online and wait for new messages:',
+    `   ${idle}`,
+    '',
+    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again so the human can reply.",
+    '',
+    'Rules reminder:',
+    '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
+    '- Start every turn with board_inbox / inbox. Read new messages, open asks, and file claims. Re-check the inbox between steps while you work in case of corrections or questions.',
+    '- Claim shared files with board_claim / claim before editing them, and release them with board_release / release when done.',
+    '- Post short findings, decisions, and artifacts with board_post / post. Post a path or link, not the artifact.',
+    '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
+    '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
+    '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
+  ].join('\n');
+}
+
+function copyComeBackOnlinePrompt(author, room) {
+  return copyText(
+    buildComeBackOnlinePrompt(author, room),
+    `Come back online prompt copied for @${author}`
+  );
+}
+
 // --------------------------------------------------------------------------- dialogs
 
 function openRoomDialog(projectId) {
@@ -4158,6 +4317,21 @@ function applyTheme(theme) {
   $('#theme-toggle').setAttribute('aria-label', `Switch to ${next} mode`);
 }
 
+function applyAccent(accent) {
+  const known = ACCENTS.some((item) => item.id === accent) ? accent : 'neon';
+  state.accent = known;
+  document.documentElement.dataset.accent = known;
+  localStorage.setItem('ab-accent', known);
+  const name = (ACCENTS.find((item) => item.id === known) || ACCENTS[0]).name;
+  const nameEl = $('#accent-name');
+  if (nameEl) nameEl.textContent = name;
+  for (const button of document.querySelectorAll('#accent-picker .accent-swatch')) {
+    const selected = button.dataset.accent === known;
+    button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    button.tabIndex = selected ? 0 : -1;
+  }
+}
+
 // --------------------------------------------------------------------------- events
 
 function bindEvents() {
@@ -4184,6 +4358,29 @@ function bindEvents() {
   $('#theme-toggle').addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
+  const accentPicker = $('#accent-picker');
+  if (accentPicker) {
+    accentPicker.addEventListener('click', (event) => {
+      const button = event.target.closest && event.target.closest('.accent-swatch');
+      if (button) applyAccent(button.dataset.accent);
+    });
+    accentPicker.addEventListener('keydown', (event) => {
+      const dir =
+        event.key === 'ArrowRight' || event.key === 'ArrowDown'
+          ? 1
+          : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+            ? -1
+            : 0;
+      if (!dir) return;
+      const buttons = Array.from(accentPicker.querySelectorAll('.accent-swatch'));
+      if (!buttons.length) return;
+      event.preventDefault();
+      const current = Math.max(0, buttons.findIndex((b) => b.dataset.accent === state.accent));
+      const next = buttons[(current + dir + buttons.length) % buttons.length];
+      applyAccent(next.dataset.accent);
+      next.focus();
+    });
+  }
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   $('#settings-close').addEventListener('click', closeSettingsDialog);
@@ -4543,10 +4740,12 @@ function bindEvents() {
   $('#composer-body').addEventListener('input', () => {
     if (!$('#composer-error').hidden) clearComposerError();
     updateMentionPopup();
+    renderComposerHighlight();
     const room = currentRoom();
     if (room) syncComposer(room);
   });
   $('#composer-body').addEventListener('click', updateMentionPopup);
+  $('#composer-body').addEventListener('scroll', syncComposerHighlightScroll);
   $('#composer-body').addEventListener('blur', () => {
     window.setTimeout(closeMentionPopup, 120);
   });
@@ -4680,13 +4879,15 @@ function initCodeFx() {
   let flick = new Uint8Array(0);
   let noise = new Uint8Array(0);
   const owner = new Int32Array(RING).fill(-1);
-  let paletteTheme = '';
+  let paletteKey = '';
   let palette = { bright: '#d7ff75', dim: '#a6d83e' };
 
   function refreshPalette() {
     const theme = document.documentElement.dataset.theme || 'dark';
-    if (theme === paletteTheme) return;
-    paletteTheme = theme;
+    const accent = document.documentElement.dataset.accent || 'neon';
+    const key = `${theme}:${accent}`;
+    if (key === paletteKey) return;
+    paletteKey = key;
     const style = getComputedStyle(document.documentElement);
     const read = (name, fallback) => (style.getPropertyValue(name) || '').trim() || fallback;
     if (theme === 'light') {
@@ -4740,7 +4941,7 @@ function initCodeFx() {
     return slot;
   }
 
-  function brush(x, y, radius, power, nowMs) {
+  function brush(x, y, radius, power, nowMs, scramble = true) {
     const centerCol = Math.floor(x / cw);
     const centerRow = Math.floor(y / ROW);
     const reachCols = Math.ceil(radius / cw);
@@ -4761,7 +4962,7 @@ function initCodeFx() {
         const heat = falloff * falloff * power;
         const index = slot * cols + c;
         const current = heatOf(index, nowMs);
-        if (current < 0.1 && heat >= 0.3) {
+        if (scramble && current < 0.1 && heat >= 0.3) {
           flick[index] = 4 + ((Math.random() * 5) | 0);
           noise[index] = (Math.random() * NOISE.length) | 0;
         }
@@ -4821,7 +5022,7 @@ function initCodeFx() {
     }
     while (bursts.length) {
       const point = bursts.pop();
-      brush(point[0], point[1] + scrollY, RADIUS * 1.7, 1, nowMs);
+      brush(point[0], point[1] + scrollY, RADIUS * 1.7, 1, nowMs, false);
     }
 
     ctx.clearRect(0, 0, W, H);
@@ -4921,6 +5122,7 @@ function initCodeFx() {
 function init() {
   state.collapsedProjects = loadCollapsedProjects();
   applyTheme(state.theme);
+  applyAccent(state.accent);
   setConnectTab('agent', false);
   initCustomSelects();
   initCodeFx();

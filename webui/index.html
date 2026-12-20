@@ -357,7 +357,9 @@
                 <div class="composer-input" id="composer-input">
                   <label class="sr-only" for="composer-body">Message</label>
                   <textarea id="composer-body" rows="2" maxlength="8192" placeholder="Write a message or ask…" spellcheck="true"></textarea>
-                  <span class="voice-dots" id="voice-dots" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></span>
+                  <div class="composer-highlight" id="composer-highlight" aria-hidden="true">
+                    <span class="voice-dots" id="voice-dots" aria-hidden="true" hidden></span>
+                  </div>
                   <button class="voice-btn" id="composer-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
                     <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
                   </button>
@@ -648,6 +650,33 @@
             <span id="theme-label">Light mode</span>
           </button>
           <p class="hint">Switch between the dark and light command deck.</p>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label id="accent-label">Theme color</label>
+            <span class="accent-current" id="accent-name">Neon green</span>
+          </div>
+          <div class="accent-picker" id="accent-picker" role="radiogroup" aria-labelledby="accent-label">
+            <button class="accent-swatch" type="button" role="radio" aria-checked="true" data-accent="neon" aria-label="Neon green" title="Neon green">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="blue" aria-label="Electric blue" title="Electric blue">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="violet" aria-label="Violet" title="Violet">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="sunset" aria-label="Sunset" title="Sunset">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="pink" aria-label="Hot pink" title="Hot pink">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="aqua" aria-label="Aqua" title="Aqua">
+              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+          </div>
+          <p class="hint">Highlight color for buttons, badges, links and the background code. Neon green is the default.</p>
         </div>
         <div class="modal-actions">
           <button class="btn btn-primary" id="settings-done" type="button">Done</button>
