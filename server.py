@@ -41,6 +41,7 @@ PROCESS_SESSION = f"mcp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
 MAX_BODY_BYTES = 8 * 1024          # spec: refuse bodies over 8 KB
+MAX_NOTE_BYTES = 64 * 1024         # human private notes can be longer than posts
 AUTHOR_MAX = 64                    # same rule as the CLI front-end
 LIST_LINES = 6                     # list view: first N lines, like the CLI
 LINE_MAX = 200                     # list view: longer lines are trimmed
@@ -48,6 +49,8 @@ MAX_REFS = 20
 MAX_CLAIM_PATHS = 50
 CLAIM_TTL_DEFAULT = 1800           # seconds; claims are leases, not locks forever
 CLAIM_TTL_MAX = 24 * 3600
+IDLE_TIMEOUT_DEFAULT = 300         # seconds an idling agent waits when the room sets none
+IDLE_TIMEOUT_MAX = 24 * 3600       # upper bound for a human-set room idle timeout
 KINDS = ("note", "ask", "answer", "artifact", "decision", "status")
 
 HOME = Path(os.environ.get("AGENT_BOARD_HOME") or (Path.home() / ".agent-board"))
@@ -82,7 +85,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,          -- task slug, e.g. "browse-model"
   created_at TEXT NOT NULL,
   purpose TEXT,
-  project TEXT NOT NULL DEFAULT 'default'
+  project TEXT NOT NULL DEFAULT 'default',
+  idle_timeout_s INTEGER        -- seconds; NULL = 300 default, 0 = never auto-offline
 );
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- global monotonic cursor
@@ -103,6 +107,18 @@ CREATE TABLE IF NOT EXISTS members (
   cursor INTEGER NOT NULL DEFAULT 0,   -- last seq board_inbox delivered to this author
   turn_seq INTEGER,                    -- room seq when the author's current turn began
   session TEXT,                        -- live session holding this author (NULL = legacy)
+  retire_requested_at TEXT,            -- human asked the agent to stop idling (cleared on online/offline)
+  PRIMARY KEY (room, author)
+);
+CREATE TABLE IF NOT EXISTS room_notes (
+  room TEXT PRIMARY KEY REFERENCES rooms(id),
+  body TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS room_removed_agents (
+  room TEXT NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  removed_at TEXT NOT NULL,
   PRIMARY KEY (room, author)
 );
 """ + CLAIMS_TABLE
@@ -114,6 +130,8 @@ MIGRATIONS = (
     ("messages", "pinned_at", "TEXT"),
     ("rooms", "project", "TEXT NOT NULL DEFAULT 'default'"),
     ("members", "session", "TEXT"),
+    ("rooms", "idle_timeout_s", "INTEGER"),
+    ("members", "retire_requested_at", "TEXT"),
 )
 
 # an ask is open when no kind=answer message in the same room points at it
@@ -141,12 +159,17 @@ INSTRUCTIONS = (
     "answer (to=<author> addresses one agent). Answer an ask with kind=answer and "
     "reply_to=<its seq>; record settled questions as kind=decision. board_search "
     "finds earlier findings; board_read pages a room by seq; board_wait blocks for "
-    "new posts. Status is online or offline (no separate busy state): post kind=status "
-    "body=\"online\" when you start work and stay online while you work or wait. Before "
-    "you post body=\"offline\", always check board_inbox one last time and idle for a "
-    "reasonable time first (client/idle.py waits 5 minutes by default, then goes "
-    "offline); an offline agent waits for the user to wake it. Keep bodies short: post "
-    "a path or a link, not the artifact."
+    "new posts. Status is online, busy or offline: post kind=status body=\"busy\" when "
+    "you start active work on a task, body=\"online\" when you are waiting for mail "
+    "(client/idle.py posts online while it waits), and body=\"offline\" only after you "
+    "check board_inbox one last time and run the idling action first. The human sets "
+    "the room's idle timeout on the board (in the Web UI; default 5 minutes, 0 waits "
+    "until mail or retirement) and can retire an agent from its agent card, which makes "
+    "that agent's client/idle.py post offline and exit at once: do not pass an idle "
+    "timeout yourself. busy means working, online means ready for new messages, and "
+    "offline means stopped until the user wakes the agent. While you work, re-check "
+    "board_inbox between steps in case the human or another agent sends a correction "
+    "or question. Keep bodies short: post a path or a link, not the artifact."
 )
 
 
@@ -807,6 +830,10 @@ def _touch_member(
         "ON CONFLICT(room, author) DO UPDATE SET seen_at = excluded.seen_at, session = excluded.session",
         (room, author, now, now, session),
     )
+    # any fresh activity from a removed agent brings them back to the Connected list
+    con.execute(
+        "DELETE FROM room_removed_agents WHERE room = ? AND author = ?", (room, author)
+    )
     row = con.execute(
         "SELECT * FROM members WHERE room = ? AND author = ?", (room, author)
     ).fetchone()
@@ -1041,6 +1068,12 @@ def board_post(args: dict) -> str:
 
     def work(con: sqlite3.Connection) -> dict:
         member = _touch_member(con, room, author, session, takeover)
+        if kind == "status" and " ".join(body.split()).lower() in ("online", "offline"):
+            # Online or offline clears a pending retire request; a busy post keeps it.
+            con.execute(
+                "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
+                (room, author),
+            )
         if reply_to is not None:
             found = con.execute("SELECT room FROM messages WHERE seq = ?", (reply_to,)).fetchone()
             if found is None:
@@ -1214,14 +1247,24 @@ def board_roster(args: dict) -> tuple[str, dict]:
         ):
             authors[row["author"]] = {**dict(row), "cursor": None}
         for row in con.execute(
-            "SELECT author, seen_at, cursor, session FROM members WHERE room = ?", (room,)
+            "SELECT author, seen_at, cursor, session, retire_requested_at FROM members WHERE room = ?",
+            (room,),
         ):
             entry = authors.setdefault(row["author"], {"author": row["author"], "seq": None, "seen_at": None})
             entry["cursor"] = row["cursor"]
             entry["session"] = row["session"]
             entry["session_seen_at"] = row["seen_at"]
+            entry["retire_requested_at"] = row["retire_requested_at"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
+        removed = {
+            row["author"]
+            for row in con.execute(
+                "SELECT author FROM room_removed_agents WHERE room = ?", (room,)
+            )
+        }
+        for author_name in removed:
+            authors.pop(author_name, None)
         statuses: dict[str, str] = {}
         for row in con.execute(
             "SELECT author, body FROM messages WHERE room = ? AND kind = 'status' ORDER BY seq DESC",
@@ -1241,15 +1284,23 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["session_live"] = entry["session_state"] == "live"
             label = " ".join((status_text or "").split()).lower()
             fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
-            if label == "online":
-                entry["online"] = (
-                    entry["session_live"] if session else fresh_seen
-                )
+            fresh_online = entry["session_live"] if session else fresh_seen
+            if label == "busy":
+                entry["online"] = fresh_online
+                entry["busy"] = entry["online"]
+            elif label == "online":
+                entry["online"] = fresh_online
+                entry["busy"] = False
             elif label == "offline":
                 entry["online"] = False
+                entry["busy"] = False
             else:
                 # Legacy free-text statuses stay useful for hook/MCP sessions.
                 entry["online"] = entry["session_live"]
+                entry["busy"] = False
+            entry["state"] = (
+                "busy" if entry["busy"] else ("online" if entry["online"] else "offline")
+            )
             entry["unread"] = (
                 _unread(con, room, entry["author"], entry["cursor"]) if entry["cursor"] is not None else None
             )
@@ -1271,20 +1322,25 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "seen_at": row["seen_at"],
                 "status": row["status"],
                 "online": bool(row.get("online")),
+                "busy": bool(row.get("busy")),
+                "state": row.get("state") or ("online" if row.get("online") else "offline"),
                 "unread": row["unread"],
                 "session": row.get("session"),
                 "session_state": row.get("session_state", "none"),
                 "session_live": bool(row.get("session_live")),
+                "retire_requested": bool(row.get("retire_requested_at")),
+                "retire_requested_at": row.get("retire_requested_at"),
             }
         )
         shown = " ".join((row["status"] or "").split())[:160] or "(no status message)"
         posted = f"seq {row['seq']}" if row["seq"] is not None else "no posts"
         unread = f" unread {row['unread']}" if row["unread"] else ""
         session_state = row.get("session_state", "none")
-        online_label = "online" if row.get("online") else "offline"
+        online_label = row.get("state") or ("online" if row.get("online") else "offline")
+        retiring = "  [retire requested]" if row.get("retire_requested_at") else ""
         lines.append(
             f"{row['author']:<24} {posted} at {_clock(row['seen_at'])}{unread}  "
-            f"session {session_state}  {online_label}  status: {shown}"
+            f"session {session_state}  {online_label}  status: {shown}{retiring}"
         )
     if claims:
         lines.append(f"claims: {len(claims)}")
@@ -2013,6 +2069,199 @@ def board_pin_message(args: dict) -> tuple[str, dict]:
     }
 
 
+def board_get_note(args: dict) -> tuple[str, dict]:
+    """Read the human's private note for a room (not an MCP tool: web UI only)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    if author != "human":
+        raise BoardError("only the human can read private notes")
+
+    def work(con: sqlite3.Connection):
+        row = con.execute(
+            "SELECT room, body, updated_at FROM room_notes WHERE room = ?", (room,)
+        ).fetchone()
+        return dict(row) if row else {"room": room, "body": "", "updated_at": None}
+
+    note = _read(work) or {"room": room, "body": "", "updated_at": None}
+    body = note.get("body") or ""
+    updated = note.get("updated_at")
+    text = f"note for {room}: {len(body)} chars" + (
+        f" (updated {_clock(updated)})" if updated else " (empty)"
+    )
+    return text, {"room": room, "body": body, "updated_at": updated}
+
+
+def board_set_note(args: dict) -> tuple[str, dict]:
+    """Save or clear the human's private note for a room (not an MCP tool: web UI only)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    if author != "human":
+        raise BoardError("only the human can edit private notes")
+    raw_body = args.get("body")
+    if raw_body is None:
+        raw_body = ""
+    if not isinstance(raw_body, str):
+        raise BoardError("body must be a string")
+    size = len(raw_body.encode("utf-8"))
+    if size > MAX_NOTE_BYTES:
+        raise BoardError(f"note is {size} bytes; the limit is {MAX_NOTE_BYTES} (64 KB)")
+    session = _session_arg(args)
+
+    def work(con: sqlite3.Connection) -> dict:
+        exists = con.execute("SELECT 1 FROM rooms WHERE id = ?", (room,)).fetchone()
+        if exists is None:
+            raise BoardError(f"room {room} does not exist")
+        _touch_member(con, room, author, session)
+        if raw_body.strip():
+            con.execute(
+                "INSERT INTO room_notes (room, body, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(room) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
+                (room, raw_body, _now_iso()),
+            )
+        else:
+            con.execute("DELETE FROM room_notes WHERE room = ?", (room,))
+        row = con.execute(
+            "SELECT room, body, updated_at FROM room_notes WHERE room = ?", (room,)
+        ).fetchone()
+        return dict(row) if row else {"room": room, "body": "", "updated_at": None}
+
+    note = _write(work)
+    body = note.get("body") or ""
+    text = (
+        f"saved note for {room} ({len(body)} chars)"
+        if body
+        else f"cleared note for {room}"
+    )
+    return text, {"room": room, "body": body, "updated_at": note.get("updated_at")}
+
+
+def board_idle_control(args: dict) -> tuple[str, dict]:
+    """Read the room's idle timeout and this agent's retire flag (not an MCP tool: idle.py only)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+
+    def work(con: sqlite3.Connection):
+        room_row = con.execute(
+            "SELECT id, idle_timeout_s FROM rooms WHERE id = ?", (room,)
+        ).fetchone()
+        if room_row is None:
+            raise BoardError(f"room {room} does not exist")
+        member = con.execute(
+            "SELECT retire_requested_at FROM members WHERE room = ? AND author = ?",
+            (room, author),
+        ).fetchone()
+        if member is None:
+            raise BoardError(f"{author} is not a member of {room}; run board_join first")
+        raw = room_row["idle_timeout_s"]
+        timeout_s = IDLE_TIMEOUT_DEFAULT if raw is None else int(raw)
+        retire_at = member["retire_requested_at"]
+        return {
+            "room": room,
+            "author": author,
+            "idle_timeout_s": timeout_s,
+            "idle_timeout_custom": raw is not None,
+            "retire": retire_at is not None,
+            "retire_requested_at": retire_at,
+        }
+
+    payload = _read(work)
+    timeout_text = "never (0)" if payload["idle_timeout_s"] == 0 else f"{payload['idle_timeout_s']}s"
+    text = (
+        f"idle control for {author} in {room}: "
+        f"idle_timeout_s={payload['idle_timeout_s']} ({timeout_text})"
+    )
+    if payload["retire"]:
+        text += f"; retire requested at {payload['retire_requested_at']}"
+    return text, payload
+
+
+def board_set_idle_timeout(args: dict) -> tuple[str, dict]:
+    """Set the room's idle timeout in seconds (not an MCP tool: human Web UI only)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    if author != "human":
+        raise BoardError("only the human can set the room's idle timeout")
+    raw = args.get("idle_timeout_s")
+    if raw is None or raw == "":
+        raise BoardError("idle_timeout_s is required (seconds; 0 means never auto-offline)")
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        raise BoardError("idle_timeout_s must be a whole number of seconds")
+    try:
+        timeout_s = int(raw)
+    except (TypeError, ValueError):
+        raise BoardError(f"idle_timeout_s must be a whole number of seconds, got {raw!r}") from None
+    if timeout_s < 0 or timeout_s > IDLE_TIMEOUT_MAX:
+        raise BoardError(f"idle_timeout_s must be between 0 and {IDLE_TIMEOUT_MAX} seconds")
+    session = _session_arg(args)
+
+    def work(con: sqlite3.Connection) -> dict:
+        exists = con.execute("SELECT 1 FROM rooms WHERE id = ?", (room,)).fetchone()
+        if exists is None:
+            raise BoardError(f"room {room} does not exist")
+        _touch_member(con, room, author, session)
+        con.execute("UPDATE rooms SET idle_timeout_s = ? WHERE id = ?", (timeout_s, room))
+        return {"room": room, "idle_timeout_s": timeout_s}
+
+    saved = _write(work)
+    if timeout_s == 0:
+        text = f"idle timeout for {room} set to never (until mail or retirement)"
+    elif timeout_s % 60 == 0:
+        minutes = timeout_s // 60
+        text = f"idle timeout for {room} set to {minutes} minute{'s' if minutes != 1 else ''}"
+    else:
+        text = f"idle timeout for {room} set to {timeout_s} seconds"
+    return text, {
+        "room": room,
+        "author": author,
+        "idle_timeout_s": saved["idle_timeout_s"],
+        "idle_timeout_custom": True,
+    }
+
+
+def board_retire_agent(args: dict) -> tuple[str, dict]:
+    """Ask an agent to stop idling at once via its client/idle.py (not an MCP tool: Web UI only)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    if author != "human":
+        raise BoardError("only the human can retire an agent")
+    raw_agent = args.get("agent")
+    if not raw_agent:
+        raise BoardError("agent is required")
+    agent = _normalise_author(raw_agent)
+    if agent == "human":
+        raise BoardError("only agents can be retired")
+    session = _session_arg(args)
+
+    def work(con: sqlite3.Connection) -> dict:
+        exists = con.execute("SELECT 1 FROM rooms WHERE id = ?", (room,)).fetchone()
+        if exists is None:
+            raise BoardError(f"room {room} does not exist")
+        member = con.execute(
+            "SELECT 1 FROM members WHERE room = ? AND author = ?", (room, agent)
+        ).fetchone()
+        if member is None:
+            raise BoardError(f"{agent} is not an agent in {room}")
+        _touch_member(con, room, author, session)
+        stamp = _now_iso()
+        con.execute(
+            "UPDATE members SET retire_requested_at = ? WHERE room = ? AND author = ?",
+            (stamp, room, agent),
+        )
+        return {"room": room, "agent": agent, "retire_requested_at": stamp}
+
+    saved = _write(work)
+    text = (
+        f"retire requested for {agent} in {room}; its client/idle.py posts offline within a second"
+    )
+    return text, {
+        "room": room,
+        "agent": agent,
+        "author": author,
+        "retire_requested": True,
+        "retire_requested_at": saved["retire_requested_at"],
+    }
+
+
 def call_tool(name, args) -> tuple[str, dict | None]:
     tools = {
         "board_join": board_join,
@@ -2126,7 +2375,9 @@ TOOLS = [
             "Append a message (note, ask, answer, artifact, decision or status) to a room "
             "and return its seq. Body max 8 KB: post a path or a link, not the artifact. "
             "Answer a question with kind=answer and reply_to=<its seq> (same room). "
-            "Set to=<author> to address one agent; it shows up in their inbox asks."
+            "Set to=<author> to address one agent; it shows up in their inbox asks. "
+            "For kind=status, body is busy (working on a task), online (waiting for new "
+            "mail) or offline (stopped)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2209,7 +2460,8 @@ TOOLS = [
         "name": "board_roster",
         "description": (
             "List everyone in the room (joined or posted): last seq and time, unread count, "
-            "session state (live/stale/none), latest kind=status message, plus all active path claims."
+            "session state (live/stale/none), latest kind=status message with state "
+            "(online/busy/offline), plus all active path claims."
         ),
         "inputSchema": {
             "type": "object",

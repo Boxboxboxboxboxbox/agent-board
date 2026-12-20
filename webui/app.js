@@ -6,6 +6,7 @@ const HUMAN = 'human';
 const POLL_MS = 2000;
 const HUMAN_SESSION = browserSession();
 const MAX_BODY_BYTES = 8192;
+const IDLE_TIMEOUT_DEFAULT = 300;
 const KIND_ORDER = ['all', 'note', 'ask', 'answer', 'decision', 'status', 'artifact'];
 const KIND_LABELS = {
   all: 'All',
@@ -63,7 +64,21 @@ const state = {
   messagesSig: '',
   pinsSig: '',
   pinsOpener: null,
+  notesOpener: null,
+  noteRoom: '',
+  noteDirty: false,
+  noteSaving: false,
+  notePromise: null,
+  noteTimer: null,
+  voice: null,
+  voiceListening: false,
+  voiceBase: '',
+  voiceFinalParts: [],
+  voiceInterim: '',
   agentsSig: '',
+  idleTimeoutSig: '',
+  savingIdleTimeout: false,
+  retiringAgent: false,
   asksSig: '',
   claimsSig: '',
   lastRenderedRoom: '',
@@ -87,6 +102,10 @@ const state = {
   deleteMessageRoom: '',
   deleteMessageOpener: null,
   deletingMessage: false,
+  removeAgentAuthor: '',
+  removeAgentRoom: '',
+  removeAgentOpener: null,
+  removingAgent: false,
   directiveOpener: null,
   savingDirective: false,
   attachments: [],
@@ -168,6 +187,303 @@ function icon(name, cls = 'icon') {
 
 function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+// --------------------------------------------------------------------------- custom dropdowns
+
+const customDropdowns = new Map();
+
+function closeAllCustomDropdowns(except = null) {
+  for (const dd of customDropdowns.values()) {
+    if (dd !== except && dd.open) dd.close();
+  }
+}
+
+function refreshCustomSelect(selectOrId) {
+  const select = typeof selectOrId === 'string' ? $(selectOrId) : selectOrId;
+  const dd = select && customDropdowns.get(select.id);
+  if (dd) dd.refresh();
+}
+
+function enhanceSelect(select) {
+  if (!select || !select.id || customDropdowns.has(select.id)) return;
+  const baseId = select.id;
+  const toggleId = `${baseId}-toggle`;
+  const menuId = `${baseId}-menu`;
+
+  const wrapper = el('div', { class: 'dropdown' });
+  select.parentNode.insertBefore(wrapper, select);
+  wrapper.appendChild(select);
+  select.classList.add('dropdown-native');
+  select.tabIndex = -1;
+  select.setAttribute('aria-hidden', 'true');
+
+  const valueEl = el('span', { class: 'dropdown-value' });
+  const toggle = el(
+    'button',
+    {
+      type: 'button',
+      class: 'dropdown-toggle',
+      id: toggleId,
+      role: 'combobox',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': menuId,
+    },
+    valueEl,
+    icon('chevron', 'icon icon-sm dropdown-chevron')
+  );
+  const menu = el('div', { class: 'dropdown-menu', id: menuId, role: 'listbox', hidden: true });
+
+  const label = document.querySelector(`label[for="${baseId}"]`);
+  const labelText = select.getAttribute('aria-label') || (label && label.textContent.trim()) || '';
+  if (label) label.setAttribute('for', toggleId);
+  if (labelText) {
+    toggle.setAttribute('aria-label', labelText);
+    menu.setAttribute('aria-label', labelText);
+  }
+
+  wrapper.appendChild(toggle);
+  wrapper.appendChild(menu);
+
+  const dd = {
+    select,
+    wrapper,
+    toggle,
+    menu,
+    valueEl,
+    options: [],
+    activeIndex: -1,
+    open: false,
+  };
+
+  function readOptions() {
+    return Array.from(select.options || []).map((option) => ({
+      value: option.value,
+      label: (option.textContent || option.label || option.value || '').trim(),
+      disabled: Boolean(option.disabled),
+    }));
+  }
+
+  function selectedIndex(options) {
+    const index = options.findIndex((option) => option.value === select.value);
+    return index >= 0 ? index : options.length ? 0 : -1;
+  }
+
+  function syncValue() {
+    const options = readOptions();
+    const index = selectedIndex(options);
+    valueEl.textContent = index >= 0 ? options[index].label : 'Select…';
+    toggle.disabled = !options.length;
+  }
+
+  function optionNodes() {
+    return Array.from(menu.children);
+  }
+
+  function setActive(index, shouldScroll = true) {
+    const count = dd.options.length;
+    if (!count) return;
+    let next = ((index % count) + count) % count;
+    for (let tries = 0; tries < count && dd.options[next].disabled; tries += 1) {
+      next = (next + 1) % count;
+    }
+    dd.activeIndex = next;
+    const nodes = optionNodes();
+    nodes.forEach((node, i) => node.classList.toggle('is-active', i === next));
+    const activeNode = nodes[next];
+    if (activeNode) {
+      toggle.setAttribute('aria-activedescendant', activeNode.id);
+      if (shouldScroll && activeNode.scrollIntoView) activeNode.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function buildMenu() {
+    dd.options = readOptions();
+    clear(menu);
+    dd.options.forEach((option, index) => {
+      const selected = option.value === select.value;
+      const node = el(
+        'button',
+        {
+          type: 'button',
+          class: `dropdown-option${selected ? ' is-selected' : ''}`,
+          id: `${baseId}-option-${index}`,
+          role: 'option',
+          'aria-selected': selected ? 'true' : 'false',
+          disabled: option.disabled ? true : null,
+          tabindex: '-1',
+          dataset: { value: option.value },
+          onclick: (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            choose(index);
+          },
+          onpointermove: () => {
+            if (dd.activeIndex !== index && !option.disabled) setActive(index, false);
+          },
+        },
+        el('span', { class: 'dropdown-option-label' }, option.label),
+        selected ? icon('check', 'icon icon-sm dropdown-check') : null
+      );
+      menu.appendChild(node);
+    });
+  }
+
+  function positionMenu() {
+    const rect = toggle.getBoundingClientRect();
+    const gap = 6;
+    const edge = 8;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const width = Math.min(Math.max(rect.width, 132), viewportW - edge * 2);
+    let left = rect.left;
+    if (left + width > viewportW - edge) left = viewportW - edge - width;
+    if (left < edge) left = edge;
+    menu.style.maxHeight = '';
+    const naturalHeight = menu.scrollHeight + 2;
+    const spaceBelow = viewportH - rect.bottom - gap - edge;
+    const spaceAbove = rect.top - gap - edge;
+    const placeAbove = spaceBelow < Math.min(naturalHeight, 240) && spaceAbove > spaceBelow;
+    const space = Math.max(96, placeAbove ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(Math.max(naturalHeight, 40), 280, space);
+    menu.style.position = 'fixed';
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.width = `${Math.round(width)}px`;
+    menu.style.maxHeight = `${Math.round(maxHeight)}px`;
+    if (placeAbove) {
+      menu.style.top = 'auto';
+      menu.style.bottom = `${Math.round(viewportH - rect.top + gap)}px`;
+    } else {
+      menu.style.bottom = 'auto';
+      menu.style.top = `${Math.round(rect.bottom + gap)}px`;
+    }
+  }
+
+  function openMenu(startIndex) {
+    closeAllCustomDropdowns(dd);
+    buildMenu();
+    if (!dd.options.length) return;
+    menu.hidden = false;
+    dd.open = true;
+    wrapper.classList.add('is-open');
+    toggle.setAttribute('aria-expanded', 'true');
+    const base = typeof startIndex === 'number' ? startIndex : selectedIndex(dd.options);
+    setActive(Math.max(0, base), false);
+    positionMenu();
+  }
+
+  function closeMenu(focusToggle = false) {
+    if (!dd.open) return;
+    dd.open = false;
+    dd.activeIndex = -1;
+    menu.hidden = true;
+    menu.style.cssText = '';
+    wrapper.classList.remove('is-open');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.removeAttribute('aria-activedescendant');
+    if (focusToggle) toggle.focus();
+  }
+
+  function choose(index) {
+    const option = dd.options[index];
+    if (!option || option.disabled) return;
+    const changed = select.value !== option.value;
+    select.value = option.value;
+    closeMenu(true);
+    syncValue();
+    if (changed) select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  dd.refresh = () => {
+    syncValue();
+    if (dd.open) {
+      const active = dd.activeIndex;
+      buildMenu();
+      positionMenu();
+      if (active >= 0 && dd.options.length) {
+        setActive(Math.min(active, dd.options.length - 1), false);
+      }
+    }
+  };
+  dd.close = () => closeMenu(false);
+
+  toggle.addEventListener('click', (event) => {
+    event.preventDefault();
+    if (dd.open) closeMenu(false);
+    else openMenu();
+  });
+
+  toggle.addEventListener('keydown', (event) => {
+    const key = event.key;
+    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Enter' || key === ' ') {
+      event.preventDefault();
+      if (!dd.open) {
+        openMenu();
+      } else if (key === 'ArrowDown') {
+        setActive(dd.activeIndex + 1);
+      } else if (key === 'ArrowUp') {
+        setActive(dd.activeIndex - 1);
+      } else {
+        choose(dd.activeIndex);
+      }
+      return;
+    }
+    if (!dd.open) return;
+    if (key === 'Home') {
+      event.preventDefault();
+      setActive(0);
+    } else if (key === 'End') {
+      event.preventDefault();
+      setActive(dd.options.length - 1);
+    } else if (key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(false);
+    } else if (key === 'Tab') {
+      closeMenu(false);
+    } else if (key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const query = key.toLowerCase();
+      const start = dd.activeIndex >= 0 ? dd.activeIndex + 1 : 0;
+      for (let i = 0; i < dd.options.length; i += 1) {
+        const candidate = dd.options[(start + i) % dd.options.length];
+        if (!candidate.disabled && candidate.label.toLowerCase().startsWith(query)) {
+          event.preventDefault();
+          setActive((start + i) % dd.options.length);
+          break;
+        }
+      }
+    }
+  });
+
+  customDropdowns.set(baseId, dd);
+  syncValue();
+}
+
+function initCustomSelects() {
+  for (const id of ['onboard-project', 'composer-kind', 'new-room-project', 'edit-message-kind', 'idle-timeout']) {
+    enhanceSelect($(`#${id}`));
+  }
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      for (const dd of customDropdowns.values()) {
+        if (dd.open && !dd.wrapper.contains(event.target)) dd.close();
+      }
+    },
+    true
+  );
+  document.addEventListener(
+    'scroll',
+    (event) => {
+      const target = event.target;
+      if (target && target.closest && target.closest('.dropdown-menu')) return;
+      closeAllCustomDropdowns();
+    },
+    true
+  );
+  window.addEventListener('resize', () => closeAllCustomDropdowns());
+  document.addEventListener('close', () => closeAllCustomDropdowns(), true);
 }
 
 // --------------------------------------------------------------------------- small utilities
@@ -275,9 +591,15 @@ function agentOnline(agent) {
   if (typeof agent.online === 'boolean') return agent.online;
   const label = String(agent.status || '').trim().toLowerCase();
   const active = presenceInfo(agent.seen_at).cls === 'is-active';
-  if (label === 'online') return active;
+  if (label === 'online' || label === 'busy') return active;
   if (label === 'offline') return false;
   return agent.session_state === 'live';
+}
+
+function agentBusy(agent) {
+  if (!agent || !agentOnline(agent)) return false;
+  if (typeof agent.busy === 'boolean') return agent.busy;
+  return String(agent.status || '').trim().toLowerCase() === 'busy';
 }
 
 function reducedMotion() {
@@ -447,6 +769,9 @@ async function refreshState({ silent = false } = {}) {
 
 function applyState(data) {
   const previousRoomId = state.lastRenderedRoom;
+  if (state.voice && data.room && previousRoomId && data.room.id !== previousRoomId) {
+    cancelVoiceTyping();
+  }
   state.data = data;
 
   if (data.room && data.room.id) {
@@ -538,6 +863,7 @@ function populateProjectSelect(select, projects) {
   }
   const fallback = options.some((project) => project.id === 'default') ? 'default' : options[0].id;
   select.value = current && options.some((project) => project.id === current) ? current : fallback;
+  refreshCustomSelect(select);
 }
 
 function syncProjectSelects(projects) {
@@ -806,6 +1132,7 @@ function resetRenderSignatures() {
   state.messagesSig = '';
   state.pinsSig = '';
   state.agentsSig = '';
+  state.idleTimeoutSig = '';
   state.asksSig = '';
   state.claimsSig = '';
 }
@@ -839,7 +1166,9 @@ function render() {
   renderFilters(room);
   renderMessages(room);
   renderPins(room);
+  renderNotes(room);
   renderAgents(room);
+  syncIdleTimeout(room);
   renderAsks(room);
   renderClaims(room);
   syncComposer(room);
@@ -882,11 +1211,12 @@ function renderMetrics(room, data) {
   const stats = data.stats || {};
   const agents = (room.roster || []).filter((entry) => entry.author !== HUMAN);
   const online = agents.filter(agentOnline).length;
+  const busy = agents.filter(agentBusy).length;
   const agentCount = agents.length;
   $('#metric-agents').textContent = String(agentCount);
   $('#metric-agents-sub').textContent = agentCount
     ? online
-      ? `${online} online — ready for new messages`
+      ? `${online} online${busy ? `, ${busy} busy` : ''} — ready for new messages`
       : 'All offline — wake an agent to continue'
     : 'Waiting for the first agent';
 
@@ -1220,7 +1550,53 @@ function renderRefsRow(refs) {
   return refRow;
 }
 
+function statusInfo(msg) {
+  const body = String(msg.body || '').trim();
+  const match = body.match(/^([a-zA-Z-]+)\b\s*(.*)$/);
+  const key = match ? match[1].toLowerCase() : '';
+  const rest = match ? match[2].trim() : '';
+  if (key === 'online') return { cls: 'is-online', text: rest ? `is online — ${rest}` : 'is online' };
+  if (key === 'busy') return { cls: 'is-busy', text: rest ? `is busy — ${rest}` : 'is busy' };
+  if (key === 'offline') return { cls: 'is-offline', text: rest ? `went offline — ${rest}` : 'went offline' };
+  return { cls: 'is-neutral', text: body || 'updated status' };
+}
+
+function statusTimeLabel(iso) {
+  const date = parseDate(iso);
+  if (!date) return '';
+  const day = dayLabel(iso);
+  const clock = date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return day ? `${day} at ${clock}` : clock;
+}
+
+function renderStatusCard(msg) {
+  const info = statusInfo(msg);
+  const time = statusTimeLabel(msg.created_at);
+  const author = msg.author === HUMAN ? 'You' : msg.author;
+  return el(
+    'article',
+    {
+      class: `status-event ${info.cls}`,
+      dataset: { seq: String(msg.seq) },
+      'aria-label': `Status update: ${author} ${info.text}`,
+    },
+    el(
+      'span',
+      { class: 'status-event-icon', 'aria-hidden': 'true' },
+      el('span', { class: 'status-event-dot' })
+    ),
+    el(
+      'p',
+      { class: 'status-event-text' },
+      el('strong', { class: 'status-event-author' }, author),
+      ` ${info.text}`,
+      time ? el('span', { class: 'status-event-time', title: fullTime(msg.created_at) }, time) : null
+    )
+  );
+}
+
 function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false) {
+  if (msg.kind === 'status') return renderStatusCard(msg);
   const isHuman = msg.author === HUMAN;
   const card = el('article', {
     class: `message-card kind-${msg.kind}${isHuman ? ' is-human' : ''}${isRecent ? ' is-recent' : ''}${isUnread ? ' is-unread' : ''}${isUnresolved ? ' is-unresolved' : ''}${msg.pinned ? ' is-pinned' : ''}`,
@@ -1451,10 +1827,14 @@ function renderAgents(room) {
       agent.author,
       agent.status,
       agent.online,
+      agent.busy,
+      agent.state,
       agent.seen_at,
       agent.seq,
       agent.unread,
       agent.session_state,
+      agent.retire_requested,
+      agent.retire_requested_at,
     ]),
     asksByAgent,
     claimsByAgent,
@@ -1489,9 +1869,11 @@ function renderAgents(room) {
 
   for (const agent of agents) {
     const online = agentOnline(agent);
+    const busy = agentBusy(agent);
+    const retiring = Boolean(agent.retire_requested);
     const presence = {
-      cls: online ? 'is-online' : 'is-offline',
-      label: online ? 'Online' : 'Offline',
+      cls: busy ? 'is-busy' : online ? 'is-online' : 'is-offline',
+      label: busy ? 'Busy' : online ? 'Online' : 'Offline',
     };
     const asks = asksByAgent[agent.author] || 0;
     const claims = claimsByAgent[agent.author] || 0;
@@ -1535,10 +1917,13 @@ function renderAgents(room) {
         el('span', { class: 'meta-pill' }, `${claims} claim${claims === 1 ? '' : 's'}`)
       );
     }
+    if (retiring) {
+      meta.appendChild(el('span', { class: 'meta-pill is-retiring' }, 'retiring…'));
+    }
 
     const card = el(
       'div',
-      { class: `agent-card ${presence.cls}` },
+      { class: `agent-card ${presence.cls}${retiring ? ' is-retiring' : ''}` },
       el(
         'div',
         { class: 'agent-top' },
@@ -1557,12 +1942,29 @@ function renderAgents(room) {
             el('span', { class: 'presence-dot', 'aria-hidden': 'true' }),
             presence.label
           )
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'icon-btn icon-btn-sm agent-remove-btn',
+            'aria-label': `Remove ${agent.author} from Connected agents`,
+            title: `Remove ${agent.author} from Connected`,
+            onclick: (event) => openRemoveAgentDialog(agent.author, room.id, event.currentTarget),
+          },
+          icon('close')
         )
       ),
       el(
         'div',
         { class: 'agent-status', title: agent.status || '' },
-        online ? 'Online — ready for new messages.' : 'Offline — wake this agent to continue.'
+        retiring && (online || busy)
+          ? 'Retiring — asked to stop idling.'
+          : busy
+            ? 'Busy — working on a task.'
+            : online
+              ? 'Online — ready for new messages.'
+              : 'Offline — wake this agent to continue.'
       ),
       meta,
       el(
@@ -1595,10 +1997,103 @@ function renderAgents(room) {
           },
           icon('terminal'),
           el('span', {}, 'Prompt')
-        )
+        ),
+        online || busy
+          ? el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-ghost agent-retire-btn',
+                'aria-label': retiring ? `${agent.author} is retiring` : `Retire ${agent.author}`,
+                title: retiring
+                  ? 'Waiting for this agent to stop idling'
+                  : 'Ask this agent to stop idling now',
+                disabled: retiring ? true : null,
+                onclick: (event) => retireAgent(agent.author, room.id, event.currentTarget),
+              },
+              icon('stop'),
+              el('span', {}, retiring ? 'Retiring…' : 'Retire')
+            )
+          : null
       )
     );
     list.appendChild(card);
+  }
+}
+
+function idleTimeoutText(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value < 0) return '5 minutes';
+  if (value === 0) return 'Never';
+  if (value % 3600 === 0) return `${value / 3600} hour${value === 3600 ? '' : 's'}`;
+  if (value % 60 === 0) return `${value / 60} minute${value === 60 ? '' : 's'}`;
+  return `${value} second${value === 1 ? '' : 's'}`;
+}
+
+function syncIdleTimeout(room) {
+  const select = $('#idle-timeout');
+  if (!select || !room) return;
+  const raw = Number(room.idle_timeout_s);
+  const value = Number.isFinite(raw) && raw >= 0 ? raw : IDLE_TIMEOUT_DEFAULT;
+  const signature = `${room.id}:${value}`;
+  if (state.idleTimeoutSig === signature) return;
+  state.idleTimeoutSig = signature;
+  const exists = Array.from(select.options).some((option) => Number(option.value) === value);
+  if (!exists) {
+    select.appendChild(el('option', { value: String(value) }, idleTimeoutText(value)));
+  }
+  select.value = String(value);
+  refreshCustomSelect(select);
+}
+
+async function handleIdleTimeoutChange(event) {
+  const select = event.currentTarget;
+  const room = currentRoom();
+  if (!room || !select || state.savingIdleTimeout) return;
+  const value = Number(select.value);
+  if (!Number.isFinite(value) || value < 0) return;
+  state.savingIdleTimeout = true;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/idle`, {
+      method: 'POST',
+      body: { author: HUMAN, session: HUMAN_SESSION, idle_timeout_s: value },
+    });
+    showToast(
+      value === 0
+        ? `Idle timeout off for #${room.id} — agents wait until mail or Retire`
+        : `Idle timeout for #${room.id}: ${idleTimeoutText(value).toLowerCase()}`,
+      'success'
+    );
+    state.idleTimeoutSig = '';
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err.message || 'Could not update the idle timeout.', 'error');
+    state.idleTimeoutSig = '';
+    refreshState({ silent: true });
+  } finally {
+    state.savingIdleTimeout = false;
+  }
+}
+
+async function retireAgent(author, roomId, button) {
+  if (!author || author === HUMAN || state.retiringAgent) return;
+  const room = roomId || (currentRoom() && currentRoom().id);
+  if (!room) return;
+  state.retiringAgent = true;
+  setButtonBusy(button, true, 'Retiring…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room)}/agents/${encodeURIComponent(author)}/retire`, {
+      method: 'POST',
+      body: { author: HUMAN, session: HUMAN_SESSION },
+    });
+    showToast(`Asked @${author} to stop idling`, 'success');
+    state.agentsSig = '';
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err.message || 'Could not retire the agent.', 'error');
+  } finally {
+    state.retiringAgent = false;
+    setButtonBusy(button, false);
   }
 }
 
@@ -1843,7 +2338,7 @@ function renderMentionPopup(room) {
         },
         el('span', { class: `avatar avatar-sm ${avatarClass(author)}`, 'aria-hidden': 'true' }, avatarText(author)),
         el('span', { class: 'mention-name' }, `@${author}`),
-        el('span', { class: 'mention-role' }, entry.online ? 'online' : 'agent')
+        el('span', { class: 'mention-role' }, agentBusy(entry) ? 'busy' : entry.online ? 'online' : 'agent')
       )
     );
   });
@@ -1861,7 +2356,7 @@ function updateMentionPopup() {
   const items = (room.roster || [])
     .filter((entry) => entry.author !== HUMAN)
     .filter((entry) => !q.query || entry.author.toLowerCase().includes(q.query))
-    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.author.localeCompare(b.author));
+    .sort((a, b) => (agentOnline(b) ? 1 : 0) - (agentOnline(a) ? 1 : 0) || a.author.localeCompare(b.author));
   const key = `${q.start}:${q.query}`;
   if (state.mentionKey !== key) {
     state.mentionKey = key;
@@ -1932,6 +2427,7 @@ function syncComposer(room) {
     state.composerKind = 'ask';
     kind.value = 'ask';
   }
+  refreshCustomSelect(kind);
 
   const replyBar = $('#reply-bar');
   if (state.replyTo) {
@@ -2127,6 +2623,7 @@ async function handleComposerSubmit(event) {
       body: payload,
     });
     const seq = result && result.data && result.data.seq;
+    cancelVoiceTyping();
     bodyEl.value = '';
     clearAttachments();
     closeMentionPopup();
@@ -2143,6 +2640,161 @@ async function handleComposerSubmit(event) {
     setSending(false);
     const activeRoom = currentRoom();
     if (activeRoom) syncComposer(activeRoom);
+  }
+}
+
+// --------------------------------------------------------------------------- voice typing
+
+function voiceRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function voiceSupported() {
+  return typeof voiceRecognitionCtor() === 'function';
+}
+
+function setVoiceUi(listening) {
+  const btn = $('#composer-voice');
+  if (!btn) return;
+  btn.classList.toggle('is-listening', listening);
+  btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+  btn.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
+  btn.title = listening ? 'Stop voice typing' : 'Voice typing';
+  const wrap = $('#composer-input');
+  if (wrap) wrap.classList.toggle('is-dictating', listening);
+  const dots = $('#voice-dots');
+  if (dots) dots.hidden = !listening;
+}
+
+function joinVoiceText(base, finalText, interimText) {
+  const spoken = `${finalText || ''}${finalText && interimText ? ' ' : ''}${interimText || ''}`;
+  if (!spoken) return base || '';
+  const sep = base && !/\s$/.test(base) ? ' ' : '';
+  return `${base || ''}${sep}${spoken}`;
+}
+
+function updateVoiceText() {
+  const input = $('#composer-body');
+  if (!input) return;
+  const value = joinVoiceText(state.voiceBase, state.voiceFinalParts.join(' '), state.voiceInterim);
+  if (input.value !== value) input.value = value;
+  const room = currentRoom();
+  if (room) syncComposer(room);
+}
+
+function voiceErrorMessage(code) {
+  if (code === 'not-allowed' || code === 'service-not-allowed') {
+    return 'Microphone access was denied. Allow the microphone in your browser and try again.';
+  }
+  if (code === 'no-speech') return 'No speech detected. Try voice typing again.';
+  if (code === 'audio-capture') return 'No microphone was found.';
+  if (code === 'network') return 'Voice typing needs a network connection in this browser.';
+  return `Voice typing stopped (${code || 'error'}).`;
+}
+
+function finalizeVoiceTyping() {
+  const input = $('#composer-body');
+  const finalText = state.voiceFinalParts.join(' ');
+  const hadText = Boolean(finalText || state.voiceInterim);
+  state.voice = null;
+  state.voiceListening = false;
+  if (input) {
+    const value = joinVoiceText(state.voiceBase, finalText, '');
+    if (input.value !== value) input.value = value;
+    if (hadText) {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+    }
+  }
+  state.voiceBase = '';
+  state.voiceFinalParts = [];
+  state.voiceInterim = '';
+  setVoiceUi(false);
+}
+
+function cancelVoiceTyping() {
+  const recognition = state.voice;
+  state.voice = null;
+  state.voiceListening = false;
+  state.voiceBase = '';
+  state.voiceFinalParts = [];
+  state.voiceInterim = '';
+  if (recognition) {
+    try {
+      recognition.abort();
+    } catch (err) {
+      /* already stopped */
+    }
+  }
+  setVoiceUi(false);
+}
+
+function startVoiceTyping() {
+  const Ctor = voiceRecognitionCtor();
+  const input = $('#composer-body');
+  if (!Ctor || !input) {
+    showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
+    return;
+  }
+  if (state.voice) {
+    try {
+      state.voice.stop();
+    } catch (err) {
+      /* already stopped */
+    }
+    return;
+  }
+  const recognition = new Ctor();
+  recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.maxAlternatives = 1;
+  state.voice = recognition;
+  state.voiceBase = input.value;
+  state.voiceFinalParts = [];
+  state.voiceInterim = '';
+  recognition.onstart = () => {
+    if (state.voice !== recognition) return;
+    state.voiceListening = true;
+    setVoiceUi(true);
+    input.focus();
+  };
+  recognition.onresult = (event) => {
+    if (state.voice !== recognition) return;
+    let interim = '';
+    const results = (event && event.results) || [];
+    for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
+      const result = results[i];
+      const text = result && result[0] ? result[0].transcript || '' : '';
+      if (!text.trim()) continue;
+      if (result.isFinal) state.voiceFinalParts.push(text.trim());
+      else interim += `${text.trim()} `;
+    }
+    state.voiceInterim = interim.trim();
+    updateVoiceText();
+  };
+  recognition.onerror = (event) => {
+    if (state.voice !== recognition) return;
+    const code = (event && event.error) || '';
+    if (code === 'aborted') return;
+    showToast(voiceErrorMessage(code), 'error');
+  };
+  recognition.onend = () => {
+    if (state.voice !== recognition) return;
+    finalizeVoiceTyping();
+  };
+  try {
+    recognition.start();
+    state.voiceListening = true;
+    setVoiceUi(true);
+  } catch (err) {
+    state.voice = null;
+    state.voiceListening = false;
+    state.voiceBase = '';
+    state.voiceFinalParts = [];
+    state.voiceInterim = '';
+    setVoiceUi(false);
+    showToast('Could not start voice typing.', 'error');
   }
 }
 
@@ -2331,10 +2983,144 @@ function jumpToPinned(seq) {
   scrollToMessage(seq);
 }
 
+// --------------------------------------------------------------------------- private notes
+
+function renderNotes(room) {
+  const has = Boolean(room && room.has_note);
+  const btn = $('#notes-open-btn');
+  const dot = $('#notes-dot');
+  if (btn) {
+    btn.classList.toggle('has-note', has);
+    btn.title = has ? 'Private notes (saved)' : 'Private notes';
+    btn.setAttribute('aria-label', has ? 'Open private notes (saved)' : 'Open private notes');
+  }
+  if (dot) dot.hidden = !has;
+  const subtitle = $('#notes-subtitle');
+  if (subtitle && room) {
+    subtitle.textContent = `A private notepad for #${room.id}. Agents cannot see it.`;
+  }
+}
+
+function setNoteStatus(text) {
+  const status = $('#note-status');
+  if (status) status.textContent = text || '';
+}
+
+async function loadNote(roomId) {
+  const response = await api(
+    `/api/rooms/${encodeURIComponent(roomId)}/note?session=${encodeURIComponent(HUMAN_SESSION)}`
+  );
+  return (response && response.data && response.data.body) || '';
+}
+
+async function openNotesDialog(opener) {
+  const dialog = $('#notes-dialog');
+  const room = currentRoom();
+  if (!dialog || !room) return;
+  state.notesOpener = opener || document.activeElement;
+  state.noteRoom = room.id;
+  state.noteDirty = false;
+  const input = $('#note-text');
+  const saveBtn = $('#note-save-btn');
+  if (!input) return;
+  input.value = '';
+  input.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
+  setNoteStatus('Loading…');
+  if (!dialog.open) dialog.showModal();
+  try {
+    const body = await loadNote(room.id);
+    if (state.noteRoom !== room.id) return;
+    input.value = body;
+    state.noteDirty = false;
+    setNoteStatus(body ? 'Saved' : '');
+  } catch (err) {
+    if (state.noteRoom === room.id) setNoteStatus('Could not load');
+    showToast(err.message || 'Could not load the note.', 'error');
+  } finally {
+    if (state.noteRoom === room.id) {
+      input.disabled = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+    if (dialog.open) window.setTimeout(() => input.focus(), 0);
+  }
+}
+
+function queueNoteSave(delay = 800) {
+  if (state.noteTimer) window.clearTimeout(state.noteTimer);
+  state.noteTimer = window.setTimeout(async () => {
+    state.noteTimer = null;
+    if (state.noteSaving) {
+      queueNoteSave(300);
+      return;
+    }
+    if (state.noteDirty) await saveNote({ silent: true });
+  }, delay);
+}
+
+async function saveNote({ silent = false } = {}) {
+  if (state.noteSaving && state.notePromise) return state.notePromise;
+  const roomId = state.noteRoom;
+  const input = $('#note-text');
+  if (!roomId || !input) return false;
+  const body = input.value;
+  const saveBtn = $('#note-save-btn');
+  state.noteSaving = true;
+  if (saveBtn) saveBtn.disabled = true;
+  setNoteStatus('Saving…');
+  const run = (async () => {
+    try {
+      const response = await api(`/api/rooms/${encodeURIComponent(roomId)}/note`, {
+        method: 'POST',
+        body: { author: HUMAN, session: HUMAN_SESSION, body },
+      });
+      const saved = (response && response.data && response.data.body) || '';
+      const has = Boolean(saved.trim());
+      const room = currentRoom();
+      if (room && room.id === roomId) {
+        room.has_note = has;
+        renderNotes(room);
+      }
+      if (input.value === body) {
+        state.noteDirty = false;
+        setNoteStatus(has ? 'Saved' : 'Cleared');
+        if (!silent) showToast(has ? 'Private note saved' : 'Private note cleared', 'success');
+      }
+      return true;
+    } catch (err) {
+      setNoteStatus('Not saved');
+      showToast(err.message || 'Could not save the note.', 'error');
+      return false;
+    } finally {
+      state.noteSaving = false;
+      state.notePromise = null;
+      if (saveBtn) saveBtn.disabled = false;
+      if (state.noteDirty && !state.noteTimer) queueNoteSave(400);
+    }
+  })();
+  state.notePromise = run;
+  return run;
+}
+
+async function closeNotesDialog() {
+  const dialog = $('#notes-dialog');
+  if (!dialog || !dialog.open) return;
+  if (state.noteTimer) {
+    window.clearTimeout(state.noteTimer);
+    state.noteTimer = null;
+  }
+  while (state.noteDirty || state.noteSaving) {
+    const ok = await saveNote({ silent: true });
+    if (!ok) return;
+  }
+  if (dialog.open) dialog.close();
+}
+
 // --------------------------------------------------------------------------- message edit/delete + room directive
 
 function openEditMessageDialog(msg) {
   if (!msg || msg.author !== HUMAN) return;
+  closeAllCustomDropdowns();
   const dialog = $('#edit-message-dialog');
   const room = currentRoom();
   state.editMessageSeq = msg.seq;
@@ -2343,6 +3129,7 @@ function openEditMessageDialog(msg) {
   state.savingEditMessage = false;
   $('#edit-message-title').textContent = `Edit message #${msg.seq} in #${state.editMessageRoom}`;
   $('#edit-message-kind').value = msg.kind || 'note';
+  refreshCustomSelect($('#edit-message-kind'));
   $('#edit-message-body').value = msg.body || '';
   const error = $('#edit-message-error');
   error.hidden = true;
@@ -2455,6 +3242,60 @@ async function confirmDeleteMessage() {
     errorEl.hidden = false;
   } finally {
     state.deletingMessage = false;
+    setButtonBusy(button, false);
+  }
+}
+
+function openRemoveAgentDialog(author, roomId, opener) {
+  if (!author || author === HUMAN) return;
+  const room = currentRoom();
+  const dialog = $('#remove-agent-dialog');
+  if (!dialog) return;
+  state.removeAgentAuthor = author;
+  state.removeAgentRoom = roomId || (room && room.id) || '';
+  state.removeAgentOpener = opener || document.activeElement;
+  state.removingAgent = false;
+  $('#remove-agent-name').textContent = `@${author}`;
+  $('#remove-agent-room').textContent = `#${state.removeAgentRoom}`;
+  const error = $('#remove-agent-error');
+  error.hidden = true;
+  error.textContent = '';
+  const button = $('#remove-agent-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Remove agent';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#remove-agent-cancel').focus(), 0);
+}
+
+function closeRemoveAgentDialog() {
+  const dialog = $('#remove-agent-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+async function confirmRemoveAgent() {
+  if (state.removingAgent || !state.removeAgentAuthor) return;
+  const room = state.removeAgentRoom || (currentRoom() && currentRoom().id);
+  const author = state.removeAgentAuthor;
+  const errorEl = $('#remove-agent-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#remove-agent-confirm');
+  state.removingAgent = true;
+  setButtonBusy(button, true, 'Removing…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room)}/agents/${encodeURIComponent(author)}`, {
+      method: 'DELETE',
+      body: { author: HUMAN, session: HUMAN_SESSION },
+    });
+    closeRemoveAgentDialog();
+    showToast(`@${author} removed from Connected`, 'success');
+    state.agentsSig = '';
+    await refreshState({ silent: true });
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not remove the agent.';
+    errorEl.hidden = false;
+  } finally {
+    state.removingAgent = false;
     setButtonBusy(button, false);
   }
 }
@@ -2602,18 +3443,19 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     `2. Before editing shared files, call board_claim(room="${room}", author="${author}", paths=[...], reason="..."). Call board_release when done.`,
     `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
     '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Address one agent with to="<author>".',
-    '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish.',
-    '6. Status is either "online" or "offline". There is no separate busy state: post kind="status" body="online" when you start work and stay online while you work or wait. Online agents can receive new messages; offline agents are dead until the user wakes them.',
-    '7. Before you post body="offline", always check the board/inbox one last time, then idle for a reasonable time (at least 5 minutes; the idle script below does this by default) so the human can reply. Only then go offline.',
+    '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
+    '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
+    '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
     '8. Idling action (agents without hooks): when your turn work is done, run this command to stay online and wait for new messages:',
     `   ${idle}`,
-    '   It posts status online, keeps your author alive, blocks until new mail arrives or 5 minutes pass, prints new mail, and exits. With no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
+    '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
     '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
     '',
     'CLI fallback:',
     `  "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "..."`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind note --body "screenshot" --attach ./shot.png`,
+    `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind status --body "busy"`,
     `  "${meta.python}" "${meta.client}" post ${room} --as ${author} --kind status --body "online"`,
     `  ${idle}`,
     '',
@@ -2654,18 +3496,19 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
     '- Post short findings, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
-    '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish.',
-    '- Status is either "online" or "offline". There is no separate busy state: post kind=status body="online" while you work or wait. Online agents can receive new messages; offline agents are dead until the user wakes them.',
-    '- Before you post body="offline", always check the board/inbox one last time, then idle for a reasonable time (at least 5 minutes; the idle script below does this by default) so the human can reply. Only then go offline.',
+    '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
+    '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
+    '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
     '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
     '',
     'Idling action (agents without hooks):',
     'When your turn work is done, run this command from the terminal:',
     `   ${idle}`,
-    'It posts status online, keeps your author alive, blocks until a new message arrives or 5 minutes pass, prints new messages, and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
+    'It posts status online, keeps your author alive, and blocks until a new message arrives, the human\'s idle timeout expires, or the human retires you. It prints new messages and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
     '',
     'CLI quick reference:',
     `   "${py}" "${cli}" claim ${room} --as ${author} <path> --reason "why"`,
+    `   "${py}" "${cli}" post ${room} --as ${author} --kind status --body "busy"`,
     `   "${py}" "${cli}" post ${room} --as ${author} --kind status --body "online"`,
     `   ${idle}`,
     `   "${py}" "${cli}" post ${room} --as ${author} --kind note --body "finding"`,
@@ -2710,7 +3553,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = 'defaul
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. Status is online while you work or wait; there is no separate busy state. Before you go offline, check board_inbox and idle for a few minutes so the human can reply, then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -2735,11 +3578,16 @@ function buildApiReference(author, room, meta, instructions = '') {
     '# Post a note (or kind=ask / answer / artifact / decision / status)',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"hello from the agent"}'`,
     '',
-    '# Status is online or offline (no separate busy state). Post online while working or waiting.',
+    '# While you work, re-check the inbox between steps in case the human or another agent sends a correction or question.',
+    '',
+    '# Status is "busy" while working on a task, "online" while waiting for mail, "offline" when stopped.',
+    '# Post busy when you start active work:',
+    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"busy"}'`,
+    '# Post online when you are waiting for new messages (idle.py does this while it waits):',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
     '',
-    '# Before going offline: check the inbox, then idle for a reasonable time (5 minutes by default).',
-    '# Idling action (agents without hooks): stay online and block until new mail arrives or 5 minutes pass.',
+    '# Before going offline: check the inbox, then run the idle script. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card.',
+    '# Idling action (agents without hooks): stay online and block until new mail arrives, the idle timeout ends, or the human retires you.',
     '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
     idle,
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
@@ -2840,6 +3688,7 @@ function copyAgentPromptForRoom(roomId) {
 // --------------------------------------------------------------------------- dialogs
 
 function openRoomDialog(projectId) {
+  closeAllCustomDropdowns();
   const requested = typeof projectId === 'string' ? projectId : '';
   const opener = document.activeElement;
   const inSidebar = opener && opener.closest && opener.closest('#sidebar');
@@ -2859,6 +3708,7 @@ function openRoomDialog(projectId) {
   if (select && Array.from(select.options).some((option) => option.value === preferred)) {
     select.value = preferred;
   }
+  refreshCustomSelect(select);
   const title = $('#new-room-title');
   if (title) {
     const chosen = projects.find((project) => project.id === preferred);
@@ -2987,6 +3837,7 @@ async function handleProjectSubmit(event) {
       const select = $(id);
       if (select && Array.from(select.options).some((option) => option.value === projectId)) {
         select.value = projectId;
+        refreshCustomSelect(select);
       }
     }
     showToast(`Project ${created.name || name} is ready`, 'success');
@@ -3552,6 +4403,28 @@ function bindEvents() {
     state.deleteMessageRoom = '';
   });
 
+  const removeAgentDialog = $('#remove-agent-dialog');
+  $('#remove-agent-close').addEventListener('click', closeRemoveAgentDialog);
+  $('#remove-agent-cancel').addEventListener('click', closeRemoveAgentDialog);
+  $('#remove-agent-confirm').addEventListener('click', confirmRemoveAgent);
+  removeAgentDialog.addEventListener('cancel', (event) => {
+    if (state.removingAgent) event.preventDefault();
+  });
+  removeAgentDialog.addEventListener('click', (event) => {
+    if (event.target === removeAgentDialog && !state.removingAgent) closeRemoveAgentDialog();
+  });
+  removeAgentDialog.addEventListener('close', () => {
+    if (state.removeAgentOpener && document.contains(state.removeAgentOpener)) {
+      state.removeAgentOpener.focus();
+    }
+    state.removeAgentOpener = null;
+    state.removeAgentAuthor = '';
+    state.removeAgentRoom = '';
+  });
+
+  const idleTimeoutSelect = $('#idle-timeout');
+  if (idleTimeoutSelect) idleTimeoutSelect.addEventListener('change', handleIdleTimeoutChange);
+
   // connect dialog
   $('#rail-connect-btn').addEventListener('click', (event) =>
     openConnectDialog({ room: state.selectedRoom, tab: 'agent', opener: event.currentTarget })
@@ -3612,6 +4485,40 @@ function bindEvents() {
     state.pinsOpener = null;
   });
 
+  // private notes
+  const notesDialog = $('#notes-dialog');
+  $('#notes-open-btn').addEventListener('click', (event) => openNotesDialog(event.currentTarget));
+  $('#notes-close').addEventListener('click', () => closeNotesDialog());
+  $('#note-save-btn').addEventListener('click', () => {
+    if (state.noteTimer) {
+      window.clearTimeout(state.noteTimer);
+      state.noteTimer = null;
+    }
+    saveNote();
+  });
+  $('#note-text').addEventListener('input', () => {
+    state.noteDirty = true;
+    setNoteStatus('Unsaved changes');
+    queueNoteSave();
+  });
+  notesDialog.addEventListener('click', (event) => {
+    if (event.target === notesDialog) closeNotesDialog();
+  });
+  notesDialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    closeNotesDialog();
+  });
+  notesDialog.addEventListener('close', () => {
+    if (state.noteTimer) {
+      window.clearTimeout(state.noteTimer);
+      state.noteTimer = null;
+    }
+    state.noteRoom = '';
+    state.noteDirty = false;
+    if (state.notesOpener && document.contains(state.notesOpener)) state.notesOpener.focus();
+    state.notesOpener = null;
+  });
+
   // feed search + filters
   $('#mark-read-btn').addEventListener('click', markRoomRead);
   $('#feed-search').addEventListener('input', (event) => {
@@ -3626,6 +4533,13 @@ function bindEvents() {
 
   // composer
   $('#composer').addEventListener('submit', handleComposerSubmit);
+  const voiceBtn = $('#composer-voice');
+  if (voiceBtn && voiceSupported()) {
+    voiceBtn.hidden = false;
+    const voiceWrap = $('#composer-input');
+    if (voiceWrap) voiceWrap.classList.add('has-voice');
+    voiceBtn.addEventListener('click', startVoiceTyping);
+  }
   $('#composer-body').addEventListener('input', () => {
     if (!$('#composer-error').hidden) clearComposerError();
     updateMentionPopup();
@@ -3705,12 +4619,311 @@ function bindEvents() {
   });
 }
 
+// --------------------------------------------------------------------------- background code highlight
+
+function initCodeFx() {
+  if (!document.body || document.querySelector('.code-fx') || !window.requestAnimationFrame) return;
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  const SRC = [
+    "import { board } from 'agent-board'",
+    "const room = await board.join('agent-board')",
+    "",
+    "// post a finding before you answer",
+    "await board.post({ kind: 'note', body })",
+    "",
+    "// claim files before editing them",
+    "const lease = await board.claim(['webui/app.js'])",
+    "",
+    "const inbox = await board.inbox({ limit: 50 })",
+    "if (openAsks.length) await board.answer(ask.seq)",
+    "",
+    "for (const msg of room.messages) {",
+    "  if (msg.kind === 'ask' && !msg.answered) queue.push(msg)",
+    "}",
+    "",
+    "await idle({ room })",
+    "await board.release({ paths: lease })",
+    "",
+    "const ready = roster.filter(a => a.state === 'online')",
+    "export const session = await board.join(room)",
+    "",
+    "0x42 0x4f :: board -> live",
+    "",
+  ];
+  const NOISE = '01<>{}[]()/\\|=+-*_;:.$#&%!?~^abcdefxyz0123456789ABCDEF';
+  const FONT = 13;
+  const ROW = 18;
+  const BLOCK = 64;
+  const RADIUS = 125;
+  const IDLE_MS = 2500;
+  const FADE_MS = 450;
+  const RING = 512;
+
+  const canvas = document.createElement('canvas');
+  canvas.className = 'code-fx';
+  canvas.setAttribute('aria-hidden', 'true');
+  document.body.prepend(canvas);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    canvas.remove();
+    return;
+  }
+
+  let W = 0;
+  let H = 0;
+  let cw = 9;
+  let cols = 0;
+  let rows = 0;
+  let lit = new Float32Array(0);
+  let litAt = new Float64Array(0);
+  let flick = new Uint8Array(0);
+  let noise = new Uint8Array(0);
+  const owner = new Int32Array(RING).fill(-1);
+  let paletteTheme = '';
+  let palette = { bright: '#d7ff75', dim: '#a6d83e' };
+
+  function refreshPalette() {
+    const theme = document.documentElement.dataset.theme || 'dark';
+    if (theme === paletteTheme) return;
+    paletteTheme = theme;
+    const style = getComputedStyle(document.documentElement);
+    const read = (name, fallback) => (style.getPropertyValue(name) || '').trim() || fallback;
+    if (theme === 'light') {
+      const ink = read('--accent-text', '#3a6400');
+      palette = { bright: ink, dim: ink };
+    } else {
+      palette = {
+        bright: read('--accent-strong', '#d7ff75'),
+        dim: read('--accent', '#c6ff4a'),
+      };
+    }
+  }
+
+  function layout() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.font = `400 ${FONT}px "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace`;
+    ctx.textBaseline = 'top';
+    cw = Math.ceil(ctx.measureText('0').width) + 1;
+    cols = Math.ceil(W / cw);
+    rows = Math.ceil(H / ROW) + 1;
+    lit = new Float32Array(cols * RING);
+    litAt = new Float64Array(cols * RING);
+    flick = new Uint8Array(cols * RING);
+    noise = new Uint8Array(cols * RING);
+    owner.fill(-1);
+  }
+
+  function codeAt(column, row) {
+    const line = SRC[(row + Math.floor(column / BLOCK) * 11) % SRC.length];
+    const x = (column % BLOCK) - 3;
+    return x >= 0 && x < line.length ? line[x] : ' ';
+  }
+
+  function heatOf(index, nowMs) {
+    const heat = lit[index];
+    return heat ? heat * Math.exp(-(nowMs - litAt[index]) / FADE_MS) : 0;
+  }
+
+  function slotFor(row) {
+    const slot = row % RING;
+    if (owner[slot] !== row) {
+      owner[slot] = row;
+      lit.fill(0, slot * cols, (slot + 1) * cols);
+      flick.fill(0, slot * cols, (slot + 1) * cols);
+    }
+    return slot;
+  }
+
+  function brush(x, y, radius, power, nowMs) {
+    const centerCol = Math.floor(x / cw);
+    const centerRow = Math.floor(y / ROW);
+    const reachCols = Math.ceil(radius / cw);
+    const reachRows = Math.ceil(radius / ROW);
+    for (let r = Math.max(0, centerRow - reachRows); r <= centerRow + reachRows; r += 1) {
+      let slot = -1;
+      for (
+        let c = Math.max(0, centerCol - reachCols), last = Math.min(cols - 1, centerCol + reachCols);
+        c <= last;
+        c += 1
+      ) {
+        const dx = (c + 0.5) * cw - x;
+        const dy = (r + 0.5) * ROW - y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist >= radius) continue;
+        if (slot < 0) slot = slotFor(r);
+        const falloff = 1 - dist / radius;
+        const heat = falloff * falloff * power;
+        const index = slot * cols + c;
+        const current = heatOf(index, nowMs);
+        if (current < 0.1 && heat >= 0.3) {
+          flick[index] = 4 + ((Math.random() * 5) | 0);
+          noise[index] = (Math.random() * NOISE.length) | 0;
+        }
+        if (heat > current) {
+          lit[index] = heat;
+          litAt[index] = nowMs;
+        }
+      }
+    }
+  }
+
+  function stroke(x0, y0, x1, y1, radius, power, nowMs) {
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    if (dist > 1200) {
+      brush(x1, y1, radius, power, nowMs);
+      return;
+    }
+    const steps = Math.max(1, Math.ceil(dist / (radius / 3)));
+    for (let step = 1; step <= steps; step += 1) {
+      brush(x0 + ((x1 - x0) * step) / steps, y0 + ((y1 - y0) * step) / steps, radius, power, nowMs);
+    }
+  }
+
+  let mouseX = 0;
+  let mouseY = 0;
+  let over = false;
+  let lastX = 0;
+  let lastY = 0;
+  let hasLast = false;
+  let lastMove = -1e9;
+  let skip = false;
+  const bursts = [];
+  const now = () => performance.now();
+
+  function frame(nowMs) {
+    const wander = nowMs - lastMove > IDLE_MS;
+    if (wander && (skip = !skip)) {
+      window.requestAnimationFrame(frame);
+      return;
+    }
+    refreshPalette();
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+
+    if (!wander) {
+      const pageY = mouseY + scrollY;
+      if (hasLast) stroke(lastX, lastY, mouseX, pageY, RADIUS, 1, nowMs);
+      else brush(mouseX, pageY, RADIUS, 1, nowMs);
+      lastX = mouseX;
+      lastY = pageY;
+      hasLast = true;
+    } else {
+      hasLast = false;
+      const t = nowMs / 1000;
+      const driftX = W * (0.5 + 0.4 * Math.sin(t * 0.21));
+      const driftY = H * (0.48 + 0.34 * Math.sin(t * 0.29 + 1.3));
+      brush(driftX, scrollY + driftY, RADIUS * 1.1, 0.5, nowMs);
+    }
+    while (bursts.length) {
+      const point = bursts.pop();
+      brush(point[0], point[1] + scrollY, RADIUS * 1.7, 1, nowMs);
+    }
+
+    ctx.clearRect(0, 0, W, H);
+
+    const firstRow = Math.floor(scrollY / ROW);
+    const shift = firstRow * ROW - scrollY;
+    for (let r = 0; r < rows; r += 1) {
+      const row = firstRow + r;
+      const slot = row % RING;
+      if (row < 0 || owner[slot] !== row) continue;
+      const y = r * ROW + shift + 2;
+      for (let c = 0; c < cols; c += 1) {
+        const index = slot * cols + c;
+        const heat = heatOf(index, nowMs);
+        if (heat < 0.02) {
+          if (lit[index]) lit[index] = 0;
+          continue;
+        }
+        let ch;
+        const scrambling = flick[index] > 0;
+        if (scrambling) {
+          if ((flick[index] -= 1) % 4 === 0) noise[index] = (Math.random() * NOISE.length) | 0;
+          ch = NOISE[noise[index]];
+        } else {
+          ch = codeAt(c, row);
+        }
+        if (ch === ' ') continue;
+        ctx.globalAlpha = Math.min(1, heat * 1.25) * (scrambling ? 0.75 : 1);
+        ctx.fillStyle = heat > 0.72 ? palette.bright : palette.dim;
+        ctx.fillText(ch, c * cw, y);
+      }
+    }
+    ctx.globalAlpha = 1;
+    window.requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'touch') return;
+    if (now() - lastMove > 200) hasLast = false;
+    mouseX = event.clientX;
+    mouseY = event.clientY;
+    over = true;
+    lastMove = now();
+  }, { passive: true });
+  window.addEventListener('scroll', () => {
+    if (over) lastMove = now();
+  }, { passive: true });
+  window.addEventListener('pointerdown', (event) => {
+    bursts.push([event.clientX, event.clientY]);
+    if (event.pointerType !== 'touch') {
+      mouseX = event.clientX;
+      mouseY = event.clientY;
+      over = true;
+      lastMove = now();
+    }
+  }, { passive: true });
+  document.documentElement.addEventListener('mouseleave', () => {
+    over = false;
+    hasLast = false;
+    lastMove = -1e9;
+  });
+  window.addEventListener('touchstart', (event) => {
+    const touch = event.touches[0];
+    if (touch) {
+      hasLast = false;
+      mouseX = touch.clientX;
+      mouseY = touch.clientY;
+      over = true;
+      lastMove = now();
+    }
+  }, { passive: true });
+  window.addEventListener('touchmove', (event) => {
+    const touch = event.touches[0];
+    if (touch) {
+      mouseX = touch.clientX;
+      mouseY = touch.clientY;
+      lastMove = now();
+    }
+  }, { passive: true });
+  window.addEventListener('touchend', () => {
+    over = false;
+    lastMove = now() - IDLE_MS + 700;
+  }, { passive: true });
+
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(layout, 150);
+  });
+  layout();
+  refreshPalette();
+  window.requestAnimationFrame(frame);
+}
+
 // --------------------------------------------------------------------------- boot
 
 function init() {
   state.collapsedProjects = loadCollapsedProjects();
   applyTheme(state.theme);
   setConnectTab('agent', false);
+  initCustomSelects();
+  initCodeFx();
   bindEvents();
   updateOnboardPreview();
   refreshState({ silent: false });

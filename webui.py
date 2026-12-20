@@ -374,6 +374,53 @@ class BoardHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _remove_agent(self, raw_room: str, raw_author: str) -> dict:
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+            author = board._normalise_author(raw_author)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        if author == HUMAN_AUTHOR:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "the human cannot be removed from Connected agents",
+            )
+
+        def work(con):
+            row = con.execute("SELECT id FROM rooms WHERE id = ?", (room,)).fetchone()
+            if row is None:
+                raise board.BoardError(f"room {room} does not exist")
+            in_messages = con.execute(
+                "SELECT 1 FROM messages WHERE room = ? AND author = ? LIMIT 1",
+                (room, author),
+            ).fetchone()
+            in_members = con.execute(
+                "SELECT 1 FROM members WHERE room = ? AND author = ?",
+                (room, author),
+            ).fetchone()
+            if in_messages is None and in_members is None:
+                raise board.BoardError(f"{author} is not in {room} connected agents")
+            con.execute("DELETE FROM members WHERE room = ? AND author = ?", (room, author))
+            con.execute(
+                "INSERT INTO room_removed_agents (room, author, removed_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(room, author) DO UPDATE SET removed_at = excluded.removed_at",
+                (room, author, board._now_iso()),
+            )
+            return {"room": room, "author": author}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                or message.endswith(" connected agents")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
     def _delete_room(self, raw_room: str) -> dict:
         board = self.board
         try:
@@ -395,6 +442,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 # claims are project-wide leases now; deleting one room keeps them
                 "claims": 0,
             }
+            con.execute("DELETE FROM room_notes WHERE room = ?", (room,))
+            con.execute("DELETE FROM room_removed_agents WHERE room = ?", (room,))
             con.execute("DELETE FROM members WHERE room = ?", (room,))
             con.execute("DELETE FROM messages WHERE room = ?", (room,))
             con.execute("DELETE FROM rooms WHERE id = ?", (room,))
@@ -447,6 +496,14 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "SELECT COUNT(*) FROM claims WHERE project = ?", (project,)
                 ).fetchone()[0],
             }
+            con.execute(
+                "DELETE FROM room_notes WHERE room IN (SELECT id FROM rooms WHERE project = ?)",
+                (project,),
+            )
+            con.execute(
+                "DELETE FROM room_removed_agents WHERE room IN (SELECT id FROM rooms WHERE project = ?)",
+                (project,),
+            )
             con.execute(
                 "DELETE FROM messages WHERE room IN (SELECT id FROM rooms WHERE project = ?)",
                 (project,),
@@ -619,10 +676,75 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._tool("board_pin_message", args))
             return
 
+        if len(parts) == 5 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "agents":
+            if method != "DELETE":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            data = self._remove_agent(parts[2], parts[4])
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "text": f"removed {data['author']} from {data['room']} connected agents",
+                    "data": data,
+                },
+            )
+            return
+
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "agents"
+            and parts[5] == "retire"
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            args = {
+                "room": parts[2],
+                "agent": parts[4],
+                "author": body.get("author") or HUMAN_AUTHOR,
+            }
+            if body.get("session") is not None:
+                args["session"] = body["session"]
+            self._send_json(HTTPStatus.OK, self._tool("board_retire_agent", args))
+            return
+
         if len(parts) != 4 or parts[0] != "api" or parts[1] != "rooms":
             raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
 
         room, action = parts[2], parts[3]
+
+        if action == "note":
+            if method == "GET":
+                args = {"room": room, "author": HUMAN_AUTHOR}
+                session = _first(qs, "session")
+                if session:
+                    args["session"] = session
+                self._send_json(HTTPStatus.OK, self._tool("board_get_note", args))
+                return
+            if method == "POST":
+                body = self._read_json()
+                args = {"room": room, "author": body.get("author") or HUMAN_AUTHOR}
+                if "body" in body:
+                    args["body"] = body["body"]
+                if body.get("session") is not None:
+                    args["session"] = body["session"]
+                self._send_json(HTTPStatus.OK, self._tool("board_set_note", args))
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if action == "idle":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            args = {"room": room, "author": body.get("author") or HUMAN_AUTHOR}
+            if "idle_timeout_s" in body:
+                args["idle_timeout_s"] = body["idle_timeout_s"]
+            if body.get("session") is not None:
+                args["session"] = body["session"]
+            self._send_json(HTTPStatus.OK, self._tool("board_set_idle_timeout", args))
+            return
 
         if action == "upload":
             if method != "POST":
@@ -731,7 +853,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             ]
             room_rows = con.execute(
                 """
-                SELECT r.id, r.project, r.created_at, r.purpose,
+                SELECT r.id, r.project, r.created_at, r.purpose, r.idle_timeout_s,
                        COUNT(m.seq) AS messages,
                        COALESCE(MAX(m.seq), 0) AS last_seq,
                        MAX(m.created_at) AS last_activity,
@@ -883,6 +1005,19 @@ class BoardHandler(BaseHTTPRequestHandler):
             unread_count,
         ) = board._read(read) or ([], [], None, None, [], [], 0, {}, [], 0, 0)
 
+        note_exists = (
+            bool(
+                board._read(
+                    lambda con: con.execute(
+                        "SELECT 1 FROM room_notes WHERE room = ?", (selected,)
+                    ).fetchone()
+                    is not None
+                )
+            )
+            if selected
+            else False
+        )
+
         port = self.server.server_address[1]
         state = {
             "ok": True,
@@ -905,6 +1040,11 @@ class BoardHandler(BaseHTTPRequestHandler):
                 "id": selected,
                 "project": room_row["project"],
                 "purpose": room_row["purpose"],
+                "idle_timeout_s": (
+                    board.IDLE_TIMEOUT_DEFAULT
+                    if room_row.get("idle_timeout_s") is None
+                    else int(room_row["idle_timeout_s"])
+                ),
                 "created_at": room_row["created_at"],
                 "last_activity": room_row["last_activity"],
                 "last_seq": room_row["last_seq"],
@@ -913,6 +1053,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 "unread": unread_count,
                 "messages": [board._message_payload(row) for row in message_rows],
                 "pins": [board._message_payload(row) for row in pin_rows],
+                "has_note": note_exists,
                 "kind_counts": kind_counts,
                 "roster": roster,
                 "claims": [board._claim_payload(row) for row in claims],

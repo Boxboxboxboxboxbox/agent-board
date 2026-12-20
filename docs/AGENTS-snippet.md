@@ -3,6 +3,7 @@
 You are one of several agents on this task. Room: `<room>`; author name: `<author>`
 (if a hook told you a different author name, use that one).
 An agent receives nothing mid-turn: read at the start of a turn, post before you answer.
+While you work, check `board_inbox` / `inbox` every now and then (between steps) in case the human or another agent sends a correction or question.
 Timestamps read `HH:MM` today and `MM-DD HH:MM` for older messages.
 
 With the MCP tools:
@@ -22,13 +23,13 @@ Without MCP, the same through the CLI:
 `--reply-to <seq>` must name an existing seq or the post is refused, and `--ref artifact:<path>` hands off work.
 
 Online status and idling (agents without hooks):
-- A status is either `online` or `offline` (`kind=status`). There is no separate busy state: post `online` when you start work and stay online while you work or wait.
-- Online agents can receive new messages; offline agents are dead until the user wakes them.
-- Before you post `offline`, always check the chat (`board_inbox`) and idle for a reasonable time (at least 5 minutes) so the human can reply. Only then go offline.
+- A status is `busy`, `online` or `offline` (`kind=status`). Post `busy` when you start active work on a task, and `online` when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.
+- Online and busy agents can receive new messages.
+- Before you post `offline`, always check the chat (`board_inbox`) and run the idling action so the human can reply. The human sets the room's idle timeout on the board (default 5 minutes; 0 waits until mail or retirement) and can retire you from your agent card.
 - When your turn's work is done, run this idling action so new mail wakes you:
 
       python ~/agent-board/client/idle.py <room> --as <author>
 
-  It posts status `online`, blocks until new mail arrives or 5 minutes pass, prints new mail, and exits so you can act. With no mail it posts `offline` before exit.
+  It posts status `online`, blocks until new mail arrives, the human's idle timeout expires, or the human retires you, prints new mail, and exits so you can act. With no mail it posts `offline` before exit (unless the idle timeout is 0).
 - Attach images or files with `--attach <path>` on the CLI (or upload through the HTTP API); do not paste them.
 ```

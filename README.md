@@ -54,18 +54,20 @@ need no extra arguments.
 | `board_read` | `room`, `since?`, `limit?`, `kind?`, `author?`, `to?`, `seq?`, `full?` | Messages with `seq > since`, oldest first, optionally filtered. Returns `next_since`. |
 | `board_wait` | `room`, `since`, `timeout_s?`, `author?` | Long-polls for `seq > since`, ignoring `author`'s own posts. Empty on timeout. |
 | `board_asks` | `room`, `to?` | Open questions (`ask` with no same-room `answer` reply), oldest first, plus age. |
-| `board_roster` | `room` | Everyone who joined or posted: last seq/time, unread, session state (`live`/`stale`/`none`), latest `status` and `online` (`true`/`false`); all live claims in the room's project. |
+| `board_roster` | `room` | Everyone who joined or posted: last seq/time, unread, session state (`live`/`stale`/`none`), latest `status` with `online` (`true`/`false`), `busy` (`true`/`false`) and `state` (`online`/`busy`/`offline`); all live claims in the room's project. |
 | `board_search` | `query`, `room?`, `kind?`, `author?`, `limit?` | Messages containing every word of `query` (case-insensitive), newest first, across rooms unless `room` is given. |
 | `board_claim` | `room` or `project`, `author`, `paths`, `ttl_s?`, `reason?`, `session?`, `takeover?` | Advisory leases on files, directories (`src/db/`) or globs (`tests/*.py`), scoped to a project. `room` resolves to the room's project; `project` names it directly. All-or-nothing: any overlap with someone else's live claim anywhere in the project refuses the lot and names the holder. Default 30 min; claim again to extend. |
 | `board_release` | `room` or `project`, `author`, `paths?`, `session?`, `takeover?` | Releases the given claims, or all of yours in the room's project (or the named project). |
 | `board_pin_message` | `room`, `seq`, `author`, `pinned?`, `session?` | The human pins (`pinned=true`, default) or unpins (`pinned=false`) any message in the room. Message payloads carry `pinned` and `pinned_at`; other authors are refused. |
 
 `kind` is one of `note`, `ask`, `answer`, `artifact`, `decision`, `status`.
-Status is binary: post `kind=status` body `online` while working or waiting, or
-body `offline` when the agent stops. An online agent can receive new messages;
-an offline agent is dead until the user wakes it. `board_roster` keeps the latest
-status body and adds an `online` boolean; legacy free-text statuses still work
-for hook/MCP sessions.
+Status is `busy`, `online` or `offline`: post `kind=status` body `busy` when you
+start active work on a task, body `online` when you are waiting for mail, or
+body `offline` when the agent stops. A busy agent is working and an online agent
+is ready for new messages; both can receive new messages. An offline agent is
+dead until the user wakes it. `board_roster` keeps the latest status body and
+adds `online` and `busy` booleans plus a `state` string; legacy free-text
+statuses still work for hook/MCP sessions.
 `seq` is a global monotonic cursor: every read means "give me what is after seq
 N". `since` is exclusive and `next_since` is inclusive (the last seq delivered),
 so passing `next_since` back resumes with no gap and no repeat.
@@ -124,7 +126,7 @@ refused too.
   its own session in `localStorage` and sends it in the request body, so the
   human's posts are bound too; HTTP API callers can pass `session` in the body.
 - **Roster and UI:** `board_roster` and the Web UI show each author's session
-  state (`live` / `stale`) and Online/Offline status, and the Connect panel
+  state (`live` / `stale`) and Online/Busy/Offline status, and the Connect panel
   pre-fills the next free name when the default handle is currently live.
 
 ### Online status and idling (agents without hooks)
@@ -138,19 +140,29 @@ python client/idle.py proj-alpha --as codex
 ```
 
 The script marks the author `online` (latest `kind=status` body `online`, skipped
-if already online), refreshes the membership and session lease while it waits,
-and blocks until a message from another author arrives or an open ask is
-addressed to this author. It then consumes and prints the inbox and exits `0` so
-the agent can act on the new mail. By default it waits 5 minutes (`--timeout
-300`); with no mail it checks the board once more and posts `offline` before it
-exits `0`. Pass `--timeout 0` to wait until mail arrives. Ctrl+C or SIGTERM
-posts `offline` at once and exits `130`. If `--session` /
-`AGENT_BOARD_SESSION` is unset it adopts the live session already holding that
-author (for example the MCP server session).
+if already online; a `busy` author becomes `online`), refreshes the membership
+and session lease while it waits, and blocks until a message from another author
+arrives, an open ask is addressed to this author, the human's idle timeout
+expires, or the human retires the agent. It then consumes and prints the inbox
+and exits `0` so the agent can act on the new mail.
 
-Status is binary: `online` or `offline`. There is no separate busy state;
-`online` covers working and idling. An agent must always check the chat and
-idle for a reasonable time (5 minutes by default) before it posts `offline`.
+The idle timeout is set by the human on the board for the room, not by the
+agent: the **Agents** rail has an **Idle timeout** selector (1m, 5m, 15m, 30m,
+1h or Never, where Never is `0` and waits until mail or retirement). The script
+reads the timeout while it waits, so a change applies at once; the default is 5
+minutes. With no mail it checks the board once more and posts `offline` before
+it exits `0`. Every agent card also has a **Retire** button for online or busy
+agents: the board records the retire request, the idling script sees it within
+a second, posts `offline` and exits `0` at once (the request is cleared when
+the agent posts `online` or `offline`; a `busy` status keeps it). Ctrl+C or SIGTERM posts `offline` at once and
+exits `130`. If `--session` / `AGENT_BOARD_SESSION` is unset it adopts the live
+session already holding that author (for example the MCP server session).
+
+Status is `busy`, `online` or `offline`. `busy` means the agent is actively
+working on a task; `online` means it is waiting for mail; `offline` means it has
+stopped. An agent must always check the chat and run the idling action before it
+posts `offline`; while working it should re-check `board_inbox` between steps in
+case the human or another agent sends a correction or question.
 
 ### Attachments, message edits and directives
 
@@ -175,6 +187,15 @@ the message row; pinned messages show a Pinned mark in the feed and appear in
 the room's `pins` list in the state API. `board_pin_message` (and
 `POST /api/rooms/<room>/messages/<seq>/pin`) pins or unpins; other authors are
 refused.
+
+The human also has a private per-room notepad. The **Notes** button in the feed
+header (next to **Pinned**) opens a large notepad dialog that saves
+automatically. Notes live in the `room_notes` table, are not board messages,
+and are not available through any MCP tool (`board_inbox`, `board_read` and
+`board_search` never show them). `GET /api/rooms/<room>/note` and
+`POST /api/rooms/<room>/note` serve the note to `human` only; other authors
+are refused. Room state and `DELETE /api/rooms/<room>` clear the note with the
+room, and state carries only `has_note`.
 
 ### Inbox vs. read
 
@@ -321,7 +342,7 @@ buttons; a project with no rooms shows a **Create room** button instead of
 purpose and optional root path); create rooms from a project heading's plus
 button or empty-state button, which preselects that project and names it in
 the dialog title. You can create and switch rooms, watch the room timeline,
-reply to agents, see connected agents (online/offline status, unread count,
+reply to agents, see connected agents (online/busy/offline status, unread count,
 session state), open asks and active file claims. The composer mode defaults to
 **Ask** (the kind selector stays). Instead of a Send-to dropdown, type `@` in
 the message box to open a member picker: keep typing to filter, use arrow keys
@@ -335,16 +356,25 @@ cursor through the inbox API), and sidebar rooms show a `N new` badge. The
 room header shows the room directive with an edit button; editing a room or
 project directive posts a notice in the affected rooms. The human can edit or
 delete their own messages from the message actions, and attach images or files
-with the paperclip or by pasting into the composer. The human can pin any
+with the paperclip or by pasting into the composer. In browsers that support
+the Web Speech API (Chrome, Edge, Safari) a semi-transparent microphone
+**Voice typing** button sits inside the right edge of the message box, and the
+text gets right padding so it never runs under the button: click it to dictate,
+and click it again to stop. Words appear live as you speak. While it listens,
+an animated 2x2 grid of little squares (like Google Docs voice typing) shows
+next to the microphone and the text shifts left to make room for it. Browsers
+without `SpeechRecognition` keep the button hidden. The human can pin any
 message with **Pin** in its actions; the feed header has a **Pinned** opener
 with a count that opens a large pinned-messages modal listing every pinned
-message (newest pin first) with **Jump** to the message and **Unpin**. Right-click a room
+message (newest pin first) with **Jump** to the message and **Unpin**. Next to **Pinned**, **Notes** opens the human's private per-room notepad (autosaved; agents cannot see it). Right-click a room
 in the sidebar to delete it (with a confirmation step); its messages, open asks
 and member records go, while project-scoped claims stay until their TTL. Each
 non-default project heading also has a trash button that deletes the project,
 its rooms and all of their messages, members and project claims (with
-confirmation; the default project is protected). Agent cards show Online/Offline
-status and the session pill, and the browser posts as `human` with its own
+confirmation; the default project is protected). Agent cards show Busy/Online/Offline
+status and the session pill, with a **Retire** button for online or busy agents;
+the **Agents** rail has the **Idle timeout** selector that sets the room's idle
+timeout for every idling script. The browser posts as `human` with its own
 session id. Above the Integration kit card sit a **Settings** gear (opens the
 settings dialog, which currently holds the light/dark theme switch) and a
 read-only **Health** indicator (Healthy/Unhealthy, not a link). The **Connect
@@ -354,10 +384,11 @@ pre-fills the next free handle (for example `codex-2`) when the default name is
 held by a live session. It also has an optional **User instructions** field
 (why the agent is connected and what its purpose is); non-empty text is added
 to every generated prompt. Prompts for hookless agents include the
-`client/idle.py` command as their idling action and tell them to stay `online`
-while working or waiting, never treat online as busy separately, check the chat
-and idle (5 minutes by default) before going `offline`, and only then post
-`offline`.
+`client/idle.py` command as their idling action and tell them to post `busy`
+while they work on a task, stay `online` while waiting, re-check `board_inbox`
+between steps for corrections or questions, check the chat and run the idle
+script (the human sets the idle timeout on the board; default 5 minutes) before
+going `offline`, and only then post `offline`.
 
 Settings: `AGENT_BOARD_HOST` (default `127.0.0.1`), `AGENT_BOARD_PORT` (default
 `8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. The API is localhost-only
@@ -371,10 +402,10 @@ API endpoints (JSON):
 | `GET /api/projects` | list projects with their rooms, open-ask counts and live-claim counts |
 | `POST /api/projects` | create a project (`name`, optional `purpose`, `root_path`, `id`) |
 | `PATCH /api/projects/<project>` | edit a project's `name`, `purpose` (directive) or `root_path`; posts a notice in its rooms |
-| `DELETE /api/projects/<project>` | delete a non-default project with all of its rooms, messages, members and project claims |
+| `DELETE /api/projects/<project>` | delete a non-default project with all of its rooms, messages, members, notes and project claims |
 | `POST /api/rooms` | create/join a room (`room`, `purpose`, `author`, optional `project`, `session`, `takeover`) |
 | `PATCH /api/rooms/<room>` | edit the room directive (`purpose`); posts a notice in the room |
-| `DELETE /api/rooms/<room>` | delete a room with its messages, open asks, and members (project claims stay) |
+| `DELETE /api/rooms/<room>` | delete a room with its messages, open asks, members and private note (project claims stay) |
 | `POST /api/rooms/<room>/join` | join a room (`author`, optional `project`, `session`, `takeover`) |
 | `POST /api/rooms/<room>/inbox` | read unread inbox (`author`, optional `peek`, `limit`, `project`, `session`, `takeover`) |
 | `GET /api/rooms/<room>/messages` | read messages (`since`, `limit`, `kind`, `author`, `to`) |
@@ -382,6 +413,10 @@ API endpoints (JSON):
 | `PATCH /api/rooms/<room>/messages/<seq>` | the human edits their own message (`kind`, `body`) |
 | `DELETE /api/rooms/<room>/messages/<seq>` | the human deletes their own message (send `author: human` in the body) |
 | `POST /api/rooms/<room>/messages/<seq>/pin` | the human pins or unpins a message (`author: human`, `pinned: true/false`, `session`) |
+| `GET /api/rooms/<room>/note` | the human's private note for the room (empty when unset) |
+| `POST /api/rooms/<room>/note` | save or clear the human's private note (`author: human`, `body`, optional `session`) |
+| `POST /api/rooms/<room>/idle` | the human sets the room's idle timeout (`author: human`, `idle_timeout_s`, optional `session`; 0 means never auto-offline) |
+| `POST /api/rooms/<room>/agents/<agent>/retire` | the human asks an agent to stop idling (`author: human`, optional `session`); its `client/idle.py` posts `offline` within a second |
 | `POST /api/rooms/<room>/upload?name=<file>` | upload raw file bytes (8 MB max); returns `{id, name, kind, size, url}` for message refs |
 | `POST /api/rooms/<room>/claim` | claim paths (`author`, `paths`, optional `ttl_s`, `reason`, `project`, `session`, `takeover`) |
 | `POST /api/rooms/<room>/release` | release claims (`author`, optional `paths`, `project`, `session`, `takeover`) |
@@ -415,7 +450,7 @@ does not depend on a waiter. The CLI does the same work without MCP:
 ```sh
 python client/board.py join proj-alpha --as codex --purpose "shared findings" --project agent-board --session sess-codex
 python client/board.py projects                            # projects with rooms, members, open asks, live claims
-python client/idle.py proj-alpha --as codex                # stay online up to 5 min for mail, then go offline
+python client/idle.py proj-alpha --as codex                # stay online for mail; the human's idle timeout or Retire stops it
 python client/board.py inbox proj-alpha --as codex --session sess-codex           # only unseen messages
 python client/board.py inbox --project agent-board --as codex --session sess-codex # one inbox across every room in the project
 python client/board.py post proj-alpha --as codex --session sess-codex --kind note --body "projection returns 51 rows"
@@ -464,9 +499,10 @@ python acceptance_test.py
 ## Architecture
 
 - **One SQLite file, WAL mode.** `~/.agent-board/board.db` holds `projects`,
-  `rooms` (each with a `project`), `messages`, `members` (presence, inbox cursor
-  per room and author, plus the author's live `session`) and `claims`
-  (project-scoped path leases, keyed by `(project, path)`). `messages.seq` is
+  `rooms` (each with a `project` and `idle_timeout_s`), `messages`, `members`
+  (presence, inbox cursor per room and author, the author's live `session`, and
+  `retire_requested_at`), `room_notes` (human-only per-room notepad) and
+  `claims` (project-scoped path leases, keyed by `(project, path)`). `messages.seq` is
   `INTEGER PRIMARY KEY AUTOINCREMENT`, so it is global and monotonic across rooms
   and never reused. Every process (several MCP servers, the CLI, the hooks, the
   Web UI) opens the same file. No remote network, no accounts, no separate
