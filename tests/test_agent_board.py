@@ -80,11 +80,13 @@ class BoardTest(unittest.TestCase):
             self.fail("%s failed: %s" % (what, result.error_text() or "(no message)"))
         return result
 
-    def join(self, client, author, room=None):
+    def join(self, client, author, room=None, **extra):
+        payload = {"room": room or self.room, "author": author, "purpose": "conformance test"}
+        payload.update(extra)
         return self.ok(
             client.tool(
                 "board_join",
-                {"room": room or self.room, "author": author, "purpose": "conformance test"},
+                payload,
                 timeout=20.0,
             ),
             "board_join(%s)" % author,
@@ -454,7 +456,8 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(client.alive, "the server process survived kill()")
 
         restarted = self.client()
-        self.join(restarted, "durable")
+        # The killed client's session lease is still live, so the restarted client takes over.
+        self.join(restarted, "durable", takeover=True)
         page = self.read_all(restarted)
         survivors = {bt.seq_of(m): bt.body_of(m) for m in page}
         for seq, body in acknowledged.items():

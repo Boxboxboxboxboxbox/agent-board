@@ -738,8 +738,8 @@ def _session_state(session: str | None, seen_at: str | None, cutoff: str | None 
 def _live_holder_rows(con: sqlite3.Connection, author: str, cutoff: str | None = None) -> list:
     cutoff = cutoff or _session_cutoff()
     rows = con.execute(
-        "SELECT room, session, seen_at FROM members "
-        "WHERE author = ? AND session IS NOT NULL AND seen_at > ?",
+        "SELECT m.room, m.session, m.seen_at FROM members m JOIN rooms r ON r.id = m.room "
+        "WHERE m.author = ? AND m.session IS NOT NULL AND m.seen_at > ?",
         (author, cutoff),
     ).fetchall()
     return [row for row in rows if _session_live(row["session"], row["seen_at"], cutoff)]

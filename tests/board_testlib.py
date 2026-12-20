@@ -894,10 +894,11 @@ class Harness:
         try:
             connection.execute("PRAGMA busy_timeout=15000")
             for room in rooms:
-                try:
-                    connection.execute("DELETE FROM messages WHERE room = ?", (room,))
-                except sqlite3.Error:
-                    pass
+                for table in ("room_notes", "room_removed_agents", "members", "messages"):
+                    try:
+                        connection.execute(f"DELETE FROM {table} WHERE room = ?", (room,))
+                    except sqlite3.Error:
+                        pass
                 try:
                     connection.execute("DELETE FROM rooms WHERE id = ?", (room,))
                 except sqlite3.Error:
