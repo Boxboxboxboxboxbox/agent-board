@@ -1018,9 +1018,13 @@ function applyProjectCollapsed(projectId, collapsed) {
   const toggle = group.querySelector('.project-toggle');
   const list = group.querySelector('.room-list');
   const empty = group.querySelector('.project-empty');
+  const swarmRow = group.querySelector('.project-swarm-row');
+  const meta = group.querySelector('.project-meta');
   if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   if (list) list.hidden = collapsed;
   if (empty) empty.hidden = collapsed;
+  if (swarmRow) swarmRow.hidden = collapsed;
+  if (meta) meta.hidden = collapsed;
 }
 
 function setProjectCollapsed(projectId, collapsed) {
@@ -1165,6 +1169,9 @@ function renderRooms(rooms, projects = []) {
       project.purpose,
       project.root_path,
       state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
+      state.owned
+        ? projectOwnedAgents(project.id).map((agent) => [agent.handle, ownedEffective(agent).state]).join(',')
+        : 'loading',
       (project.rooms || []).map((room) => [
         room.id,
         room.purpose,
@@ -1226,20 +1233,63 @@ function renderRooms(rooms, projects = []) {
       el('span', { class: 'project-name' }, label),
       el('span', { class: 'project-count' }, String((project.rooms || []).length))
     );
+    const ownedAgents = projectOwnedAgents(project.id);
+    const runningCount = ownedAgents.filter((agent) => ownedEffective(agent).state === 'running').length;
+    const swarmCountText = ownedAgents.length
+      ? runningCount
+        ? `${runningCount} running`
+        : String(ownedAgents.length)
+      : '';
     const swarmBtn = el(
       'button',
       {
         type: 'button',
         class: 'project-swarm',
-        'aria-label': `Open swarm for ${label}`,
-        title: `Owned agents for ${label}`,
+        'aria-label': `Open swarm manager for ${label}`,
+        title: `Swarm manager for ${label}`,
         'aria-pressed': state.swarmOpen && state.swarmProject === project.id ? 'true' : 'false',
         onclick: (event) => {
           event.stopPropagation();
           openSwarm(project.id, { opener: event.currentTarget });
         },
       },
-      icon('swarm', 'icon icon-sm')
+      icon('swarm', 'icon icon-sm'),
+      el('span', { class: 'project-swarm-label' }, 'Swarm'),
+      swarmCountText
+        ? el(
+            'span',
+            {
+              class: `project-swarm-count${runningCount ? ' is-running' : ''}`,
+              title: `${ownedAgents.length} owned agent${ownedAgents.length === 1 ? '' : 's'} in ${label}${runningCount ? `, ${runningCount} running` : ''}`,
+            },
+            swarmCountText
+          )
+        : null
+    );
+    const folderBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-open',
+        'aria-label': `Open folder for ${label}`,
+        title: project.root_path
+          ? `Open ${project.root_path} in file manager`
+          : 'Open board folder in file manager',
+        onclick: async (event) => {
+          event.stopPropagation();
+          try {
+            const result = await api(
+              `/api/projects/${encodeURIComponent(project.id)}/open-folder`,
+              { method: 'POST' }
+            );
+            const path = (result && (result.path || (result.data && result.data.path))) || '';
+            showToast(path ? `Opened ${path}` : 'Folder opened', 'success');
+          } catch (err) {
+            showToast(err.message || 'Could not open the project folder.', 'error');
+          }
+        },
+      },
+      icon('folder', 'icon icon-sm')
     );
     const addBtn = el(
       'button',
@@ -1294,7 +1344,8 @@ function renderRooms(rooms, projects = []) {
       el(
         'section',
         { class: 'project-group', dataset: { project: project.id } },
-        el('div', { class: 'project-head' }, toggle, swarmBtn, addBtn, editBtn, deleteBtn),
+        el('div', { class: 'project-head' }, toggle, folderBtn, addBtn, editBtn, deleteBtn),
+        el('div', { class: 'project-swarm-row', hidden: collapsed || null }, swarmBtn),
         metaRow,
         hasRooms ? roomList : null,
         empty
@@ -1446,6 +1497,11 @@ function renderTopbar(room, hasRooms) {
     purpose.title = purpose.textContent;
     if (editPurpose) editPurpose.hidden = true;
     setSwarmControls('swarm');
+    const backLabel = $('#swarm-back-label');
+    if (backLabel) backLabel.textContent = room && room.id ? `Room: #${room.id}` : 'Back to room';
+    if (swarmBackBtn) {
+      swarmBackBtn.title = room && room.id ? `Back to room #${room.id}` : 'Back to room';
+    }
     document.title = `Swarm manager · ${label} · agent-board`;
     return;
   }
@@ -1458,7 +1514,15 @@ function renderTopbar(room, hasRooms) {
     purpose.textContent = room.purpose || 'No purpose set for this room.';
     purpose.title = room.purpose || '';
     if (editPurpose) editPurpose.hidden = false;
-    if (hasRooms) setSwarmControls('room');
+    if (hasRooms) {
+      const projectId = room.project || 'default';
+      const project = projectList().find((item) => item.id === projectId);
+      const projectLabel = (project && (project.name || project.id)) || projectId;
+      const openLabel = $('#swarm-open-label');
+      if (openLabel) openLabel.textContent = `Swarm: ${projectLabel}`;
+      if (swarmOpenBtn) swarmOpenBtn.title = `Open swarm manager for ${projectLabel}`;
+      setSwarmControls('room');
+    }
     document.title = `#${room.id} · agent-board`;
   } else if (!hasRooms) {
     eyebrow.textContent = 'Setup';
@@ -4701,6 +4765,39 @@ function clearProjectFormError() {
   }
 }
 
+async function pickProjectRootFolder() {
+  const button = $('#new-project-root-browse');
+  const input = $('#new-project-root');
+  const errorEl = $('#new-project-error');
+  if (!button || !input || button.disabled) return;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    const result = await api('/api/system/pick-folder', {
+      method: 'POST',
+      body: { start: input.value.trim() },
+    });
+    const path = (result && (result.path || (result.data && result.data.path))) || '';
+    if (path) {
+      input.value = path;
+      input.classList.remove('is-invalid');
+      if (errorEl) {
+        errorEl.hidden = true;
+        errorEl.textContent = '';
+      }
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not open the folder picker.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+  }
+}
+
 async function handleProjectSubmit(event) {
   event.preventDefault();
   clearProjectFormError();
@@ -5412,6 +5509,12 @@ async function refreshOwned() {
   if (state.data) render();
 }
 
+function projectOwnedAgents(projectId) {
+  return ((state.owned && state.owned.owned) || []).filter(
+    (agent) => agent && agent.project === projectId && agent.state !== 'retired'
+  );
+}
+
 function projectRooms(projectId) {
   const project = projectList().find((item) => item.id === projectId);
   const rooms = project && Array.isArray(project.rooms) ? project.rooms : [];
@@ -5592,11 +5695,11 @@ function providerSpawnBlock(info) {
   return '';
 }
 
-function spawnBlockReason(projectId) {
+function spawnBlockReason(projectId, options = {}) {
   const pid = projectId || state.swarmProject || 'default';
   if (!state.owned) return 'Loading owned agents…';
   if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
-  if (!projectRooms(pid).length) return 'This project has no rooms yet — create a room first.';
+  if (options.role !== 'master' && !projectRooms(pid).length) return 'This project has no rooms yet — create a room first.';
   const entries = providerEntries(state.owned.providers || {});
   if (!entries.length) return 'No providers configured — set them up in the Provider manager.';
   const usable = entries.some(([, info]) => !providerSpawnBlock(info));
@@ -6184,7 +6287,7 @@ function renderMasterDock(projectId) {
   if (!master) {
     const stop = $('#master-stop');
     if (stop) stop.hidden = true;
-    const reason = spawnBlockReason(projectId);
+    const reason = spawnBlockReason(projectId, { role: 'master' });
     const button = $('#master-configure-btn');
     if (button) {
       button.disabled = Boolean(reason);
@@ -6523,7 +6626,7 @@ function populateSpawnModels() {
 function spawnDialogBlock() {
   if (!state.owned) return 'Owned agents are not loaded yet.';
   if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
-  if (!projectRooms(state.spawnProject).length) return 'This project has no rooms yet — create a room first.';
+  if (state.spawnRole !== 'master' && !projectRooms(state.spawnProject).length) return 'This project has no rooms yet — create a room first.';
   const providerId = ($('#spawn-provider') && $('#spawn-provider').value) || '';
   const providers = state.owned.providers || {};
   if (!providerId || !providers[providerId]) return 'Choose a provider that has credentials and a free slot.';
@@ -8571,6 +8674,8 @@ function bindEvents() {
   // room dialog
   $('#project-form').addEventListener('submit', handleProjectSubmit);
   $('#new-project-btn').addEventListener('click', openProjectDialog);
+  const browseRootBtn = $('#new-project-root-browse');
+  if (browseRootBtn) browseRootBtn.addEventListener('click', pickProjectRootFolder);
   $('#project-close').addEventListener('click', closeProjectDialog);
   $('#project-cancel').addEventListener('click', closeProjectDialog);
   const projectDialog = $('#project-dialog');

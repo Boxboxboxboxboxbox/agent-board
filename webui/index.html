@@ -145,13 +145,13 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <button class="btn btn-secondary" id="swarm-open-btn" type="button" hidden>
+          <button class="btn btn-secondary topbar-view-btn" id="swarm-open-btn" type="button" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-swarm"></use></svg>
-            <span>Back to swarm manager</span>
+            <span id="swarm-open-label">Swarm manager</span>
           </button>
-          <button class="btn btn-secondary" id="swarm-back-btn" type="button" hidden>
+          <button class="btn btn-secondary topbar-view-btn" id="swarm-back-btn" type="button" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
-            <span>Back to room</span>
+            <span id="swarm-back-label">Back to room</span>
           </button>
         </div>
       </header>
@@ -1027,7 +1027,13 @@
         </div>
         <div class="field">
           <label for="new-project-root">Root path <span class="optional">optional</span></label>
-          <input id="new-project-root" type="text" placeholder="/path/to/your/project" maxlength="400" autocomplete="off" spellcheck="false">
+          <div class="input-row">
+            <input id="new-project-root" type="text" placeholder="/path/to/your/project" maxlength="400" autocomplete="off" spellcheck="false">
+            <button class="btn btn-secondary" id="new-project-root-browse" type="button" title="Choose a folder" aria-label="Choose project folder">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-folder"></use></svg>
+              <span>Browse</span>
+            </button>
+          </div>
         </div>
         <p class="form-error" id="new-project-error" role="alert" hidden></p>
         <div class="modal-actions">

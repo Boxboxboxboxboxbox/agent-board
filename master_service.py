@@ -1007,9 +1007,10 @@ def agent_mcp_server(board_module=None, handle: str = "", room: str = "") -> dic
 
 
 OWNED_TURN_RULES = (
-    "The board wakes you whenever new mail arrives and shows you busy while your turn "
+    "The board wakes you when mail needs you and shows you busy while your turn "
     "runs, so never post status messages, never run client/idle.py and never "
-    "board_wait. board_claim files before editing them and board_release them when "
+    "board_wait. If an ask already has an answer, ignore it and never post another "
+    "answer. board_claim files before editing them and board_release them when "
     "done, post what you did with board_post, then end your turn."
 )
 WAKE_PREVIEW_LIMIT = 10
@@ -1029,7 +1030,9 @@ def agent_first_prompt(
             "reply and use board_inbox, board_read and board_post to follow and coordinate the "
             "project's rooms. When the human asks for work, post a kind=task to the project's "
             f"dev room (#{room} unless there is a dedicated dev room) with a clear spec and end "
-            f"your turn so an agent can pick it up. {OWNED_TURN_RULES}"
+            f"your turn so an agent can pick it up. You are woken only when someone explicitly "
+            f"references you as @{handle} or addresses a message to you; unaddressed asks, "
+            f"tasks, human posts and @everyone do not wake you. {OWNED_TURN_RULES}"
         )
     else:
         intro = f"you are {handle} in #{room}, use board_inbox to read your messages. {OWNED_TURN_RULES}"
@@ -1073,28 +1076,71 @@ def wake_prompt(
     return "\n".join(lines)
 
 
+_MENTION_RE = re.compile(r"(?:^|[^A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]+)")
+
+
+def body_mentions_handle(body: Any, handle: str) -> bool:
+    """True when body has an @mention of handle (exact, trailing punctuation ignored)."""
+    wanted = str(handle or "").strip().lower()
+    if not wanted:
+        return False
+    for match in _MENTION_RE.finditer(str(body or "")):
+        if match.group(1).rstrip(".:-").lower() == wanted:
+            return True
+    return False
+
+
 def due_mail(con, agent: dict[str, Any], after_seq: int = 0) -> list[dict[str, Any]]:
     """Messages that should wake an owned agent, oldest first.
 
-    Due: anything addressed to it, plus unaddressed asks, tasks and human posts in
-    its room. Its own posts, status posts (quiet) and anything older than the agent
-    or already delivered by board_inbox are skipped.
+    Workers are due messages addressed to them, plus unaddressed asks, tasks and
+    human posts in their room. A master is due only when explicitly referenced:
+    addressed to it (to_author) or @mentioned by handle in the body; unaddressed
+    asks, tasks, human posts and @everyone do not wake a master.
+
+    Own posts, status posts (quiet), asks and tasks that already have an answer,
+    and anything older than the agent or already delivered by board_inbox are
+    skipped.
     """
+    handle = agent["handle"]
+    is_master = str(agent.get("role") or "").strip().lower() == "master"
     member = con.execute(
         "SELECT cursor FROM members WHERE room = ? AND author = ?",
-        (agent["room"], agent["handle"]),
+        (agent["room"], handle),
     ).fetchone()
     threshold = max(int(member["cursor"]) if member else 0, int(after_seq or 0))
-    return [
-        dict(row)
-        for row in con.execute(
-            "SELECT seq, author, kind, to_author, body FROM messages "
-            "WHERE room = ? AND seq > ? AND author != ? AND created_at >= ? AND kind != 'status' "
-            "AND (to_author = ? OR (to_author IS NULL AND "
-            "(kind IN ('ask', 'task') OR author = 'human'))) ORDER BY seq LIMIT 50",
-            (agent["room"], threshold, agent["handle"], agent["created_at"], agent["handle"]),
+    sql = (
+        "SELECT m.seq, m.author, m.kind, m.to_author, m.body FROM messages m "
+        "WHERE m.room = ? AND m.seq > ? AND m.author != ? AND m.created_at >= ? "
+        "AND m.kind != 'status' "
+        "AND NOT (m.kind IN ('ask', 'task') AND EXISTS ("
+        "SELECT 1 FROM messages a WHERE a.room = m.room AND a.reply_to = m.seq "
+        "AND a.kind = 'answer')) "
+    )
+    params: list[Any] = [agent["room"], threshold, handle, agent["created_at"]]
+    if is_master:
+        sql += "AND (m.to_author = ? OR instr(lower(m.body), lower(?)) > 0) "
+        params.extend([handle, f"@{handle}"])
+    else:
+        sql += (
+            "AND (m.to_author = ? OR (m.to_author IS NULL AND "
+            "(m.kind IN ('ask', 'task') OR m.author = 'human'))) "
         )
-    ]
+        params.append(handle)
+    sql += "ORDER BY m.seq"
+    if not is_master:
+        sql += " LIMIT 50"
+    due: list[dict[str, Any]] = []
+    for row in con.execute(sql, tuple(params)):
+        item = dict(row)
+        if is_master and item.get("to_author") != handle and not body_mentions_handle(
+            item.get("body"), handle
+        ):
+            continue
+        due.append(item)
+        if len(due) >= 50:
+            break
+    return due
 
 
 def agent_mcp_servers(board_module=None, handle: str = "", room: str = "") -> dict[str, Any]:
@@ -1309,15 +1355,51 @@ class MasterService:
             raise MasterServiceError(message) from None
 
     def _home_room(self, project: str) -> str:
-        row = self.board._read(
-            lambda con: con.execute(
+        """The master's home room: the project's first room, or a new one.
+
+        A master is above rooms, so a project with no rooms yet still gets a
+        master: the service creates a dedicated ``<project>-master`` room for
+        its inbox and wake mail. Workers still need an existing room.
+        """
+
+        def first_room(con):
+            project_row = con.execute(
+                "SELECT id FROM projects WHERE id = ?", (project,)
+            ).fetchone()
+            if project_row is None:
+                raise MasterServiceError(f"project {project} does not exist", 404)
+            return con.execute(
                 "SELECT id FROM rooms WHERE project = ? ORDER BY created_at, id LIMIT 1",
                 (project,),
             ).fetchone()
-        )
-        if row is None:
-            raise MasterServiceError(f"project {project} has no rooms yet; create a room first")
-        return row["id"]
+
+        row = self.board._read(first_room)
+        if row is not None:
+            return row["id"]
+
+        def create_home(con):
+            row = con.execute(
+                "SELECT id FROM rooms WHERE project = ? ORDER BY created_at, id LIMIT 1",
+                (project,),
+            ).fetchone()
+            if row is not None:
+                return row["id"]
+            stem = f"{project[:57].rstrip('-')}-master"
+            candidate = stem
+            suffix = 2
+            while con.execute(
+                "SELECT 1 FROM rooms WHERE id = ?", (candidate,)
+            ).fetchone() is not None:
+                tail = f"-{suffix}"
+                candidate = f"{stem[: 64 - len(tail)].rstrip('-')}{tail}"
+                suffix += 1
+            con.execute(
+                "INSERT INTO rooms (id, created_at, purpose, project) VALUES (?, ?, ?, ?)",
+                (candidate, self.board._now_iso(), "Master agent home room", project),
+            )
+            return candidate
+
+        return self.board._write(create_home)
 
     def _project_and_room(self, project: str, room: str) -> dict[str, Any]:
         def work(con):

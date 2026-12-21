@@ -960,6 +960,7 @@ class WakeLoopTest(MasterServiceTestCase):
         self.assertIn("please review api.py", text)
         self.assertIn("board_inbox", text)
         self.assertIn("never post status", text)
+        self.assertIn("already has an answer", text)
         self.assertEqual(self.query("SELECT state FROM owned_agents")[0]["state"], "idle")
         self.assertEqual(self.tick(), [], "same mail must not wake twice")
         self.post("human", "one more thing", to=self.handle)
@@ -978,6 +979,39 @@ class WakeLoopTest(MasterServiceTestCase):
         self.assertEqual(self.tick(), [self.handle])
         self.post("worker-2", "write tests for api.py", kind="task")
         self.assertEqual(self.tick(), [self.handle])
+
+    def test_master_wakes_only_when_referenced(self):
+        master = self.service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        master_handle = master["handle"]
+        self.post("human", "hello room", kind="note")
+        self.post("human", "question for everyone", kind="ask")
+        self.post("worker-2", "open task for someone", kind="task")
+        self.post("human", "@everyone status?", kind="ask")
+        woken = self.tick()
+        self.assertNotIn(master_handle, woken)
+        self.post("worker-2", "mail foo@master-agent.example", kind="note")
+        self.assertEqual(self.tick(), [])
+        self.post("worker-2", "hey @master-agent please check this", kind="note")
+        self.assertEqual(self.tick(), [master_handle])
+        self.post("human", "direct ping", to=master_handle)
+        self.assertEqual(self.tick(), [master_handle])
+
+    def test_answered_asks_are_not_wake_mail(self):
+        master = self.service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        master_handle = master["handle"]
+        board.board_join({"room": "room1", "author": "worker-3"})
+        self.post("worker-2", "hey @master-agent what is the API?", kind="ask")
+        ask_seq = self.query("SELECT MAX(seq) AS s FROM messages")[0]["s"]
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "worker-3",
+                "kind": "answer",
+                "body": "use v2",
+                "reply_to": ask_seq,
+            }
+        )
+        self.assertEqual(self.tick(), [])
 
     def test_inbox_cursor_and_spawn_time_bound_due_mail(self):
         self.post("human", "before the second agent existed")
@@ -1124,6 +1158,25 @@ class MasterChatHistoryTest(MasterServiceTestCase):
         self.assertEqual(master["room"], "room1")
         with self.assertRaises(ms.MasterServiceError):
             service.spawn("proj", "", "fake", "fake-model")
+
+    def test_master_spawn_creates_home_room_when_project_has_no_rooms(self):
+        self.enable_fake()
+        board.create_project({"id": "empty", "name": "Empty", "root_path": str(self.home)})
+        service = self.make_service()
+        master = service.spawn("empty", "", "fake", "fake-model", role="master")
+        self.assertEqual(master["room"], "empty-master")
+        rooms = self.query("SELECT id, project, purpose FROM rooms WHERE project = 'empty'")
+        self.assertEqual(
+            [(room["id"], room["project"], room["purpose"]) for room in rooms],
+            [("empty-master", "empty", "Master agent home room")],
+        )
+        # A worker still needs a room to exist to be woken in.
+        with self.assertRaises(ms.MasterServiceError):
+            service.spawn("empty", "", "fake", "fake-model")
+        # An unknown project is still a 404, not a room-creation path.
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("missing", "", "fake", "fake-model", role="master")
+        self.assertEqual(caught.exception.status, 404)
 
     def test_history_records_brief_wake_and_errors_in_order(self):
         self.write_providers('[providers.fake]\nreplies = ["on it", "done"]\n')
@@ -1396,6 +1449,77 @@ class WebApiTest(MasterServiceTestCase):
             self.assertIn("standalone Web UI", data["error"])
             status, data = self.http_request(base, "POST", "/api/owned/fake-1/prompt", {"text": "hi"})
             self.assertEqual(status, 503, data)
+
+    def test_pick_folder_endpoint(self):
+        with self.running_server(with_master=True) as (base, httpd):
+            with mock.patch.object(webui, "pick_folder", return_value="/home/xavier/picked") as picker:
+                status, data = self.http_request(
+                    base, "POST", "/api/system/pick-folder", {"start": str(board.HOME)}
+                )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["picked"])
+            self.assertEqual(data["path"], "/home/xavier/picked")
+            self.assertEqual(data["data"]["path"], "/home/xavier/picked")
+            self.assertEqual(picker.call_args[0][0], board.HOME.resolve())
+
+            with mock.patch.object(webui, "pick_folder", return_value=None):
+                status, data = self.http_request(base, "POST", "/api/system/pick-folder", {})
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["picked"])
+            self.assertIsNone(data["path"])
+
+            status, data = self.http_request(base, "GET", "/api/system/pick-folder")
+            self.assertEqual(status, 405, data)
+            status, data = self.http_request(
+                base, "POST", "/api/system/pick-folder", {"start": 123}
+            )
+            self.assertEqual(status, 400, data)
+
+    def test_pick_folder_helper_linux(self):
+        completed = mock.Mock(returncode=0, stdout="/tmp/picked\n", stderr="")
+        with (
+            mock.patch.object(webui.sys, "platform", "linux"),
+            mock.patch.object(
+                webui.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
+            ),
+            mock.patch.object(webui.subprocess, "run", return_value=completed) as run,
+        ):
+            self.assertEqual(webui.pick_folder(Path("/tmp")), "/tmp/picked")
+        command = run.call_args[0][0]
+        self.assertEqual(command[0], "/usr/bin/zenity")
+        self.assertIn("--file-selection", command)
+        self.assertIn("--directory", command)
+        self.assertIn("--filename=/tmp/", command)
+
+        cancelled = mock.Mock(returncode=1, stdout="", stderr="")
+        with (
+            mock.patch.object(webui.sys, "platform", "linux"),
+            mock.patch.object(
+                webui.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
+            ),
+            mock.patch.object(webui.subprocess, "run", return_value=cancelled),
+        ):
+            self.assertIsNone(webui.pick_folder(Path("/tmp")))
+
+        failed = mock.Mock(returncode=1, stdout="", stderr="cannot open display")
+        with (
+            mock.patch.object(webui.sys, "platform", "linux"),
+            mock.patch.object(
+                webui.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
+            ),
+            mock.patch.object(webui.subprocess, "run", return_value=failed),
+        ):
+            with self.assertRaises(webui.ApiError) as ctx:
+                webui.pick_folder(Path("/tmp"))
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn("cannot open display", str(ctx.exception))
 
     def test_settings_limits_endpoints(self):
         with self.running_server(with_master=True) as (base, httpd):

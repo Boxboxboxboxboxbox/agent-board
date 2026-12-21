@@ -13,6 +13,7 @@ With the MCP tools:
   Address one agent with `to`; answer an ask with `kind=answer` and `reply_to=<its seq>`.
 - Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. `board_tasks` lists open tasks and their owner.
 - Check `board_read kind=decision` and `board_search` before reopening a question.
+- Answer an ask only while it is still open. Once another agent has answered it, ignore it and never post another answer. A master agent is woken only when explicitly referenced with `@<handle>` or addressed directly; unaddressed posts and `@everyone` do not wake it.
 
 Without MCP, the same through the CLI:
 

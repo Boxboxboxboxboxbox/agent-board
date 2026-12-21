@@ -21,6 +21,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import traceback
@@ -112,6 +114,138 @@ def load_master_service():
     import master_service  # noqa: PLC0415
 
     return master_service
+
+
+def open_folder(path: Path) -> str:
+    """Open a folder in the OS file manager and return the opener name."""
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # type: ignore[attr-defined]
+        return "explorer"
+    if sys.platform == "darwin":
+        command = ["open", str(path)]
+    else:
+        candidates = []
+        xdg_open = shutil.which("xdg-open")
+        if xdg_open:
+            candidates.append(xdg_open)
+        for name in ("nemo", "nautilus", "dolphin", "thunar", "pcmanfm", "caja"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        if not candidates:
+            raise ApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "no file manager opener found (tried xdg-open, nemo, nautilus, dolphin, thunar, pcmanfm, caja)",
+            )
+        command = [candidates[0], str(path)]
+    try:
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"could not open folder: {exc}") from None
+    return Path(command[0]).name or command[0]
+
+
+def pick_folder(start: Path | None = None) -> str | None:
+    """Open the OS folder picker and return the selected path, or None if cancelled."""
+    initial = ""
+    if start is not None:
+        try:
+            candidate = Path(start).expanduser()
+            if candidate.is_dir():
+                initial = str(candidate.resolve())
+        except OSError:
+            initial = ""
+    if sys.platform.startswith("win"):
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if not shell:
+            raise ApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "no folder picker found (tried powershell)",
+            )
+        escaped = initial.replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$f.Description = 'Choose project folder'; "
+            + (f"$f.SelectedPath = '{escaped}'; " if escaped else "")
+            + "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) "
+            "{ [Console]::Out.Write($f.SelectedPath) }"
+        )
+        command = [shell, "-NoProfile", "-STA", "-Command", script]
+    elif sys.platform == "darwin":
+        escaped = initial.replace("\\", "\\\\").replace('"', '\\"')
+        script = 'POSIX path of (choose folder with prompt "Choose project folder"'
+        if escaped:
+            script += f' default location (POSIX file "{escaped}")'
+        script += ")"
+        command = ["osascript", "-e", script]
+    else:
+        picker = None
+        for name in ("zenity", "kdialog", "yad"):
+            found = shutil.which(name)
+            if found:
+                picker = (name, found)
+                break
+        if picker is None:
+            raise ApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "no folder picker found (tried zenity, kdialog, yad)",
+            )
+        name, found = picker
+        if name == "kdialog":
+            command = [
+                found,
+                "--getexistingdirectory",
+                initial or str(HERE),
+                "--title",
+                "Choose project folder",
+            ]
+        else:
+            command = [found, "--file-selection", "--directory", "--title=Choose project folder"]
+            if initial:
+                command.append(f"--filename={initial.rstrip(os.sep) + os.sep}")
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=600,
+        )
+    except FileNotFoundError as exc:
+        raise ApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE, f"folder picker is not installed: {exc}"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise ApiError(HTTPStatus.GATEWAY_TIMEOUT, "folder picker timed out") from None
+    except OSError as exc:
+        raise ApiError(
+            HTTPStatus.INTERNAL_SERVER_ERROR, f"could not open folder picker: {exc}"
+        ) from None
+    output = (result.stdout or "").strip()
+    error = (result.stderr or "").strip()
+    if result.returncode != 0:
+        if sys.platform == "darwin" and result.returncode == 1 and (
+            "-128" in error or "User cancel" in error
+        ):
+            return None
+        if not error:
+            return None
+        raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"could not open folder picker: {error}")
+    if not output:
+        return None
+    try:
+        selected = Path(output).expanduser()
+    except (OSError, ValueError) as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"invalid folder picked: {exc}") from None
+    return str(selected)
 
 
 def _first(qs: dict, name: str, default: str | None = None) -> str | None:
@@ -806,6 +940,51 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._build_state(qs))
             return
 
+        if parts == ["api", "system", "pick-folder"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            raw = body.get("start", "")
+            if raw is None:
+                raw = ""
+            if not isinstance(raw, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "start must be a string")
+            raw = raw.strip()
+            start = None
+            if raw:
+                try:
+                    candidate = Path(raw).expanduser()
+                    if not candidate.is_absolute():
+                        candidate = HERE / candidate
+                    if candidate.is_dir():
+                        start = candidate.resolve()
+                except OSError:
+                    start = None
+            picked = pick_folder(start or HERE)
+            if picked is None:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "picked": False,
+                        "path": None,
+                        "text": "folder picker cancelled",
+                        "data": {"picked": False, "path": None},
+                    },
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "picked": True,
+                    "path": picked,
+                    "text": f"picked folder {picked}",
+                    "data": {"picked": True, "path": picked},
+                },
+            )
+            return
+
         if parts == ["api", "projects"]:
             if method == "GET":
                 state = self._build_state({})
@@ -817,6 +996,46 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, self._tool("create_project", args))
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "projects" and parts[3] == "open-folder":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            board = self.board
+            try:
+                project = board._normalise_project(parts[2])
+            except board.BoardError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+            row = board._read(
+                lambda con: con.execute(
+                    "SELECT root_path FROM projects WHERE id = ?", (project,)
+                ).fetchone()
+            )
+            if row is None:
+                raise ApiError(HTTPStatus.NOT_FOUND, f"project {project} does not exist")
+            raw = (row["root_path"] or "").strip()
+            folder = Path(raw).expanduser() if raw else HERE
+            if not folder.is_absolute():
+                folder = HERE / folder
+            try:
+                folder = folder.resolve()
+            except OSError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"invalid project folder: {exc}") from None
+            if not folder.exists():
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"project folder does not exist: {folder}")
+            if not folder.is_dir():
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"project folder is not a directory: {folder}")
+            opener = open_folder(folder)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "path": str(folder),
+                    "opener": opener,
+                    "text": f"opened {folder} in {opener}",
+                    "data": {"project": project, "path": str(folder), "opener": opener},
+                },
+            )
+            return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "projects":
             if method == "PATCH":

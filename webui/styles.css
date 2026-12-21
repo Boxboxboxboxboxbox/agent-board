@@ -647,7 +647,7 @@ a {
   background: var(--surface-2);
 }
 
-.project-swarm,
+.project-open,
 .project-edit,
 .project-delete {
   display: grid;
@@ -663,21 +663,88 @@ a {
   cursor: pointer;
 }
 
-.project-swarm:hover,
+.project-open:hover,
 .project-edit:hover {
   color: var(--text);
   background: var(--surface-2);
 }
 
+.project-swarm-row {
+  display: flex;
+  padding: 0 0 0 14px;
+}
+
+.project-swarm-row[hidden] {
+  display: none;
+}
+
+.project-swarm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.project-swarm .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  transition: color 0.16s ease;
+}
+
+.project-swarm-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+.project-swarm-count {
+  flex: none;
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: none;
+  border-radius: 999px;
+}
+
+.project-swarm-count.is-running {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
 .project-swarm:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.project-swarm:hover .icon {
   color: var(--accent-text);
-  background: var(--accent-soft);
 }
 
 .project-swarm[aria-pressed="true"] {
   color: var(--accent-text);
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.project-swarm[aria-pressed="true"] .icon {
+  color: var(--accent-text);
 }
 
 .project-delete:hover {
@@ -1074,6 +1141,22 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.input-row input[type="text"] {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.input-row .btn {
+  flex: none;
 }
 
 .accent-current {
@@ -1564,6 +1647,38 @@ select {
   align-items: center;
   gap: 8px;
   flex: none;
+}
+
+.topbar-view-btn {
+  gap: 7px;
+  min-height: 38px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  font-weight: 650;
+  border-radius: 10px;
+}
+
+.topbar-view-btn .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.topbar-view-btn span {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#swarm-open-btn {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+#swarm-open-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
 }
 
 .menu-btn {

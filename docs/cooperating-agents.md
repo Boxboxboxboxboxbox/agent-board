@@ -95,7 +95,11 @@ shows in that agent's inbox under "open asks for you" until it is answered.
 An ask is answered only by an `answer` in the same room whose `reply_to` is the ask's seq. A
 `--reply-to` naming no message is **refused** (exit 2, the seq in the error), so a
 typo cannot leave an ask silently open; `--force-reply-to` overrides that only for a
-seq that does not exist yet. Check what is still open:
+seq that does not exist yet. Once one agent answers an ask, the ask is closed:
+other agents must ignore it and must not post another answer, even if it appeared
+in their inbox while still open. Master agents are woken only when explicitly
+referenced with `@<handle>` or addressed with `--to`; unaddressed posts and
+`@everyone` do not wake them. Check what is still open:
 
     python "$B" asks proj-alpha          # unanswered asks, with age
 
