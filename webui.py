@@ -106,6 +106,14 @@ def load_server():
     return server
 
 
+def load_master_service():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import master_service  # noqa: PLC0415
+
+    return master_service
+
+
 def _first(qs: dict, name: str, default: str | None = None) -> str | None:
     values = qs.get(name)
     if not values:
@@ -272,6 +280,9 @@ class BoardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle("POST")
 
+    def do_PUT(self):
+        self._handle("PUT")
+
     def do_PATCH(self):
         self._handle("PATCH")
 
@@ -280,7 +291,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Allow", "GET, HEAD, POST, PATCH, DELETE")
+        self.send_header("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -316,6 +327,16 @@ class BoardHandler(BaseHTTPRequestHandler):
         except self.board.BoardError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         return {"ok": True, "text": text, "data": payload}
+
+    def _owned(self):
+        service = getattr(self.server, "master", None)
+        if service is None:
+            raise ApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "owned agents need the standalone Web UI (./run.sh or webui.py); "
+                "this server was started by an MCP process",
+            )
+        return service
 
     def _handle_upload(self, raw_room: str, qs: dict):
         board = self.board
@@ -533,7 +554,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         parts = [unquote(part) for part in path.split("/") if part]
         qs = parse_qs(parsed.query, keep_blank_values=True)
 
-        if method in ("POST", "PATCH", "DELETE"):
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
             self._check_origin()
 
         if parts == ["api", "health"]:
@@ -565,6 +586,181 @@ class BoardHandler(BaseHTTPRequestHandler):
             # shutdown() waits for serve_forever to return, so it cannot run on a handler thread.
             threading.Thread(target=self.server.shutdown, name="agent-board-webui-stop", daemon=True).start()
             return
+
+        if parts == ["api", "owned"]:
+            master = load_master_service()
+            service = getattr(self.server, "master", None)
+            if method == "GET":
+                try:
+                    info = master.snapshot(
+                        self.board,
+                        service,
+                        project=_first(qs, "project") or None,
+                        include_retired=_qs_bool(qs, "include_retired"),
+                    )
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True, **info})
+                return
+            if method == "POST":
+                service = self._owned()
+                body = self._read_json()
+                try:
+                    agent = service.spawn(
+                        body.get("project"),
+                        body.get("room"),
+                        body.get("provider"),
+                        body.get("model"),
+                        body.get("brief") or "",
+                        HUMAN_AUTHOR,
+                        handle=body.get("handle"),
+                        role=body.get("role") or "worker",
+                    )
+                    view = service.agent_view(agent)
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.CREATED, {"ok": True, "agent": view})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "owned" and parts[3] == "history":
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            service = self._owned()
+            master = load_master_service()
+            try:
+                turns = service.history(
+                    parts[2], after=_first(qs, "after") or 0, limit=_first(qs, "limit") or 500
+                )
+                agent = service.agent_view(service._get_agent(parts[2]))
+            except master.MasterServiceError as exc:
+                raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+            self._send_json(HTTPStatus.OK, {"ok": True, "turns": turns, "agent": agent})
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "owned":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            handle, action = parts[2], parts[3]
+            if action not in ("prompt", "retire"):
+                raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+            body = self._read_json()
+            service = self._owned()
+            master = load_master_service()
+            try:
+                if action == "prompt":
+                    text = body.get("text")
+                    if text is None:
+                        text = body.get("prompt")
+                    if text is None:
+                        text = body.get("body")
+                    if body.get("wait") is False:
+                        agent = service.prompt_async(handle, text)
+                        self._send_json(
+                            HTTPStatus.ACCEPTED,
+                            {"ok": True, "started": True, "agent": service.agent_view(agent)},
+                        )
+                        return
+                    result = service.prompt(handle, text)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "reply": result.get("reply") or "",
+                            "tokens": result.get("tokens"),
+                            "usage": result.get("usage"),
+                            "agent": service.agent_view(result["agent"]),
+                        },
+                    )
+                    return
+                agent = service.retire(handle, by=HUMAN_AUTHOR)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "agent": service.agent_view(agent)},
+                )
+                return
+            except master.MasterServiceError as exc:
+                raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+
+        if parts == ["api", "settings", "limits"]:
+            master = load_master_service()
+            if method == "GET":
+                try:
+                    info = master.limits_snapshot(self.board)
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True, **info})
+                return
+            if method == "PATCH":
+                body = self._read_json()
+                try:
+                    info = master.update_limits_in_db(self.board, body)
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True, **info})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if len(parts) >= 3 and parts[0] == "api" and parts[1] == "providers":
+            master = load_master_service()
+            if len(parts) == 4 and parts[3] == "install":
+                installer = {
+                    "opencode": master.opencode_backend,
+                    "cursor": master.cursor_backend,
+                }.get(parts[2].strip().lower())
+                if installer is None:
+                    raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+                if method == "GET":
+                    status = installer.install_status()
+                    command = installer.install_command()
+                    self._send_json(
+                        HTTPStatus.OK, {"ok": True, **status, "command": command}
+                    )
+                    return
+                if method == "POST":
+                    try:
+                        job = installer.start_install()
+                    except RuntimeError as exc:
+                        raise ApiError(HTTPStatus.CONFLICT, str(exc)) from None
+                    command = installer.install_command()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "job": {**job, "command": command}},
+                    )
+                    return
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+            if len(parts) == 4 and parts[3] == "models":
+                if method != "GET":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                service = getattr(self.server, "master", None)
+                try:
+                    models = master.provider_models(self.board, parts[2], service)
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True, "models": models})
+                return
+
+            if len(parts) == 4 and parts[3] == "credentials":
+                if method != "PUT":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                body = self._read_json()
+                try:
+                    master.set_provider_credentials(parts[2], body)
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if len(parts) == 5 and parts[3] == "credentials":
+                if method != "DELETE":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                try:
+                    master.delete_provider_credential(parts[2], parts[4])
+                except master.MasterServiceError as exc:
+                    raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
 
         if parts == ["api", "state"]:
             if method != "GET":
@@ -1140,6 +1336,7 @@ class BoardHTTPServer(ThreadingHTTPServer):
     def __init__(self, address, board):
         self.board = board
         self.stopped_by_request = False
+        self.master = None
         super().__init__(address, BoardHandler)
 
 
@@ -1203,6 +1400,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     bound_port = httpd.server_address[1]
+    master = None
+    try:
+        master = load_master_service().MasterService(board)
+        httpd.master = master
+        master.start_wake_loop()
+        board.log("master service ready for owned agents")
+    except Exception:
+        board.log("master service failed to start:\n" + traceback.format_exc())
     print(f"agent-board {board.VERSION}")
     print(f"web ui: {board_url(host, bound_port)}")
     print(f"db: {board.DB_PATH}")
@@ -1218,6 +1423,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nagent-board: web ui stopped")
     finally:
+        if master is not None:
+            try:
+                master.close()
+            except Exception:
+                pass
         httpd.server_close()
     return 0
 

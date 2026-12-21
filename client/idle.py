@@ -8,9 +8,11 @@ hooks. Run it when a turn's work is done:
 
 Status values are "busy" (working on a task), "online" (waiting for mail) and
 "offline" (stopped). The script posts kind=status body="online" (unless the
-author is already online; a busy author becomes online), refreshes the author's
-membership/session lease while it waits, and blocks until a message from another
-author arrives or an open ask is addressed to this author. It then consumes and
+author is already online; a busy author becomes online), registers a live idle
+listener with the board (heartbeat while it waits) so the roster shows online
+only while this script is running, refreshes the author's membership/session
+lease while it waits, and blocks until a message from another author arrives or
+an open ask is addressed to this author. It then consumes and
 prints the inbox and exits 0, so the agent can act on the new mail. Post status
 "busy" when you start active work on a task.
 
@@ -39,6 +41,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -103,6 +106,23 @@ def _idle_control(room: str, author: str) -> dict:
     return payload
 
 
+def _idle_token() -> str:
+    return f"idle-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+
+
+def _idle_presence(room: str, author: str, session: str | None, token: str) -> None:
+    payload = {"room": room, "author": author, "token": token}
+    payload.update(_session_payload(session))
+    _call("board_idle_presence", payload)
+
+
+def _release_idle(room: str, author: str, token: str) -> None:
+    try:
+        _call("board_idle_release", {"room": room, "author": author, "token": token})
+    except (Exception, SystemExit):
+        pass
+
+
 def _describe_timeout(seconds: int) -> str:
     if not seconds:
         return "never (until mail or retire)"
@@ -150,6 +170,8 @@ def main(argv=None) -> int:
     except server.BoardError as exc:
         return _fail(str(exc))
 
+    token = _idle_token()
+    registered = False
     online = False
     try:
         # Touch/validate membership first: a live session cannot be stolen here.
@@ -162,6 +184,8 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
             return 0
+        _idle_presence(room, author, session, token)
+        registered = True
         if _status_label(room, author) != "online":
             _post_status(room, author, session, "online")
         online = True
@@ -185,6 +209,9 @@ def main(argv=None) -> int:
 
         idle_since = time.monotonic()
         while True:
+            # Heartbeat the idle listener so the roster shows online only while
+            # this process is actually running and waiting.
+            _idle_presence(room, author, session, token)
             # Check the board's controls often so a timeout change or a retire
             # request from the human takes effect at once.
             control = _idle_control(room, author)
@@ -238,6 +265,9 @@ def main(argv=None) -> int:
         if online:
             _go_offline(room, author, session)
         return 130
+    finally:
+        if registered:
+            _release_idle(room, author, token)
 
 
 if __name__ == "__main__":

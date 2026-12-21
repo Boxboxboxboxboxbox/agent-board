@@ -27,6 +27,8 @@
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2A5 5 0 0 0 12 4l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20l1.2-1.2"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 5.6A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16.6 16.6 0 0 1-2.6 3.4M6.6 6.6C3.9 8.3 2.5 12 2.5 12s3.5 6.5 9.5 6.5a9.3 9.3 0 0 0 5.4-1.6"/><path d="M10 10a2.8 2.8 0 0 0 4 4"/><path d="M3 3l18 18"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.2 2"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 15H3l9-15z"/><path d="M12 9v4.5M12 16.5v.1"/></symbol>
@@ -46,6 +48,7 @@
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4M8.5 8.5h7M8.5 12.5h5"/></symbol>
     <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+    <symbol id="i-swarm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.4"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.6 7.3l3.4 3M17.4 7.3l-3.4 3M6.6 16.7l3.4-3M17.4 16.7l-3.4-3"/></symbol>
   </svg>
 
   <a class="skip-link" href="#main">Skip to main content</a>
@@ -106,13 +109,13 @@
         </span>
       </div>
 
-      <div class="sidebar-card">
-        <div class="eyebrow">Integration kit</div>
-        <h2>Bring an agent online</h2>
-        <p>Copy a prompt with this room, the MCP server path, and the board rules.</p>
-        <button class="btn btn-secondary btn-block" id="connect-btn-side" type="button">
+      <div class="sidebar-card" id="provider-card">
+        <div class="eyebrow">Providers</div>
+        <h2>Provider manager</h2>
+        <p id="provider-card-status">Loading providers…</p>
+        <button class="btn btn-secondary btn-block" id="provider-manage-btn-side" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
-          <span>Connect an agent</span>
+          <span>Manage providers</span>
         </button>
       </div>
     </aside>
@@ -138,19 +141,21 @@
                 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-edit"></use></svg>
               </button>
             </div>
+            <p class="swarm-sub" id="swarm-subtitle" hidden></p>
           </div>
         </div>
         <div class="topbar-actions">
-          <button class="icon-btn" id="refresh-btn" type="button" aria-label="Refresh board" title="Refresh">
-            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          <button class="btn btn-secondary" id="swarm-open-btn" type="button" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-swarm"></use></svg>
+            <span>Back to swarm manager</span>
           </button>
-          <button class="btn btn-secondary" id="copy-invite-btn" type="button">
-            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
-            <span>Copy prompt</span>
+          <button class="btn btn-secondary" id="swarm-back-btn" type="button" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+            <span>Back to room</span>
           </button>
-          <button class="btn btn-primary" id="connect-btn" type="button">
-            <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
-            <span>Connect agent</span>
+          <button class="btn btn-primary" id="swarm-spawn-btn" type="button" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span>Spawn agent</span>
           </button>
         </div>
       </header>
@@ -242,50 +247,11 @@
                 <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
               </button>
             </div>
-            <button class="btn btn-secondary btn-block" id="onboard-open-connect-btn" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
-              <span>Open full integration kit</span>
-            </button>
           </section>
         </div>
       </section>
 
       <section class="dashboard" id="dashboard" hidden aria-label="Room dashboard">
-        <section class="metrics-grid" aria-label="Room overview">
-          <article class="metric-card panel">
-            <div class="metric-head">
-              <span class="eyebrow">Agents</span>
-              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg></span>
-            </div>
-            <div class="metric-value" id="metric-agents">0</div>
-            <div class="metric-sub" id="metric-agents-sub">Waiting for the first agent</div>
-          </article>
-          <article class="metric-card panel">
-            <div class="metric-head">
-              <span class="eyebrow">Messages</span>
-              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg></span>
-            </div>
-            <div class="metric-value" id="metric-messages">0</div>
-            <div class="metric-sub" id="metric-messages-sub">Full room history</div>
-          </article>
-          <article class="metric-card panel">
-            <div class="metric-head">
-              <span class="eyebrow">Open asks</span>
-              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg></span>
-            </div>
-            <div class="metric-value" id="metric-asks">0</div>
-            <div class="metric-sub" id="metric-asks-sub">Nothing waiting</div>
-          </article>
-          <article class="metric-card panel">
-            <div class="metric-head">
-              <span class="eyebrow">File claims</span>
-              <span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
-            </div>
-            <div class="metric-value" id="metric-claims">0</div>
-            <div class="metric-sub" id="metric-claims-sub">No files claimed</div>
-          </article>
-        </section>
-
         <div class="workspace">
           <section class="feed-panel panel" aria-labelledby="feed-title">
             <div class="panel-head feed-head">
@@ -389,8 +355,9 @@
                   <div class="eyebrow">Connected</div>
                   <div class="title-line"><h2 id="agents-title">Agents</h2><span class="count-badge" id="agent-count">0</span></div>
                 </div>
-                <button class="icon-btn" id="rail-connect-btn" type="button" aria-label="Connect an agent" title="Connect an agent">
-                  <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                <button class="btn btn-primary btn-small" id="rail-connect-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+                  <span>Connect agent</span>
                 </button>
               </div>
               <div class="rail-control">
@@ -438,6 +405,167 @@
             </section>
           </aside>
         </div>
+      </section>
+
+      <section class="swarm" id="swarm-view" aria-labelledby="swarm-title" hidden>
+        <h2 class="sr-only" id="swarm-title">Swarm manager</h2>
+        <div class="swarm-banner" id="swarm-banner" role="status" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <span id="swarm-banner-text"></span>
+        </div>
+        <div class="swarm-banner" id="swarm-spawn-reason" role="status" hidden></div>
+        <div class="swarm-layout">
+        <aside class="panel swarm-panel master-dock" id="master-dock" aria-labelledby="master-dock-title">
+          <div class="panel-head compact master-dock-head">
+            <div class="master-dock-id">
+              <div class="eyebrow">Master agent</div>
+              <div class="title-line">
+                <h2 id="master-dock-title">Master chat</h2>
+                <span id="master-dock-state"></span>
+              </div>
+              <p class="master-dock-meta" id="master-dock-meta">Talk to this project's master agent on demand.</p>
+            </div>
+          </div>
+          <div class="master-empty" id="master-empty">
+            <span class="swarm-empty-icon-wrap" aria-hidden="true"><svg class="icon swarm-empty-icon"><use href="#i-swarm"></use></svg></span>
+            <h3>No master agent yet</h3>
+            <p>The master agent is an owned agent you can talk to here at any time. It coordinates the rooms in this project.</p>
+            <button class="btn btn-primary swarm-empty-btn" id="master-configure-btn" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>
+              <span>Configure master agent</span>
+            </button>
+            <p class="hint master-configure-reason" id="master-configure-reason" hidden></p>
+          </div>
+          <div class="master-chat" id="master-chat" hidden>
+            <div class="chat-log" id="master-log" role="log" aria-live="polite" aria-label="Master agent chat" tabindex="0"></div>
+            <form class="master-composer" id="master-form" novalidate>
+              <textarea id="master-input" rows="2" maxlength="32000" placeholder="Message the master agent…" aria-label="Message the master agent"></textarea>
+              <button class="btn btn-primary" id="master-send" type="submit">
+                <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+                <span>Send</span>
+              </button>
+            </form>
+            <p class="form-error master-error" id="master-error" role="alert" hidden></p>
+          </div>
+        </aside>
+        <div class="swarm-main">
+        <div class="swarm-grid">
+          <section class="panel swarm-panel swarm-usage-panel" aria-labelledby="swarm-usage-title">
+            <div class="panel-head compact">
+              <div>
+                <div class="eyebrow">Budget</div>
+                <div class="title-line">
+                  <h2 id="swarm-usage-title">Tokens this hour</h2>
+                  <span class="accent-current" id="swarm-usage-label">—</span>
+                </div>
+              </div>
+            </div>
+            <div class="swarm-meter" id="swarm-usage-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Token usage this hour">
+              <span class="swarm-meter-fill" id="swarm-usage-fill"></span>
+            </div>
+            <p class="hint swarm-usage-hint" id="swarm-usage-hint">All owned agents share one rolling hourly token budget.</p>
+          </section>
+          <section class="panel swarm-panel swarm-providers-panel" aria-labelledby="swarm-providers-title">
+            <div class="panel-head compact">
+              <div>
+                <div class="eyebrow">Backends</div>
+                <div class="title-line"><h2 id="swarm-providers-title">Providers</h2></div>
+              </div>
+              <button class="btn btn-ghost btn-small swarm-manage-btn" id="swarm-manage-providers-btn" type="button" title="Manage providers (global)">
+                <span>Manage</span>
+              </button>
+            </div>
+            <div class="swarm-provider-chips" id="swarm-provider-chips"></div>
+          </section>
+        </div>
+        <section class="panel swarm-panel swarm-agents-panel" aria-labelledby="swarm-agents-title">
+          <div class="panel-head compact">
+            <div>
+              <div class="eyebrow">Owned agents</div>
+              <div class="title-line">
+                <h2 id="swarm-agents-title">Agents in this project</h2>
+                <span class="count-badge" id="swarm-agent-count">0</span>
+              </div>
+            </div>
+            <button class="btn btn-secondary btn-small" id="swarm-refresh-btn" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-refresh"></use></svg>
+              <span>Refresh</span>
+            </button>
+          </div>
+          <div class="swarm-list" id="swarm-list"></div>
+        </section>
+        </div>
+        </div>
+      </section>
+
+      <section class="swarm providers-view" id="providers-view" aria-labelledby="providers-title" hidden>
+        <header class="swarm-head panel providers-head">
+          <div class="swarm-head-copy">
+            <h2 class="sr-only" id="providers-title">Provider manager</h2>
+            <p class="swarm-sub" id="providers-subtitle">Keys are write-only: saved to the system keyring and never shown again.</p>
+          </div>
+          <div class="swarm-head-actions">
+            <button class="btn btn-secondary" id="providers-back-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+              <span id="providers-back-label">Back to board</span>
+            </button>
+          </div>
+        </header>
+        <div class="swarm-grid providers-top-grid">
+          <section class="panel swarm-panel swarm-usage-panel providers-usage-panel" aria-labelledby="providers-usage-title">
+            <div class="panel-head compact">
+              <div>
+                <div class="eyebrow">Budget</div>
+                <div class="title-line">
+                  <h2 id="providers-usage-title">Tokens this hour</h2>
+                  <span class="accent-current" id="providers-usage-label">—</span>
+                </div>
+              </div>
+            </div>
+            <div class="swarm-meter provider-meter" id="providers-usage-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Token usage this hour">
+              <span class="swarm-meter-fill" id="providers-usage-fill"></span>
+            </div>
+            <p class="hint swarm-usage-hint">All owned agents share one rolling hourly token budget. At 100% every owned agent stops.</p>
+          </section>
+          <section class="panel swarm-panel providers-limits-panel" aria-labelledby="providers-limits-title">
+            <div class="panel-head compact">
+              <div>
+                <div class="eyebrow">Limits</div>
+                <div class="title-line">
+                  <h2 id="providers-limits-title">Budget and agents</h2>
+                </div>
+              </div>
+            </div>
+            <div class="provider-limits-grid providers-limits-body">
+              <div class="field field-compact">
+                <label for="limits-tokens-per-hour">Tokens per hour</label>
+                <input id="limits-tokens-per-hour" type="text" autocomplete="off" spellcheck="false" placeholder="2M" aria-describedby="limits-tokens-hint limits-tokens-error">
+                <p class="hint" id="limits-tokens-hint">Plain numbers or K/M, for example 10k or 1.5M.</p>
+                <p class="form-error" id="limits-tokens-error" role="alert" hidden></p>
+              </div>
+              <div class="field field-compact">
+                <label for="limits-per-project">Max agents per project</label>
+                <input id="limits-per-project" type="text" inputmode="numeric" autocomplete="off" placeholder="8">
+              </div>
+            </div>
+            <p class="form-error providers-limits-error" id="limits-error" role="alert" hidden></p>
+          </section>
+        </div>
+        <section class="panel swarm-panel providers-list-panel" aria-labelledby="providers-list-title">
+          <div class="panel-head compact">
+            <div>
+              <div class="eyebrow">Backends</div>
+              <div class="title-line">
+                <h2 id="providers-list-title">Providers</h2>
+              </div>
+            </div>
+          </div>
+          <div class="provider-settings-list" id="provider-settings-list"></div>
+          <p class="form-error providers-list-error" id="providers-error" role="alert" hidden></p>
+          <div class="provider-save-row">
+            <span class="hint" id="providers-status" role="status" aria-live="polite">Changes save automatically</span>
+          </div>
+        </section>
       </section>
     </main>
   </div>
@@ -974,6 +1102,9 @@
           </div>
           <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
         </div>
+        <p class="settings-providers-note">
+          <button class="inline-link" id="settings-open-providers-btn" type="button">Open the Provider manager</button>
+        </p>
         <div class="field">
           <label>Board server</label>
           <button class="btn btn-danger" id="shutdown-btn" type="button">
@@ -1159,6 +1290,131 @@
           <span>Save note</span>
         </button>
       </footer>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="spawn-dialog" aria-labelledby="spawn-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Owned agent</div>
+          <h2 id="spawn-title">Spawn an agent</h2>
+          <p id="spawn-subtitle">The master service starts the agent and wakes it when it gets mail.</p>
+        </div>
+        <button class="icon-btn" id="spawn-close" type="button" aria-label="Close spawn dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="spawn-form" novalidate>
+        <div class="spawn-project-line" id="spawn-project-label"></div>
+        <div class="connect-fields" id="spawn-fields">
+          <div class="field" id="spawn-room-field">
+            <label for="spawn-room">Room</label>
+            <select id="spawn-room"></select>
+          </div>
+          <div class="field">
+            <label for="spawn-provider">Provider</label>
+            <select id="spawn-provider"></select>
+          </div>
+        </div>
+        <div class="field" id="spawn-model-field">
+          <label for="spawn-model">Model</label>
+          <select id="spawn-model"></select>
+          <input id="spawn-model-custom" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="provider/model" hidden>
+          <p class="hint" id="spawn-model-hint">Models are limited to the provider's allowed models in the Provider manager.</p>
+        </div>
+        <div class="field">
+          <label for="spawn-brief">Brief <span class="optional">optional</span></label>
+          <textarea id="spawn-brief" rows="4" maxlength="4000" placeholder="Standing instructions: what this agent works on and how it should report back."></textarea>
+        </div>
+        <div class="field">
+          <label for="spawn-handle"><span id="spawn-handle-label">Handle</span> <span class="optional">optional</span></label>
+          <input id="spawn-handle" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="auto, for example builder-1">
+          <p class="hint" id="spawn-handle-hint">Board author name for the agent. Leave empty to let the service pick the next free name.</p>
+        </div>
+        <p class="form-error" id="spawn-error" role="alert" hidden></p>
+        <p class="hint spawn-reason" id="spawn-reason" role="status" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="spawn-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="spawn-submit" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span>Spawn agent</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal history-modal" id="history-dialog" aria-labelledby="history-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Owned agent</div>
+          <h2 id="history-title">Chat history</h2>
+          <p id="history-subtitle">Every prompt this agent got and every reply it gave.</p>
+        </div>
+        <button class="icon-btn" id="history-close" type="button" aria-label="Close chat history">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body history-body">
+        <div class="chat-log" id="history-log" role="log" aria-label="Chat history" tabindex="0"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="prompt-dialog" aria-labelledby="prompt-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Owned agent</div>
+          <h2 id="prompt-title">Prompt an agent</h2>
+          <p id="prompt-subtitle">Send a direct prompt to the owned agent. The master service wakes it at once.</p>
+        </div>
+        <button class="icon-btn" id="prompt-close" type="button" aria-label="Close prompt dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="prompt-form" novalidate>
+        <div class="field">
+          <label for="prompt-text">Prompt</label>
+          <textarea id="prompt-text" rows="4" maxlength="4000" placeholder="What should the agent do next?" required></textarea>
+        </div>
+        <p class="form-error" id="prompt-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="prompt-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="prompt-submit" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+            <span>Send prompt</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="owned-retire-dialog" aria-labelledby="owned-retire-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Owned agent</div>
+          <h2 id="owned-retire-title">Retire this agent?</h2>
+          <p>Retiring stops the owned agent and frees its provider slot. Its messages stay on the board.</p>
+        </div>
+        <button class="icon-btn" id="owned-retire-close" type="button" aria-label="Close retire dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <p class="confirm-copy">Retire <strong id="owned-retire-name">@agent</strong>? It disappears from the Swarm list and cannot be prompted again.</p>
+        <p class="form-error" id="owned-retire-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="owned-retire-cancel" type="button">Cancel</button>
+          <button class="btn btn-danger" id="owned-retire-confirm" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+            <span>Retire agent</span>
+          </button>
+        </div>
+      </div>
     </div>
   </dialog>
 

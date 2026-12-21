@@ -1,0 +1,2014 @@
+"""Tests for the Phase 2 step 1b schema and master service skeleton.
+
+Run with:
+    .venv/bin/python tests/test_owned.py -v
+    .venv/bin/python -m pytest tests/test_owned.py -v
+
+The tests use the deterministic FakeBackend from backends/fake.py (no network,
+no provider calls) and patch server.HOME / DB_PATH to a temp directory so the
+real ~/.agent-board board is never touched.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import server as board  # noqa: E402
+import master_service as ms  # noqa: E402
+import webui  # noqa: E402
+from backends import FakeBackend, ModelInfo, RunResult, StreamMessage  # noqa: E402
+
+
+def make_fake_keyring(*, priority=10, module="keyring.backends.SecretService"):
+    mod = types.ModuleType("keyring")
+    errors = types.ModuleType("keyring.errors")
+
+    class PasswordDeleteError(Exception):
+        pass
+
+    errors.PasswordDeleteError = PasswordDeleteError
+    store = {}
+    backend = type("Keyring", (), {"priority": priority, "__module__": module})()
+
+    def set_password(service, username, password):
+        store[(service, username)] = password
+
+    def get_password(service, username):
+        return store.get((service, username))
+
+    def delete_password(service, username):
+        if (service, username) not in store:
+            raise PasswordDeleteError("not found")
+        del store[(service, username)]
+
+    mod.get_keyring = lambda: backend
+    mod.set_password = set_password
+    mod.get_password = get_password
+    mod.delete_password = delete_password
+    mod.errors = errors
+    mod.store = store
+    return mod
+
+
+class MasterServiceTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="ab-owned-")
+        self.home = Path(self._tmp.name)
+        self._saved = (board.HOME, board.DB_PATH, board.LOG_PATH)
+        board.HOME = self.home
+        board.DB_PATH = self.home / "board.db"
+        board.LOG_PATH = self.home / "server.log"
+        board.init_db()
+        ms.clear_models_cache()
+        board.create_project({"id": "proj", "name": "Proj", "root_path": str(self.home)})
+        board.board_join({"room": "room1", "author": "human", "project": "proj"})
+
+    def tearDown(self):
+        ms.clear_models_cache()
+        board.HOME, board.DB_PATH, board.LOG_PATH = self._saved
+        self._tmp.cleanup()
+
+    @contextlib.contextmanager
+    def fake_keyring(self, **kwargs):
+        fake = make_fake_keyring(**kwargs)
+        with mock.patch.dict(
+            sys.modules, {"keyring": fake, "keyring.errors": fake.errors}
+        ):
+            yield fake
+
+    # -- helpers ---------------------------------------------------------
+
+    def enable_fake(self, max_agents=5, allowed_models=None, per_project=8):
+        self.write_setting(
+            "providers",
+            {
+                "fake": {
+                    "enabled": True,
+                    "max_agents": max_agents,
+                    "allowed_models": allowed_models if allowed_models is not None else ["fake-model"],
+                }
+            },
+        )
+        self.write_setting("per_project_max_agents", per_project)
+
+    def write_setting(self, key, value):
+        text = json.dumps(value)
+
+        def work(con):
+            con.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, text),
+            )
+
+        board._write(work)
+
+    def write_providers(self, text, mode=0o600):
+        path = self.home / "providers.toml"
+        if path.exists():
+            os.chmod(path, 0o600)
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+    def make_service(self, **kwargs):
+        service = ms.MasterService(board, **kwargs)
+        self.addCleanup(service.close)
+        return service
+
+    def add_project_and_room(self, project="other", room="room2"):
+        board.create_project({"id": project, "name": project, "root_path": str(self.home)})
+        board.board_join({"room": room, "author": "human", "project": project})
+
+    def query(self, sql, params=()):
+        return board._read(lambda con: [dict(row) for row in con.execute(sql, params)])
+
+    def http_request(self, base, method, path, body=None, headers=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(base + path, data=data, method=method, headers=dict(headers or {}))
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                return res.status, json.loads(res.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            payload = exc.read().decode("utf-8")
+            try:
+                return exc.code, json.loads(payload)
+            except json.JSONDecodeError:
+                return exc.code, {"raw": payload}
+
+    @contextlib.contextmanager
+    def running_server(self, with_master=True, service=None):
+        httpd = webui.BoardHTTPServer(("127.0.0.1", 0), board)
+        if with_master and service is None:
+            service = ms.MasterService(board)
+        if with_master:
+            httpd.master = service
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            yield base, httpd
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+            if service is not None:
+                service.close()
+
+
+class SchemaTest(MasterServiceTestCase):
+    def test_tables_and_one_master_per_project_index(self):
+        tables = {
+            row["name"]
+            for row in self.query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        self.assertTrue({"owned_agents", "token_usage", "settings"} <= tables, tables)
+        columns = {row["name"] for row in self.query("PRAGMA table_info(owned_agents)")}
+        self.assertEqual(
+            columns,
+            {
+                "handle", "project", "room", "role", "provider", "model", "provider_chat",
+                "brief", "state", "stop_reason", "spawned_by", "created_at", "last_run_at",
+                "last_error",
+            },
+        )
+        indexes = {row["name"] for row in self.query("PRAGMA index_list(owned_agents)")}
+        self.assertIn("one_master_per_project", indexes)
+
+        def insert_master(handle, state="idle"):
+            board._write(
+                lambda con: con.execute(
+                    "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                    "state, spawned_by, created_at) VALUES (?, 'proj', 'room1', 'master', "
+                    "'fake', 'fake-model', ?, 'human', ?)",
+                    (handle, state, board._now_iso()),
+                )
+            )
+
+        insert_master("master-1")
+        with self.assertRaises(Exception) as caught:
+            insert_master("master-2")
+        self.assertIn("UNIQUE", str(caught.exception).upper())
+        # Workers are not limited by the partial unique index.
+        for index in range(2):
+            board._write(
+                lambda con: con.execute(
+                    "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                    "state, spawned_by, created_at) VALUES (?, 'proj', 'room1', 'worker', "
+                    "'fake', 'fake-model', 'idle', 'human', ?)",
+                    (f"worker-{index}", board._now_iso()),
+                )
+            )
+        # Retiring the master frees the slot for another master.
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'retired' WHERE handle = 'master-1'"
+            )
+        )
+        insert_master("master-2")
+
+    def test_old_database_upgrades_with_the_new_tables(self):
+        legacy = self.home / "legacy.db"
+        import sqlite3
+
+        con = sqlite3.connect(str(legacy))
+        con.execute("CREATE TABLE rooms (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, purpose TEXT)")
+        con.commit()
+        con.close()
+        old_db = board.DB_PATH
+        board.DB_PATH = legacy
+        try:
+            board.init_db()
+            tables = {
+                row["name"]
+                for row in self.query("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            self.assertTrue({"owned_agents", "token_usage", "settings"} <= tables)
+        finally:
+            board.DB_PATH = old_db
+
+
+class PresenceTest(MasterServiceTestCase):
+    def roster_entry(self, author, room="room1"):
+        _, payload = board.board_roster({"room": room})
+        for entry in payload.get("roster", []):
+            if entry.get("author") == author:
+                return entry
+        return None
+
+    def test_online_status_requires_live_idle_listener(self):
+        board.board_join({"room": "room1", "author": "worker-1"})
+        board.board_post(
+            {"room": "room1", "author": "worker-1", "kind": "status", "body": "online"}
+        )
+        entry = self.roster_entry("worker-1")
+        self.assertIsNotNone(entry)
+        self.assertFalse(entry["online"], entry)
+        self.assertEqual(entry["state"], "offline")
+
+        token = f"idle-{os.getpid()}-first"
+        board.board_idle_presence({"room": "room1", "author": "worker-1", "token": token})
+        entry = self.roster_entry("worker-1")
+        self.assertTrue(entry["online"], entry)
+        self.assertTrue(entry["idle_live"], entry)
+        self.assertEqual(entry["state"], "online")
+
+        _, wrong = board.board_idle_release(
+            {"room": "room1", "author": "worker-1", "token": "idle-wrong"}
+        )
+        self.assertFalse(wrong["released"])
+        self.assertTrue(self.roster_entry("worker-1")["online"])
+
+        _, released = board.board_idle_release(
+            {"room": "room1", "author": "worker-1", "token": token}
+        )
+        self.assertTrue(released["released"])
+        entry = self.roster_entry("worker-1")
+        self.assertFalse(entry["online"], entry)
+        self.assertFalse(entry["idle_live"], entry)
+        self.assertEqual(entry["state"], "offline")
+
+        token = f"idle-{os.getpid()}-second"
+        board.board_idle_presence({"room": "room1", "author": "worker-1", "token": token})
+        stale = board._now_iso(-board.IDLE_PRESENCE_LEASE_S - 1)
+        board._write(
+            lambda con: con.execute(
+                "UPDATE members SET idle_seen_at = ? "
+                "WHERE room = 'room1' AND author = 'worker-1'",
+                (stale,),
+            )
+        )
+        entry = self.roster_entry("worker-1")
+        self.assertFalse(entry["online"], entry)
+        self.assertEqual(entry["state"], "offline")
+
+    def test_busy_status_and_stale_session(self):
+        board.board_join({"room": "room1", "author": "worker-2", "session": "sess-busy"})
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "worker-2",
+                "kind": "status",
+                "body": "busy",
+                "session": "sess-busy",
+            }
+        )
+        entry = self.roster_entry("worker-2")
+        self.assertTrue(entry["online"], entry)
+        self.assertTrue(entry["busy"], entry)
+        self.assertEqual(entry["state"], "busy")
+
+        stale = board._now_iso(-board.SESSION_LEASE_S - 1)
+        board._write(
+            lambda con: con.execute(
+                "UPDATE members SET seen_at = ?, idle_token = NULL, idle_seen_at = NULL "
+                "WHERE room = 'room1' AND author = 'worker-2'",
+                (stale,),
+            )
+        )
+        entry = self.roster_entry("worker-2")
+        self.assertEqual(entry["session_state"], "stale")
+        self.assertFalse(entry["online"], entry)
+        self.assertFalse(entry["busy"], entry)
+        self.assertEqual(entry["state"], "offline")
+
+    def test_owned_agent_roster_exempt_from_idle_listener(self):
+        created = board._now_iso()
+
+        def insert_owned(state):
+            board._write(
+                lambda con: con.execute(
+                    "INSERT OR REPLACE INTO owned_agents (handle, project, room, role, provider, "
+                    "model, state, stop_reason, spawned_by, created_at) "
+                    "VALUES ('owned-1', 'proj', 'room1', 'worker', 'fake', 'fake-model', ?, NULL, "
+                    "'human', ?)",
+                    (state, created),
+                )
+            )
+
+        insert_owned("idle")
+        entry = self.roster_entry("owned-1")
+        self.assertIsNotNone(entry, "owned agent should be listed before its first post")
+        self.assertTrue(entry["owned"], entry)
+        self.assertTrue(entry["online"], entry)
+        self.assertFalse(entry["busy"], entry)
+        self.assertEqual(entry["state"], "online")
+        self.assertEqual(entry["owned_state"], "idle")
+
+        board._write(
+            lambda con: con.execute("UPDATE owned_agents SET state = 'running' WHERE handle = 'owned-1'")
+        )
+        entry = self.roster_entry("owned-1")
+        self.assertTrue(entry["online"], entry)
+        self.assertTrue(entry["busy"], entry)
+        self.assertEqual(entry["state"], "busy")
+
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'stopped', stop_reason = 'error' "
+                "WHERE handle = 'owned-1'"
+            )
+        )
+        entry = self.roster_entry("owned-1")
+        self.assertFalse(entry["online"], entry)
+        self.assertFalse(entry["busy"], entry)
+        self.assertEqual(entry["state"], "offline")
+        self.assertEqual(entry["owned_stop_reason"], "error")
+
+        board._write(
+            lambda con: con.execute("UPDATE owned_agents SET state = 'retired' WHERE handle = 'owned-1'")
+        )
+        self.assertIsNone(self.roster_entry("owned-1"))
+
+    def _idle_env(self):
+        env = dict(os.environ, AGENT_BOARD_HOME=str(self.home))
+        env.pop("AGENT_BOARD_DB", None)
+        return env
+
+    @staticmethod
+    def _stop_process(proc):
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+    def _start_idle(self, author, timeout_s):
+        board.board_join({"room": "room1", "author": author})
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = ? WHERE id = 'room1'", (timeout_s,)
+            )
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "client" / "idle.py"), "room1", "--as", author],
+            cwd=str(ROOT),
+            env=self._idle_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self._stop_process, proc)
+        return proc
+
+    def _wait_for_online(self, author, want_online, timeout=5.0):
+        deadline = time.time() + timeout
+        entry = None
+        while time.time() < deadline:
+            entry = self.roster_entry(author)
+            if entry is not None and bool(entry.get("online")) == want_online:
+                return entry
+            time.sleep(0.05)
+        want = "online" if want_online else "offline"
+        self.fail(f"{author} did not become {want}: {entry!r}")
+
+    def test_idle_script_registers_heartbeats_and_releases_listener(self):
+        proc = self._start_idle("idler-1", 2)
+        entry = self._wait_for_online("idler-1", True)
+        self.assertTrue(entry["idle_live"], entry)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("online in #room1", err)
+        entry = self.roster_entry("idler-1")
+        self.assertFalse(entry["online"], entry)
+        self.assertFalse(entry["idle_live"], entry)
+        self.assertEqual(entry["state"], "offline")
+
+    @unittest.skipIf(os.name == "nt", "pid liveness check is skipped on Windows")
+    def test_killed_idle_script_drops_online(self):
+        proc = self._start_idle("idler-2", 0)
+        self._wait_for_online("idler-2", True)
+        proc.kill()
+        proc.wait(timeout=5)
+        entry = self._wait_for_online("idler-2", False, timeout=3.0)
+        self.assertEqual(entry["state"], "offline")
+
+
+class ProvidersFileTest(MasterServiceTestCase):
+    def test_missing_file_means_no_credentials(self):
+        self.assertEqual(ms.load_providers(self.home / "providers.toml"), {})
+
+    def test_insecure_mode_is_refused_without_leaking_secrets(self):
+        path = self.write_providers('[providers.fake]\napi_key = "super-secret-xyz"\n', mode=0o644)
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            ms.load_providers(path)
+        self.assertIn("0600", str(caught.exception))
+        self.assertNotIn("super-secret-xyz", str(caught.exception))
+        os.chmod(path, 0o600)
+        with self.fake_keyring() as fake:
+            loaded = ms.load_providers(path)
+            self.assertNotIn("api_key", loaded["fake"])
+            self.assertEqual(
+                fake.store[("agent-board", "provider:fake:api_key")],
+                "super-secret-xyz",
+            )
+            self.assertNotIn("super-secret-xyz", path.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_legacy_secrets_import_once_and_rewrite_without_them(self):
+        path = self.write_providers(
+            "[providers.cursor]\n"
+            'api_key = "legacy-cursor-key"\n'
+            'model = "auto"\n'
+            "[providers.opencode]\n"
+            'password = "legacy-opencode-password"\n'
+            'base_url = "http://127.0.0.1:4096"\n'
+        )
+        with self.fake_keyring() as fake:
+            loaded = ms.load_providers(path)
+            self.assertEqual(
+                loaded,
+                {
+                    "cursor": {"model": "auto"},
+                    "opencode": {"base_url": "http://127.0.0.1:4096"},
+                },
+            )
+            self.assertEqual(
+                fake.store,
+                {
+                    ("agent-board", "provider:cursor:api_key"): "legacy-cursor-key",
+                    ("agent-board", "provider:opencode:password"): "legacy-opencode-password",
+                },
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("legacy-cursor-key", text)
+            self.assertNotIn("legacy-opencode-password", text)
+            self.assertIn('model = "auto"', text)
+            self.assertIn('base_url = "http://127.0.0.1:4096"', text)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            # A newer keyring value is not overwritten by a stale file (already rewritten).
+            fake.store[("agent-board", "provider:cursor:api_key")] = "newer-key"
+            self.assertEqual(ms.load_providers(path), loaded)
+            self.assertEqual(
+                fake.store[("agent-board", "provider:cursor:api_key")], "newer-key"
+            )
+
+    def test_legacy_secrets_refused_without_keyring(self):
+        path = self.write_providers(
+            '[providers.cursor]\napi_key = "legacy-secret-value"\n'
+        )
+        with mock.patch.dict(sys.modules, {"keyring": None}):
+            with self.assertRaises(ms.MasterServiceError) as caught:
+                ms.load_providers(path)
+        message = str(caught.exception)
+        self.assertIn("keyring", message.lower())
+        self.assertNotIn("legacy-secret-value", message)
+        # The legacy file is untouched when import is refused.
+        self.assertIn("legacy-secret-value", path.read_text(encoding="utf-8"))
+
+    def test_modes_other_than_0600_are_refused(self):
+        for mode in (0o640, 0o604, 0o400, 0o700):
+            path = self.write_providers("[providers.fake]\n", mode=mode)
+            with self.assertRaises(ms.MasterServiceError, msg=oct(mode)):
+                ms.load_providers(path)
+
+    def test_table_styles_and_invalid_toml(self):
+        path = self.write_providers('[backends.opencode]\nbase_url = "http://x"\n')
+        self.assertEqual(ms.load_providers(path), {"opencode": {"base_url": "http://x"}})
+        path = self.write_providers('[fake]\nreplies = ["hi"]\n')
+        self.assertEqual(ms.load_providers(path), {"fake": {"replies": ["hi"]}})
+        path = self.write_providers("this is not = [toml\n")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            ms.load_providers(path)
+        self.assertIn("TOML", str(caught.exception))
+
+    def test_providers_public_never_returns_secret_values(self):
+        self.write_providers('[providers.fake]\napi_key = "very-secret-key"\nreplies = ["hidden"]\n')
+        self.enable_fake()
+        with self.fake_keyring() as fake:
+            service = self.make_service()
+            info = service.providers_public()
+            text = json.dumps(info)
+            self.assertNotIn("very-secret-key", text)
+            self.assertNotIn("hidden", text)
+            fake_info = info["fake"]
+            self.assertTrue(fake_info["configured"])
+            self.assertTrue(fake_info["ready"])
+            self.assertEqual(fake_info["max_agents"], 5)
+            self.assertEqual(fake_info["live_agents"], 0)
+            self.assertEqual(fake_info["credential_fields"], [])
+            self.assertIsNone(fake_info["installed"])
+            self.assertIsNone(fake_info["version"])
+            self.assertIsNone(fake_info["path"])
+            self.assertIsNone(fake_info["install_command"])
+            self.assertIsNone(service.snapshot()["config_error"])
+            self.assertEqual(
+                fake.store[("agent-board", "provider:fake:api_key")],
+                "very-secret-key",
+            )
+
+            os.chmod(self.home / "providers.toml", 0o644)
+            snap = service.snapshot()
+            self.assertIn("0600", snap["config_error"])
+            self.assertFalse(snap["providers"]["fake"]["configured"])
+            self.assertNotIn("very-secret-key", json.dumps(snap))
+            with self.assertRaises(ms.MasterServiceError) as caught:
+                service.spawn("proj", "room1", "fake", "fake-model")
+            self.assertIn("0600", str(caught.exception))
+
+
+class LimitsTest(MasterServiceTestCase):
+    def test_defaults_and_overrides(self):
+        limits = board._read(ms.load_limits)
+        self.assertEqual(limits["tokens_per_hour"], 2_000_000)
+        self.assertEqual(limits["per_project_max_agents"], 8)
+        self.assertTrue(limits["providers"]["opencode"]["enabled"])
+        self.assertFalse(limits["providers"]["omniroute"]["enabled"])
+        self.assertEqual(
+            limits["providers"]["opencode"]["allowed_models"],
+            ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
+        )
+        self.assertEqual(
+            limits["providers"]["cursor"]["allowed_models"], ["default", "composer-2.5"]
+        )
+
+        self.write_setting("providers", {"fake": {"enabled": True, "max_agents": 3, "allowed_models": ["a", "b"]}})
+        self.write_setting("per_project_max_agents", 2)
+        self.write_setting("limits", {"providers": {"fake": {"max_agents": 4}}, "tokens_per_hour": 5000})
+        limits = board._read(ms.load_limits)
+        self.assertEqual(limits["providers"]["fake"], {"enabled": True, "max_agents": 4, "allowed_models": ["a", "b"]})
+        self.assertEqual(limits["per_project_max_agents"], 2)
+        self.assertEqual(limits["tokens_per_hour"], 5000)
+
+    def test_invalid_settings_json_is_reported(self):
+        board._write(lambda con: con.execute("INSERT INTO settings (key, value) VALUES ('providers', '{bad')"))
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            board._read(ms.load_limits)
+        self.assertIn("valid JSON", str(caught.exception))
+
+    def test_string_allowed_models_is_normalised(self):
+        self.write_setting("providers", {"fake": {"enabled": True, "max_agents": 1, "allowed_models": "*"}})
+        limits = board._read(ms.load_limits)
+        self.assertEqual(limits["providers"]["fake"]["allowed_models"], ["*"])
+
+    def test_cursor_auto_is_read_as_catalogue_default(self):
+        self.write_setting(
+            "providers",
+            {"cursor": {"enabled": True, "max_agents": 2, "allowed_models": ["auto", "default", "composer-2"]}},
+        )
+        limits = board._read(ms.load_limits)
+        self.assertEqual(limits["providers"]["cursor"]["allowed_models"], ["default", "composer-2"])
+
+
+class SpawnTest(MasterServiceTestCase):
+    def test_spawn_and_list_with_fake_backend(self):
+        self.write_providers('[providers.fake]\nreplies = ["pong"]\ntotal_tokens = 77\n')
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model", brief="be brief", spawned_by="human")
+        self.assertEqual(agent["handle"], "fake-1")
+        self.assertEqual(agent["project"], "proj")
+        self.assertEqual(agent["room"], "room1")
+        self.assertEqual(agent["role"], "worker")
+        self.assertEqual(agent["provider"], "fake")
+        self.assertEqual(agent["model"], "fake-model")
+        self.assertEqual(agent["state"], "idle")
+        self.assertEqual(agent["brief"], "be brief")
+        self.assertEqual(agent["spawned_by"], "human")
+        self.assertTrue(agent["provider_chat"])
+        # The brief is sent as the first prompt during spawn.
+        self.assertIsNotNone(agent["last_run_at"])
+        self.assertEqual([a["handle"] for a in service.list()], ["fake-1"])
+        self.assertEqual([a["handle"] for a in service.list(project="proj")], ["fake-1"])
+        self.assertEqual(service.list(project="default"), [])
+
+        second = service.spawn("proj", "room1", "fake", "", brief="uses default model")
+        self.assertEqual(second["handle"], "fake-2")
+        self.assertEqual(second["model"], "fake-model")
+        self.assertEqual([a["handle"] for a in service.list()], ["fake-1", "fake-2"])
+
+    def test_provider_config_gets_credentials_and_agent_board_mcp_server(self):
+        self.write_providers('[providers.fake]\nreplies = ["captured"]\n')
+        self.enable_fake()
+        captured = []
+
+        def factory(provider, settings):
+            captured.append((provider, dict(settings)))
+            return ms.create_backend(provider, settings)
+
+        service = self.make_service(backend_factory=factory)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        provider, settings = captured[0]
+        self.assertEqual(provider, "fake")
+        self.assertEqual(settings["replies"], ["captured"])
+        self.assertEqual(settings["handle"], agent["handle"])
+        self.assertEqual(settings["room"], "room1")
+        server_entry = settings["mcpServers"]["agent-board"]
+        self.assertTrue(server_entry["command"])
+        self.assertTrue(str(server_entry["args"][0]).endswith("server.py"))
+        self.assertEqual(server_entry["env"]["AGENT_BOARD_HANDLE"], agent["handle"])
+        self.assertEqual(server_entry["env"]["AGENT_BOARD_ROOM"], "room1")
+
+    def test_mcp_servers_passed_to_create_and_resume(self):
+        self.write_providers('[providers.fake]\nreplies = ["one", "two"]\n')
+        self.enable_fake()
+        calls = []
+
+        class RecordingBackend(FakeBackend):
+            def create(self, cwd, *, name=None, model, mcp_servers=None):
+                calls.append(("create", name, mcp_servers))
+                return super().create(cwd, name=name, model=model, mcp_servers=mcp_servers)
+
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None):
+                calls.append(("resume", agent_id, mcp_servers))
+                return super().resume(cwd, agent_id, model=model, mcp_servers=mcp_servers)
+
+        service = self.make_service(backend_factory=lambda provider, settings: RecordingBackend())
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        expected = ms.agent_mcp_servers(board, agent["handle"], "room1")
+        self.assertEqual(calls[0][0], "create")
+        self.assertEqual(calls[0][1], agent["handle"])
+        self.assertEqual(calls[0][2], expected)
+        entry = expected["agent-board"]
+        self.assertTrue(str(entry["args"][0]).endswith("server.py"))
+        self.assertEqual(
+            entry["env"],
+            {
+                "AGENT_BOARD_HANDLE": agent["handle"],
+                "AGENT_BOARD_ROOM": "room1",
+                "AGENT_BOARD_HOME": str(board.HOME),
+                "AGENT_BOARD_DB": str(board.DB_PATH),
+            },
+        )
+        service.prompt(agent["handle"], "hello")
+        self.assertEqual(calls[1][0], "resume")
+        self.assertEqual(calls[1][1], agent["provider_chat"])
+        self.assertEqual(calls[1][2], expected)
+
+        # A fresh service resumes the stored provider chat and still passes MCP config.
+        calls.clear()
+        restarted = self.make_service(backend_factory=lambda provider, settings: RecordingBackend())
+        restarted.prompt(agent["handle"], "again")
+        self.assertEqual([call[0] for call in calls], ["resume"])
+        self.assertEqual(calls[0][2], expected)
+
+    def test_handles_skip_existing_members_and_retired_rows(self):
+        self.enable_fake()
+        board.board_join({"room": "room1", "author": "fake-1", "project": "proj"})
+        service = self.make_service()
+        first = service.spawn("proj", "room1", "fake", "fake-model")
+        self.assertEqual(first["handle"], "fake-2")
+        service.retire(first["handle"])
+        second = service.spawn("proj", "room1", "fake", "fake-model")
+        self.assertEqual(second["handle"], "fake-3")
+
+    def test_disabled_and_unknown_providers_are_refused(self):
+        self.enable_fake(max_agents=2)
+        board._write(
+            lambda con: con.execute(
+                "UPDATE settings SET value = ? WHERE key = 'providers'",
+                (json.dumps({"fake": {"enabled": False, "max_agents": 2, "allowed_models": ["*"]}}),),
+            )
+        )
+        service = self.make_service()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model")
+        self.assertIn("disabled", str(caught.exception))
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "nope", "fake-model")
+        self.assertIn("not configured", str(caught.exception))
+
+    def test_optional_requested_handle(self):
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model", handle="builder-1")
+        self.assertEqual(agent["handle"], "builder-1")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model", handle="builder-1")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already taken", str(caught.exception))
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model", handle="human")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_allowed_models_are_enforced(self):
+        self.enable_fake(allowed_models=["fake-model", "other-model"])
+        service = self.make_service()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "forbidden-model")
+        self.assertIn("not allowed", str(caught.exception))
+        self.assertEqual(service.list(), [])
+        ok = service.spawn("proj", "room1", "fake", "other-model")
+        self.assertEqual(ok["model"], "other-model")
+
+    def test_wildcard_model_allows_any_model(self):
+        self.enable_fake(allowed_models=["*"])
+        service = self.make_service()
+        ok = service.spawn("proj", "room1", "fake", "any-model-at-all")
+        self.assertEqual(ok["model"], "any-model-at-all")
+
+    def test_provider_max_agents_limit(self):
+        self.enable_fake(max_agents=1, per_project=5)
+        service = self.make_service()
+        service.spawn("proj", "room1", "fake", "fake-model")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model")
+        message = str(caught.exception)
+        self.assertIn("limit", message)
+        self.assertIn("1/1", message)
+        # Retiring frees the provider slot.
+        service.retire("fake-1")
+        self.assertEqual(service.spawn("proj", "room1", "fake", "fake-model")["handle"], "fake-2")
+
+    def test_per_project_max_agents_limit(self):
+        self.enable_fake(max_agents=5, per_project=1)
+        service = self.make_service()
+        service.spawn("proj", "room1", "fake", "fake-model")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model")
+        self.assertIn("project proj is at its limit", str(caught.exception))
+        self.add_project_and_room()
+        other = service.spawn("other", "room2", "fake", "fake-model")
+        self.assertEqual(other["project"], "other")
+        self.assertEqual(other["handle"], "fake-2")
+
+    def test_unknown_project_room_and_wrong_project(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("missing", "room1", "fake", "fake-model")
+        self.assertEqual(caught.exception.status, 404)
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "missing", "fake", "fake-model")
+        self.assertEqual(caught.exception.status, 404)
+        self.add_project_and_room()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room2", "fake", "fake-model")
+        self.assertIn("belongs to project", str(caught.exception))
+
+    def test_brief_and_model_validation(self):
+        self.enable_fake(allowed_models=["*"])
+        service = self.make_service()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "x", brief="a" * (17 * 1024))
+        self.assertIn("brief is too large", str(caught.exception))
+        with self.assertRaises(ms.MasterServiceError):
+            service.spawn("proj", "room1", "", "x")
+
+
+class PromptRetireTest(MasterServiceTestCase):
+    def test_prompt_uses_scripted_replies_and_records_usage(self):
+        self.write_providers('[providers.fake]\nreplies = ["first reply", "second reply"]\ntotal_tokens = [40, 60]\n')
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        first = service.prompt(agent["handle"], "hello")
+        self.assertEqual(first["reply"], "first reply")
+        self.assertEqual(first["status"], "finished")
+        self.assertEqual(first["tokens"], 40)
+        self.assertEqual(first["usage"], {"total_tokens": 40})
+        self.assertEqual(first["agent"]["state"], "idle")
+        self.assertIsNotNone(first["agent"]["last_run_at"])
+        self.assertIsNone(first["agent"]["last_error"])
+        second = service.prompt(agent["handle"], "again")
+        self.assertEqual(second["reply"], "second reply")
+        self.assertEqual(second["tokens"], 60)
+        rows = self.query("SELECT handle, project, provider, model, tokens FROM token_usage ORDER BY id")
+        self.assertEqual(
+            rows,
+            [
+                {"handle": agent["handle"], "project": "proj", "provider": "fake", "model": "fake-model", "tokens": 40},
+                {"handle": agent["handle"], "project": "proj", "provider": "fake", "model": "fake-model", "tokens": 60},
+            ],
+        )
+        snap = service.snapshot(project="proj")
+        self.assertEqual(snap["usage"], {"tokens_hour": 100, "tokens_per_hour": 2_000_000})
+        self.assertEqual(snap["owned"][0]["tokens_hour"], 100)
+        self.assertNotIn("brief", snap["owned"][0])
+        self.assertNotIn("provider_chat", snap["owned"][0])
+
+    def test_prompt_validation_and_unknown_handle(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt("nobody", "hi")
+        self.assertEqual(caught.exception.status, 404)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt(agent["handle"], "   ")
+        self.assertIn("text is required", str(caught.exception))
+        with self.assertRaises(ms.MasterServiceError):
+            service.prompt(agent["handle"], "x" * (33 * 1024))
+
+    def test_retire_hides_agent_and_blocks_prompts(self):
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        retired = service.retire(agent["handle"])
+        self.assertEqual(retired["state"], "retired")
+        self.assertEqual(retired["stop_reason"], "human")
+        self.assertEqual(service.list(), [])
+        self.assertEqual([a["handle"] for a in service.list(include_retired=True)], [agent["handle"]])
+        self.assertEqual(service.retire(agent["handle"])["state"], "retired")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt(agent["handle"], "hello")
+        self.assertEqual(caught.exception.status, 404)
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.retire("missing")
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_retire_by_master_sets_stop_reason(self):
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        retired = service.retire(agent["handle"], by="master-1")
+        self.assertEqual(retired["stop_reason"], "master")
+
+    def test_failed_turn_stops_agent_and_records_error(self):
+        self.enable_fake()
+
+        class FailingAgent:
+            agent_id = "fake-chat"
+
+            def send(self, prompt, *, model=None, on_delta=None):
+                return FailingRun()
+
+        class FailingRun:
+            id = "run-1"
+            status = "error"
+            total_tokens = 0
+
+            def messages(self):
+                yield StreamMessage(type="status", status="error", text="provider exploded")
+
+            def wait(self):
+                return RunResult(status="error", usage=None)
+
+            def cancel(self):
+                return None
+
+            def text(self):
+                return ""
+
+        class FailingBackend(FakeBackend):
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None):
+                return FailingAgent()
+
+        service = self.make_service(backend_factory=lambda provider, settings: FailingBackend())
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt(agent["handle"], "hello")
+        self.assertIn("provider exploded", str(caught.exception))
+        row = service.list(include_retired=True)[0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertEqual(row["stop_reason"], "error")
+        self.assertIn("provider exploded", row["last_error"])
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt(agent["handle"], "again", source="wake")
+        self.assertIn("stopped", str(caught.exception))
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.prompt(agent["handle"], "again")
+        self.assertIn("provider exploded", str(caught.exception))
+
+
+class WakeLoopTest(MasterServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enable_fake()
+        self.service = self.make_service()
+        self.agent = self.service.spawn("proj", "room1", "fake", "fake-model")
+        self.handle = self.agent["handle"]
+        self.prompts = []
+        real_prompt = self.service.prompt
+
+        def recording_prompt(handle, text, **kwargs):
+            self.prompts.append((handle, text))
+            return real_prompt(handle, text, **kwargs)
+
+        self.service.prompt = recording_prompt
+        board.board_join({"room": "room1", "author": "worker-2"})
+
+    def post(self, author, body, kind="note", to=None):
+        args = {"room": "room1", "author": author, "kind": kind, "body": body}
+        if to:
+            args["to"] = to
+        board.board_post(args)
+
+    def tick(self):
+        return self.service.wake_tick(background=False)
+
+    def test_addressed_mail_wakes_once_then_again_for_new_mail(self):
+        self.assertEqual(self.tick(), [])
+        self.post("worker-2", "please review api.py", to=self.handle)
+        self.assertEqual(self.tick(), [self.handle])
+        self.assertEqual(len(self.prompts), 1)
+        text = self.prompts[0][1]
+        self.assertIn("please review api.py", text)
+        self.assertIn("board_inbox", text)
+        self.assertIn("never post status", text)
+        self.assertEqual(self.query("SELECT state FROM owned_agents")[0]["state"], "idle")
+        self.assertEqual(self.tick(), [], "same mail must not wake twice")
+        self.post("human", "one more thing", to=self.handle)
+        self.assertEqual(self.tick(), [self.handle])
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_quiet_and_unaddressed_agent_notes_do_not_wake(self):
+        self.post("worker-2", "busy", kind="status")
+        self.post("worker-2", "found the bug in parser.py")
+        self.post("worker-2", "note for someone else", to="worker-3")
+        self.post("worker-2", "token usage 60%", kind="status", to=self.handle)
+        self.assertEqual(self.tick(), [])
+
+    def test_human_posts_and_open_tasks_wake(self):
+        self.post("human", "everyone: rebase on main")
+        self.assertEqual(self.tick(), [self.handle])
+        self.post("worker-2", "write tests for api.py", kind="task")
+        self.assertEqual(self.tick(), [self.handle])
+
+    def test_inbox_cursor_and_spawn_time_bound_due_mail(self):
+        self.post("human", "before the second agent existed")
+        board._write(
+            lambda con: con.execute(
+                "UPDATE messages SET created_at = ? WHERE seq = (SELECT MAX(seq) FROM messages)",
+                (board._now_iso(-60),),
+            )
+        )
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET created_at = ? WHERE handle = ?",
+                (board._now_iso(-120), self.handle),
+            )
+        )
+        later = self.service.spawn("proj", "room1", "fake", "fake-model")
+        woken = self.tick()
+        self.assertIn(self.handle, woken)
+        self.assertNotIn(later["handle"], woken)
+
+        self.post("worker-2", "read already", to=self.handle)
+        max_seq = self.query("SELECT MAX(seq) AS s FROM messages")[0]["s"]
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO members (room, author, joined_at, seen_at, cursor) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(room, author) DO UPDATE SET cursor = excluded.cursor",
+                ("room1", self.handle, board._now_iso(), board._now_iso(), max_seq),
+            )
+        )
+        self.service._wake_seen.clear()
+        self.assertEqual(self.tick(), [])
+
+    def test_stopped_agents_and_spent_budget_are_not_woken(self):
+        self.write_setting("tokens_per_hour", 100)
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO token_usage (at, handle, project, provider, model, tokens) VALUES (?, ?, ?, ?, ?, ?)",
+                (board._now_iso(), self.handle, "proj", "fake", "fake-model", 150),
+            )
+        )
+        self.post("human", "wake up", to=self.handle)
+        self.assertEqual(self.tick(), [])
+        self.write_setting("tokens_per_hour", 1_000_000)
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'stopped', stop_reason = 'error' WHERE handle = ?",
+                (self.handle,),
+            )
+        )
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.prompts, [])
+
+    def test_background_wake_loop_runs_turns(self):
+        self.service.start_wake_loop(interval=0.05)
+        self.post("human", "ping", to=self.handle)
+        deadline = time.time() + 5
+        while time.time() < deadline and (not self.prompts or self.service._waking):
+            time.sleep(0.05)
+        self.service.stop_wake_loop()
+        self.assertEqual(self.service._waking, set())
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_owned_mcp_server_gets_owned_instructions_without_board_wait(self):
+        sent = []
+        with mock.patch.object(board, "respond", side_effect=lambda mid, result: sent.append(result)):
+            with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": self.handle}):
+                board.handle({"method": "initialize", "id": 1, "params": {}})
+                board.handle({"method": "tools/list", "id": 2})
+            with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": ""}):
+                board.handle({"method": "initialize", "id": 3, "params": {}})
+                board.handle({"method": "tools/list", "id": 4})
+        owned_init, owned_tools, plain_init, plain_tools = sent
+        self.assertIn("owned agent", owned_init["instructions"])
+        self.assertNotIn("idle.py posts online", owned_init["instructions"])
+        self.assertNotIn("board_wait", {tool["name"] for tool in owned_tools["tools"]})
+        self.assertIn("board_claim", {tool["name"] for tool in owned_tools["tools"]})
+        self.assertEqual(plain_init["instructions"], board.INSTRUCTIONS)
+        self.assertIn("board_wait", {tool["name"] for tool in plain_tools["tools"]})
+
+
+class MasterChatHistoryTest(MasterServiceTestCase):
+    def test_master_spawn_one_per_project_with_master_intro(self):
+        self.write_providers('[providers.fake]\nreplies = ["hi human"]\ntotal_tokens = 5\n')
+        self.enable_fake()
+        service = self.make_service()
+        master = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        self.assertEqual(master["role"], "master")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(ms.MasterServiceError):
+            service.spawn("proj", "room1", "fake", "fake-model", role="boss")
+        service.prompt(master["handle"], "what is going on?")
+        turns = service.history(master["handle"])
+        self.assertEqual(
+            [(turn["role"], turn["source"]) for turn in turns],
+            [("user", "intro"), ("user", "human"), ("assistant", None)],
+        )
+        self.assertIn("master agent of project proj", turns[0]["text"])
+        self.assertEqual(turns[1]["text"], "what is going on?")
+        self.assertEqual(turns[2]["text"], "hi human")
+        self.assertEqual(turns[2]["tokens"], 5)
+        service.retire(master["handle"])
+        again = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        self.assertNotEqual(again["handle"], master["handle"])
+
+    def test_master_handle_defaults_to_master_agent_and_is_configurable(self):
+        self.enable_fake()
+        service = self.make_service()
+        master = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        self.assertEqual(master["handle"], "master-agent")
+        service.retire(master["handle"])
+        again = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        self.assertEqual(again["handle"], "master-agent-2")
+        service.retire(again["handle"])
+        named = service.spawn("proj", "room1", "fake", "fake-model", role="master", handle="boss")
+        self.assertEqual(named["handle"], "boss")
+
+    def test_human_prompt_retries_an_error_stopped_agent(self):
+        self.write_providers('[providers.fake]\nreplies = ["back again"]\n')
+        self.enable_fake()
+        service = self.make_service()
+        master = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        handle = master["handle"]
+        service._mark_error(handle, "provider error: boom")
+        self.assertEqual(service._get_agent(handle)["state"], "stopped")
+        self.assertEqual([t["role"] for t in service.history(handle)], ["error"])
+        with self.assertRaises(ms.MasterServiceError):
+            service.prompt(handle, "mail", source="wake")
+        self.assertEqual(service.prompt(handle, "try again")["reply"], "back again")
+        row = service._get_agent(handle)
+        self.assertEqual((row["state"], row["stop_reason"], row["last_error"]), ("idle", None, None))
+        self.assertNotIn("error", [t["role"] for t in service.history(handle)])
+        board._write(lambda con: con.execute(
+            "UPDATE owned_agents SET state = 'stopped', stop_reason = 'budget' WHERE handle = ?", (handle,)
+        ))
+        with self.assertRaises(ms.MasterServiceError):
+            service.prompt(handle, "over budget")
+
+    def test_master_spawn_without_room_uses_project_home_room(self):
+        self.enable_fake()
+        service = self.make_service()
+        master = service.spawn("proj", "", "fake", "fake-model", role="master")
+        self.assertEqual(master["room"], "room1")
+        with self.assertRaises(ms.MasterServiceError):
+            service.spawn("proj", "", "fake", "fake-model")
+
+    def test_history_records_brief_wake_and_errors_in_order(self):
+        self.write_providers('[providers.fake]\nreplies = ["on it", "done"]\n')
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model", brief="fix the parser")
+        handle = agent["handle"]
+        board.board_post({"room": "room1", "author": "human", "kind": "note", "body": "ping", "to": handle})
+        self.assertEqual(service.wake_tick(background=False), [handle])
+        turns = service.history(handle)
+        self.assertEqual([(t["role"], t["source"]) for t in turns], [
+            ("user", "intro"), ("user", "brief"), ("assistant", None), ("user", "wake"), ("assistant", None),
+        ])
+        self.assertEqual(turns[1]["text"], "fix the parser")
+        self.assertNotIn("you are", turns[3]["text"].split("\n")[0])
+        self.assertEqual(service.history(handle, after=turns[2]["id"]), turns[3:])
+        self.assertEqual(service.history(handle, limit=1), turns[-1:])
+
+        def broken_send(*args, **kwargs):
+            raise RuntimeError("provider exploded")
+
+        backend = service._backends[handle]
+        with mock.patch.object(type(backend), "resume", side_effect=broken_send):
+            with self.assertRaises(ms.MasterServiceError):
+                service.prompt(handle, "again")
+        last = service.history(handle)[-2:]
+        self.assertEqual([t["role"] for t in last], ["user", "error"])
+        self.assertIn("provider exploded", last[1]["text"])
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            service.history("nobody")
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_tool_calls_are_recorded_once_per_call(self):
+        self.enable_fake()
+        service = self.make_service()
+        run = types.SimpleNamespace(
+            messages=lambda: [
+                StreamMessage(type="tool_call", name="board_inbox", call_id="a", status="running"),
+                StreamMessage(type="tool_call", name="board_inbox", call_id="a", status="completed"),
+                StreamMessage(type="tool_call", name="board_post", call_id="b"),
+            ],
+            wait=lambda: RunResult(status="finished"),
+            text=lambda: "ok",
+            total_tokens=0,
+        )
+        self.assertEqual(service._consume_run(run)["tools"], ["board_inbox", "board_post"])
+
+    def test_async_prompt_and_history_endpoints(self):
+        self.write_providers('[providers.fake]\nreplies = ["async reply"]\n')
+        self.enable_fake()
+        service = ms.MasterService(board)
+        master = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        handle = master["handle"]
+        with self.running_server(service=service) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{handle}/prompt", {"text": "hello", "wait": False}
+            )
+            self.assertEqual(status, 202, data)
+            self.assertTrue(data["started"])
+            deadline = time.time() + 5
+            turns = []
+            while time.time() < deadline:
+                status, data = self.http_request(base, "GET", f"/api/owned/{handle}/history")
+                turns = data.get("turns", [])
+                if len(turns) >= 3 and not service._waking:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status, 200, data)
+            self.assertEqual([t["role"] for t in turns], ["user", "user", "assistant"])
+            self.assertEqual(turns[2]["text"], "async reply")
+            self.assertEqual(data["agent"]["role"], "master")
+            status, data = self.http_request(
+                base, "GET", f"/api/owned/{handle}/history?after={turns[1]['id']}"
+            )
+            self.assertEqual(len(data["turns"]), 1)
+            status, data = self.http_request(
+                base, "POST", "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model", "role": "master"},
+            )
+            self.assertEqual(status, 409, data)
+            status, data = self.http_request(base, "GET", "/api/owned/nobody/history")
+            self.assertEqual(status, 404, data)
+
+
+class WebApiTest(MasterServiceTestCase):
+    def test_owned_endpoints_lifecycle(self):
+        self.write_providers('[providers.fake]\nreplies = ["brief reply", "api reply"]\ntotal_tokens = [20, 31]\n')
+        self.enable_fake(max_agents=3, per_project=2)
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["service"], {"running": True})
+            self.assertEqual(data["usage"], {"tokens_hour": 0, "tokens_per_hour": 2_000_000})
+            self.assertIsInstance(data["providers"], dict)
+            self.assertEqual(data["providers"]["fake"]["configured"], True)
+            self.assertEqual(data["owned"], [])
+            self.assertIsNotNone(httpd.master)
+
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model", "brief": "api brief"},
+            )
+            self.assertEqual(status, 201, data)
+            handle = data["agent"]["handle"]
+            self.assertEqual(handle, "fake-1")
+            self.assertEqual(data["agent"]["state"], "idle")
+            self.assertEqual(data["agent"]["tokens_hour"], 20)
+            self.assertNotIn("brief", data["agent"])
+
+            status, data = self.http_request(base, "GET", "/api/owned?project=proj")
+            self.assertEqual(status, 200, data)
+            self.assertEqual([a["handle"] for a in data["owned"]], ["fake-1"])
+            self.assertTrue(data["providers"]["fake"]["enabled"])
+            self.assertEqual(data["providers"]["fake"]["live_agents"], 1)
+            self.assertIsNone(data["config_error"])
+
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/prompt", {"text": "ping"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["reply"], "api reply")
+            self.assertEqual(data["tokens"], 31)
+            self.assertEqual(data["usage"], {"total_tokens": 31})
+            self.assertEqual(data["agent"]["state"], "idle")
+            self.assertEqual(data["agent"]["tokens_hour"], 51)
+
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["usage"]["tokens_hour"], 51)
+            self.assertEqual(data["owned"][0]["tokens_hour"], 51)
+
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/retire", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["state"], "retired")
+            self.assertEqual(data["agent"]["stop_reason"], "human")
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(data["owned"], [])
+            self.assertEqual(data["providers"]["fake"]["live_agents"], 0)
+            status, data = self.http_request(base, "GET", "/api/owned?include_retired=1")
+            self.assertEqual([a["handle"] for a in data["owned"]], [handle])
+
+    def test_owned_endpoint_errors(self):
+        self.enable_fake(allowed_models=["fake-model"])
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/owned", {"project": "proj", "room": "room1", "provider": "fake", "model": "nope"}
+            )
+            self.assertEqual(status, 400, data)
+            self.assertFalse(data["ok"])
+            self.assertIn("not allowed", data["error"])
+
+            status, data = self.http_request(base, "POST", "/api/owned/nobody/prompt", {"text": "hi"})
+            self.assertEqual(status, 404, data)
+            self.assertIn("does not exist", data["error"])
+
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model"},
+                headers={"Origin": "http://evil.example"},
+            )
+            self.assertEqual(status, 403, data)
+            self.assertIn("cross-origin", data["error"])
+
+            status, data = self.http_request(base, "GET", "/api/owned/fake-1/prompt")
+            self.assertEqual(status, 405, data)
+
+    def test_background_server_reports_service_not_running(self):
+        self.write_providers('[providers.fake]\nreplies = ["x"]\n')
+        self.enable_fake()
+        with self.running_server(with_master=False) as (base, httpd):
+            self.assertIsNone(httpd.master)
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["service"], {"running": False})
+            self.assertEqual(data["providers"]["fake"]["configured"], True)
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model"},
+            )
+            self.assertEqual(status, 503, data)
+            self.assertIn("standalone Web UI", data["error"])
+            status, data = self.http_request(base, "POST", "/api/owned/fake-1/prompt", {"text": "hi"})
+            self.assertEqual(status, 503, data)
+
+    def test_settings_limits_endpoints(self):
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/settings/limits")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["providers"]["opencode"]["enabled"])
+            self.assertFalse(data["providers"]["omniroute"]["enabled"])
+            self.assertEqual(data["providers"]["cursor"]["allowed_models"], ["default", "composer-2.5"])
+            self.assertEqual(data["tokens_per_hour"], 2_000_000)
+            self.assertEqual(data["per_project_max_agents"], 8)
+
+            status, data = self.http_request(
+                base,
+                "PATCH",
+                "/api/settings/limits",
+                {
+                    "providers": {
+                        "fake": {"enabled": True, "max_agents": 3, "allowed_models": ["fake-model"]}
+                    },
+                    "tokens_per_hour": 1_000_000,
+                },
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(
+                data["providers"]["fake"],
+                {"enabled": True, "max_agents": 3, "allowed_models": ["fake-model"]},
+            )
+            self.assertEqual(data["providers"]["opencode"]["enabled"], True)
+            self.assertEqual(data["tokens_per_hour"], 1_000_000)
+            self.assertEqual(data["per_project_max_agents"], 8)
+
+            status, data = self.http_request(base, "PATCH", "/api/settings/limits", {"per_project_max_agents": 2})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["per_project_max_agents"], 2)
+            self.assertEqual(data["tokens_per_hour"], 1_000_000)
+            self.assertEqual(data["providers"]["fake"]["max_agents"], 3)
+
+            status, data = self.http_request(base, "GET", "/api/settings/limits")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["providers"]["fake"]["max_agents"], 3)
+            self.assertEqual(data["per_project_max_agents"], 2)
+
+            # Saved in the settings table and readable after a fresh load.
+            self.assertEqual(board._read(ms.load_limits)["tokens_per_hour"], 1_000_000)
+            self.assertEqual(board._read(ms.load_limits)["per_project_max_agents"], 2)
+
+            # Spawn now uses the limits saved through the API.
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model"},
+            )
+            self.assertEqual(status, 201, data)
+
+    def test_settings_limits_validation(self):
+        with self.running_server(with_master=True) as (base, httpd):
+            bad_bodies = [
+                {"tokens_per_hour": -5},
+                {"per_project_max_agents": "many"},
+                {"providers": {"fake": {"enabled": "yes"}}},
+                {"providers": {"fake": {"max_agents": -1}}},
+                {"providers": {"fake": {"allowed_models": [""]}}},
+                {"providers": {"fake": {"bogus": 1}}},
+                {"bogus": 1},
+            ]
+            for body in bad_bodies:
+                status, data = self.http_request(base, "PATCH", "/api/settings/limits", body)
+                self.assertEqual(status, 400, (body, data))
+                self.assertFalse(data["ok"])
+                self.assertTrue(data["error"])
+
+            status, data = self.http_request(
+                base,
+                "PATCH",
+                "/api/settings/limits",
+                {"providers": {"fake": {"enabled": True}}},
+                headers={"Origin": "http://evil.example"},
+            )
+            self.assertEqual(status, 403, data)
+            self.assertIn("cross-origin", data["error"])
+
+            # Failed patches did not change the stored limits.
+            limits = board._read(ms.load_limits)
+            self.assertEqual(limits["tokens_per_hour"], 2_000_000)
+            self.assertNotIn("fake", limits["providers"])
+
+    def test_http_owned_ignores_spawned_by_and_by(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake()
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/owned",
+                {
+                    "project": "proj",
+                    "room": "room1",
+                    "provider": "fake",
+                    "model": "fake-model",
+                    "spawned_by": "master-1",
+                },
+            )
+            self.assertEqual(status, 201, data)
+            self.assertEqual(data["agent"]["spawned_by"], "human")
+            handle = data["agent"]["handle"]
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{handle}/retire", {"by": "master-1"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["stop_reason"], "human")
+
+    def test_snapshot_without_master_reads_db(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake(allowed_models=["*"])
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        service.retire(agent["handle"])
+        service.spawn("proj", "room1", "fake", "fake-model")
+        snap = ms.snapshot(board, None, project="proj")
+        self.assertEqual(snap["service"], {"running": False})
+        self.assertEqual([a["handle"] for a in snap["owned"]], ["fake-2"])
+        self.assertEqual(snap["providers"]["fake"]["live_agents"], 1)
+        self.assertEqual(snap["providers"]["fake"]["configured"], True)
+
+
+class OwnedFixesTest(MasterServiceTestCase):
+    def test_running_rows_marked_service_down_at_startup(self):
+        self.enable_fake()
+        now = board._now_iso()
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                "state, stop_reason, spawned_by, created_at) "
+                "VALUES ('fake-1', 'proj', 'room1', 'worker', 'fake', 'fake-model', "
+                "'running', NULL, 'human', ?)",
+                (now,),
+            )
+        )
+        service = self.make_service()
+        row = service.list(include_retired=True)[0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertEqual(row["stop_reason"], "service-down")
+
+    def test_prompt_does_not_hold_lock_during_turn(self):
+        self.enable_fake()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SimpleRun:
+            id = "run-1"
+            status = "finished"
+            total_tokens = 0
+
+            def messages(self):
+                yield StreamMessage(type="assistant", text="ok")
+                yield StreamMessage(type="status", status="finished")
+
+            def wait(self):
+                return RunResult(status="finished", usage=None)
+
+            def cancel(self):
+                return None
+
+            def text(self):
+                return "ok"
+
+        class BlockingAgent:
+            agent_id = "fake-chat"
+
+            def send(self, prompt, *, model=None, on_delta=None):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test did not release the turn")
+                return SimpleRun()
+
+        class BlockingBackend(FakeBackend):
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None):
+                return BlockingAgent()
+
+        service = self.make_service(backend_factory=lambda provider, settings: BlockingBackend())
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        result = {}
+
+        def run_prompt():
+            try:
+                result["value"] = service.prompt(agent["handle"], "hello")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                result["error"] = exc
+
+        thread = threading.Thread(target=run_prompt, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertTrue(
+                service._lock.acquire(blocking=False),
+                "prompt() kept the master-service lock during the provider turn",
+            )
+            service._lock.release()
+            # Other operations can proceed while the turn is running.
+            retired_view = service.retire(agent["handle"])
+            self.assertEqual(retired_view["state"], "retired")
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("error", result)
+        # A retired agent must not be resurrected to idle by a late finish.
+        final = service.list(include_retired=True)[0]
+        self.assertEqual(final["state"], "retired")
+
+    def test_agent_mcp_env_includes_home_and_db(self):
+        self.enable_fake()
+        prompts = []
+
+        class RecordingAgent:
+            def __init__(self, inner):
+                self._inner = inner
+                self.agent_id = inner.agent_id
+
+            def send(self, prompt, **kwargs):
+                prompts.append(prompt)
+                return self._inner.send(prompt, **kwargs)
+
+            def list_messages(self):
+                return self._inner.list_messages()
+
+            def close(self):
+                self._inner.close()
+
+        class RecordingBackend(FakeBackend):
+            def resume(self, cwd, agent_id, **kwargs):
+                return RecordingAgent(super().resume(cwd, agent_id, **kwargs))
+
+        def factory(provider, settings):
+            backend = RecordingBackend()
+            backend.configure(settings)
+            return backend
+
+        service = self.make_service(backend_factory=factory)
+        self.write_providers('[providers.fake]\nreplies = ["done"]\ntotal_tokens = 12\n')
+        agent = service.spawn("proj", "room1", "fake", "fake-model", brief="Ship the fix")
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Ship the fix", prompts[0])
+        self.assertIn("you are fake-1 in #room1, use board_inbox", prompts[0])
+        self.assertEqual(agent["state"], "idle")
+        self.assertIsNotNone(agent["last_run_at"])
+        snap = service.snapshot(project="proj")
+        self.assertEqual(snap["usage"]["tokens_hour"], 12)
+        entry = ms.agent_mcp_servers(board, agent["handle"], "room1")["agent-board"]
+        self.assertEqual(entry["env"]["AGENT_BOARD_HOME"], str(board.HOME))
+        self.assertEqual(entry["env"]["AGENT_BOARD_DB"], str(board.DB_PATH))
+
+    def test_server_env_defaults_for_handle_and_room(self):
+        with mock.patch.dict(
+            os.environ,
+            {"AGENT_BOARD_HANDLE": "builder-1", "AGENT_BOARD_ROOM": "room1"},
+        ):
+            text, _ = board.call_tool("board_join", {})
+            self.assertIn("joined as builder-1", text)
+            text, payload = board.call_tool(
+                "board_post", {"kind": "status", "body": "online"}
+            )
+            self.assertEqual(payload["author"], "builder-1")
+            self.assertEqual(payload["room"], "room1")
+            text, payload = board.call_tool("board_inbox", {})
+            self.assertIn("inbox for builder-1 in room1", text)
+        # Without the env, missing author/room still fails as before.
+        with self.assertRaises(board.BoardError):
+            board.call_tool("board_join", {})
+
+    def test_reserved_owned_handle_refused_without_env_then_allowed(self):
+        self.enable_fake()
+        self.write_providers("[providers.fake]\n")
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+        with self.assertRaises(board.BoardError) as caught:
+            board.board_join({"room": "room1", "author": handle})
+        self.assertIn("owned agent handle", str(caught.exception))
+        with self.assertRaises(board.BoardError) as caught:
+            board.board_post(
+                {"room": "room1", "author": handle, "kind": "note", "body": "spoof"}
+            )
+        self.assertIn("owned agent handle", str(caught.exception))
+
+        with mock.patch.dict(
+            os.environ,
+            {"AGENT_BOARD_HANDLE": handle, "AGENT_BOARD_ROOM": "room1"},
+        ):
+            text, _ = board.call_tool("board_join", {})
+            self.assertIn(f"joined as {handle}", text)
+            text, payload = board.call_tool(
+                "board_post", {"kind": "note", "body": "from owned"}
+            )
+            self.assertEqual(payload["author"], handle)
+            self.assertEqual(payload["room"], "room1")
+
+        service.retire(handle)
+        text, _ = board.board_join({"room": "room2", "author": handle, "takeover": True})
+        self.assertIn(f"joined as {handle}", text)
+
+
+class ProviderWiringTest(MasterServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(ms, "cursor_sdk_installed", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_cursor_not_ready_without_sdk(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.fake_keyring() as fake, mock.patch.object(
+            ms, "cursor_sdk_installed", return_value=False
+        ):
+            fake.store[("agent-board", "provider:cursor:api_key")] = "sk-x"
+            cursor = ms.snapshot(board, service)["providers"]["cursor"]
+        self.assertIs(cursor["installed"], False)
+        self.assertTrue(cursor["credential_fields"][0]["set"])
+        self.assertFalse(cursor["ready"])
+        self.assertTrue(cursor["install_command"].endswith("-m pip install cursor-sdk"))
+
+    def test_provider_status_fields_and_keyring_flags(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.fake_keyring() as fake:
+            with mock.patch.object(
+                ms.opencode_backend,
+                "detect",
+                return_value={"installed": False, "path": None, "version": None},
+            ), mock.patch.object(
+                ms.opencode_backend,
+                "install_command",
+                return_value="npm install -g opencode-ai",
+            ), mock.patch.object(
+                ms.cursor_backend,
+                "detect",
+                return_value={"installed": True, "path": None, "version": None},
+            ):
+                snap = ms.snapshot(board, service)
+            cursor = snap["providers"]["cursor"]
+            self.assertEqual(
+                cursor["credential_fields"],
+                [
+                    {
+                        "name": "api_key",
+                        "label": "Cursor API key",
+                        "required": True,
+                        "set": False,
+                    }
+                ],
+            )
+            self.assertFalse(cursor["ready"])
+            self.assertIs(cursor["installed"], True)
+            self.assertIsNone(cursor["version"])
+            self.assertIsNone(cursor["path"])
+            self.assertIsNone(cursor["install_command"])
+            oc = snap["providers"]["opencode"]
+            self.assertIs(oc["installed"], False)
+            self.assertIsNone(oc["version"])
+            self.assertIsNone(oc["path"])
+            self.assertFalse(oc["ready"])
+            self.assertEqual(oc["install_command"], "npm install -g opencode-ai")
+            self.assertEqual(
+                oc["credential_fields"],
+                [
+                    {
+                        "name": "api_key",
+                        "label": "OpenCode API key",
+                        "required": False,
+                        "set": False,
+                    }
+                ],
+            )
+
+            ms.set_provider_credentials("cursor", {"api_key": "cursor-secret-1"})
+            self.assertEqual(
+                fake.store[("agent-board", "provider:cursor:api_key")],
+                "cursor-secret-1",
+            )
+            with mock.patch.object(
+                ms.opencode_backend,
+                "detect",
+                return_value={
+                    "installed": True,
+                    "path": "/usr/bin/opencode",
+                    "version": "2.2.0",
+                },
+            ), mock.patch.object(
+                ms.opencode_backend,
+                "install_command",
+                return_value="npm install -g opencode-ai",
+            ):
+                snap2 = ms.snapshot(board, service)
+            cursor2 = snap2["providers"]["cursor"]
+            self.assertTrue(cursor2["credential_fields"][0]["set"])
+            self.assertTrue(cursor2["ready"])
+            self.assertTrue(cursor2["configured"])
+            oc2 = snap2["providers"]["opencode"]
+            self.assertIs(oc2["installed"], True)
+            self.assertEqual(oc2["version"], "2.2.0")
+            self.assertEqual(oc2["path"], "/usr/bin/opencode")
+            self.assertTrue(oc2["ready"])
+            self.assertTrue(oc2["configured"])
+            self.assertNotIn("cursor-secret-1", json.dumps(snap2))
+
+    def test_credentials_http_put_delete_and_origin(self):
+        with self.running_server(with_master=True) as (base, httpd):
+            with mock.patch.dict(sys.modules, {"keyring": None}):
+                status, data = self.http_request(
+                    base,
+                    "PUT",
+                    "/api/providers/cursor/credentials",
+                    {"api_key": "sk-http-secret"},
+                )
+            self.assertEqual(status, 400, data)
+            self.assertIn("keyring", data["error"].lower())
+            self.assertNotIn("sk-http-secret", json.dumps(data))
+
+            with self.fake_keyring() as fake:
+                status, data = self.http_request(
+                    base,
+                    "PUT",
+                    "/api/providers/cursor/credentials",
+                    {"api_key": "sk-http-secret"},
+                )
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data, {"ok": True})
+                self.assertEqual(
+                    fake.store[("agent-board", "provider:cursor:api_key")],
+                    "sk-http-secret",
+                )
+
+                status, data = self.http_request(base, "GET", "/api/owned")
+                self.assertEqual(status, 200, data)
+                self.assertNotIn("sk-http-secret", json.dumps(data))
+                cursor = data["providers"]["cursor"]
+                self.assertTrue(cursor["credential_fields"][0]["set"])
+                self.assertTrue(cursor["ready"])
+
+                status, data = self.http_request(
+                    base,
+                    "PUT",
+                    "/api/providers/cursor/credentials",
+                    {"nope": "x"},
+                )
+                self.assertEqual(status, 400, data)
+                self.assertIn("nope", data["error"])
+
+                status, data = self.http_request(
+                    base,
+                    "PUT",
+                    "/api/providers/cursor/credentials",
+                    {"api_key": "other-secret"},
+                    headers={"Origin": "http://evil.example"},
+                )
+                self.assertEqual(status, 403, data)
+                self.assertEqual(
+                    fake.store[("agent-board", "provider:cursor:api_key")],
+                    "sk-http-secret",
+                )
+
+                status, data = self.http_request(
+                    base, "DELETE", "/api/providers/cursor/credentials/api_key"
+                )
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data, {"ok": True})
+                self.assertNotIn("provider:cursor:api_key", {k[1] for k in fake.store})
+                status, data = self.http_request(base, "GET", "/api/owned")
+                self.assertFalse(data["providers"]["cursor"]["credential_fields"][0]["set"])
+                self.assertFalse(data["providers"]["cursor"]["ready"])
+
+                status, data = self.http_request(
+                    base, "DELETE", "/api/providers/cursor/credentials/api_key"
+                )
+                self.assertEqual(status, 200, data)
+
+            with mock.patch.dict(sys.modules, {"keyring": None}):
+                status, data = self.http_request(
+                    base, "DELETE", "/api/providers/cursor/credentials/api_key"
+                )
+            self.assertEqual(status, 400, data)
+            self.assertIn("keyring", data["error"].lower())
+
+    def test_provider_models_route_cache_fallback_and_custom_allowed(self):
+        self.enable_fake(allowed_models=["fake-model", "other-model"])
+        live_calls = []
+
+        class LiveBackend(FakeBackend):
+            def list_models(self):
+                live_calls.append(1)
+                return [
+                    ModelInfo(id="m1", display_name="Model One"),
+                    ModelInfo(id="m2", display_name="M2"),
+                ]
+
+        service = self.make_service(
+            backend_factory=lambda provider, settings: LiveBackend()
+            if provider == "fake"
+            else ms.create_backend(provider, settings)
+        )
+        with self.running_server(with_master=True, service=service) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/providers/fake/models")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(
+                data["models"],
+                [
+                    {"id": "m1", "display_name": "Model One"},
+                    {"id": "m2", "display_name": "M2"},
+                ],
+            )
+            self.assertEqual(live_calls, [1])
+            status, data = self.http_request(base, "GET", "/api/providers/fake/models")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(live_calls, [1])
+
+            with mock.patch.object(
+                ms.opencode_backend,
+                "detect",
+                return_value={"installed": False, "path": None, "version": None},
+            ):
+                status, data = self.http_request(
+                    base, "GET", "/api/providers/opencode/models"
+                )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(
+                [item["id"] for item in data["models"]],
+                ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
+            )
+
+            status, data = self.http_request(
+                base,
+                "PATCH",
+                "/api/settings/limits",
+                {"providers": {"opencode": {"allowed_models": ["custom-model"]}}},
+            )
+            self.assertEqual(status, 200, data)
+            ms.clear_models_cache()
+            with mock.patch.object(
+                ms.opencode_backend,
+                "detect",
+                return_value={"installed": False, "path": None, "version": None},
+            ):
+                status, data = self.http_request(
+                    base, "GET", "/api/providers/opencode/models"
+                )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(
+                [item["id"] for item in data["models"]],
+                [
+                    "opencode/deepseek-v4.1-flash-free",
+                    "opencode/big-pickle",
+                    "custom-model",
+                ],
+            )
+            status, data = self.http_request(base, "GET", "/api/providers/nope/models")
+            self.assertEqual(status, 404, data)
+
+    def test_spawn_and_resume_pass_keyring_credentials_to_backend(self):
+        self.enable_fake()
+        self.write_providers("[providers.fake]\n")
+        captured = {"validate": [], "create": [], "resume": [], "settings": []}
+
+        class CredBackend(FakeBackend):
+            def validate(self, credentials=None):
+                captured["validate"].append(credentials)
+                return None
+
+            def create(self, cwd, *, name=None, model, mcp_servers=None, credentials=None):
+                captured["create"].append(credentials)
+                return super().create(cwd, name=name, model=model, mcp_servers=mcp_servers)
+
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None, credentials=None):
+                captured["resume"].append(credentials)
+                return super().resume(cwd, agent_id, model=model, mcp_servers=mcp_servers)
+
+        def factory(provider, settings):
+            captured["settings"].append(dict(settings))
+            backend = CredBackend()
+            backend.configure(settings)
+            return backend
+
+        service = self.make_service(backend_factory=factory)
+        real_defs = ms._backend_credential_defs
+
+        def fake_defs(provider_id):
+            if provider_id == "fake":
+                return [{"name": "api_key", "label": "Fake API key", "required": False}]
+            return real_defs(provider_id)
+
+        with self.fake_keyring() as fake:
+            fake.store[("agent-board", "provider:fake:api_key")] = "spawn-secret-1"
+            with mock.patch.object(ms, "_backend_credential_defs", side_effect=fake_defs):
+                agent = service.spawn("proj", "room1", "fake", "fake-model")
+                result = service.prompt(agent["handle"], "hello")
+        self.assertEqual(result["status"], "finished")
+        expected = {"api_key": "spawn-secret-1"}
+        self.assertEqual(captured["validate"], [expected])
+        self.assertEqual(captured["create"], [expected])
+        self.assertEqual(captured["resume"], [expected])
+        self.assertEqual(captured["settings"][0].get("credentials"), expected)
+        self.assertNotIn("api_key", captured["settings"][0])
+        self.assertNotIn("spawn-secret-1", json.dumps(service.snapshot()))
+        rows = self.query("SELECT * FROM owned_agents")
+        self.assertNotIn("spawn-secret-1", json.dumps(rows))
+
+    def test_opencode_install_http_endpoints_and_origin(self):
+        with self.running_server(with_master=True) as (base, httpd):
+            status_payload = {
+                "running": False,
+                "log": "",
+                "exit_code": None,
+                "installed": False,
+                "version": None,
+            }
+            with mock.patch.object(
+                ms.opencode_backend, "install_status", return_value=dict(status_payload)
+            ), mock.patch.object(
+                ms.opencode_backend,
+                "install_command",
+                return_value="npm install -g opencode-ai",
+            ):
+                status, data = self.http_request(
+                    base, "GET", "/api/providers/opencode/install"
+                )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["running"])
+            self.assertIs(data["installed"], False)
+            self.assertEqual(data["command"], "npm install -g opencode-ai")
+
+            job = {
+                "running": True,
+                "log": "$ npm install -g opencode-ai\n",
+                "exit_code": None,
+                "installed": None,
+                "version": None,
+            }
+            with mock.patch.object(
+                ms.opencode_backend, "start_install", return_value=dict(job)
+            ) as start, mock.patch.object(
+                ms.opencode_backend,
+                "install_command",
+                return_value="npm install -g opencode-ai",
+            ):
+                status, data = self.http_request(
+                    base, "POST", "/api/providers/opencode/install", {}
+                )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["job"]["running"])
+            self.assertEqual(data["job"]["command"], "npm install -g opencode-ai")
+            start.assert_called_once_with()
+
+            with mock.patch.object(
+                ms.opencode_backend,
+                "start_install",
+                side_effect=RuntimeError("an OpenCode install is already running"),
+            ):
+                status, data = self.http_request(
+                    base, "POST", "/api/providers/opencode/install", {}
+                )
+            self.assertEqual(status, 409, data)
+            self.assertIn("already running", data["error"])
+
+            with mock.patch.object(
+                ms.opencode_backend, "start_install", return_value=dict(job)
+            ) as start:
+                status, data = self.http_request(
+                    base,
+                    "POST",
+                    "/api/providers/opencode/install",
+                    {},
+                    headers={"Origin": "http://evil.example"},
+                )
+            self.assertEqual(status, 403, data)
+            start.assert_not_called()
+
+    def test_cursor_install_http_endpoint(self):
+        command = "/venv/bin/python -m pip install cursor-sdk"
+        job = {"running": True, "log": "", "exit_code": None, "installed": None, "version": None}
+        with self.running_server(with_master=True) as (base, httpd):
+            with mock.patch.object(
+                ms.cursor_backend, "start_install", return_value=dict(job)
+            ) as start, mock.patch.object(
+                ms.cursor_backend, "install_command", return_value=command
+            ), mock.patch.object(ms.opencode_backend, "start_install") as opencode_start:
+                status, data = self.http_request(base, "POST", "/api/providers/cursor/install", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["job"]["command"], command)
+            start.assert_called_once_with()
+            opencode_start.assert_not_called()
+
+            status, data = self.http_request(base, "POST", "/api/providers/nope/install", {})
+            self.assertEqual(status, 404, data)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

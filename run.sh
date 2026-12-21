@@ -22,6 +22,15 @@ if [[ ! -x "$PYTHON" ]]; then
     "$PYTHON" -m compileall -q "$ROOT/server.py" "$ROOT/webui.py" "$ROOT/client"
 fi
 
+# Optional OS keyring support; keep pip output off stdout so MCP stdio stays clean.
+OPTIONAL_REQUIREMENTS="$ROOT/requirements-optional.txt"
+if [[ -f "$OPTIONAL_REQUIREMENTS" ]] && ! "$PYTHON" -c "import keyring" >/dev/null 2>&1; then
+    echo "agent-board: installing optional keyring support ..." >&2
+    if ! "$PYTHON" -m pip install --quiet --disable-pip-version-check -r "$OPTIONAL_REQUIREMENTS" >&2; then
+        echo "agent-board: optional keyring install failed; provider credentials will be unavailable" >&2
+    fi
+fi
+
 # Bare interactive run: show the Web UI.
 if [[ $# -eq 0 && -t 0 && -t 1 ]]; then
     exec "$PYTHON" "$ROOT/webui.py"

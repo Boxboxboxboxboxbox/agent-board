@@ -38,6 +38,7 @@ from pathlib import Path
 VERSION = "1.2.0"
 PROTOCOL_VERSION = "2025-06-18"
 SESSION_LEASE_S = 15 * 60             # an author is held while its session was seen this recently
+IDLE_PRESENCE_LEASE_S = 10            # online requires an idle.py listener heartbeat this fresh
 PROCESS_SESSION = f"mcp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
@@ -122,6 +123,48 @@ CREATE TABLE IF NOT EXISTS room_removed_agents (
   removed_at TEXT NOT NULL,
   PRIMARY KEY (room, author)
 );
+CREATE TABLE IF NOT EXISTS owned_agents (
+  handle TEXT PRIMARY KEY,            -- board author name, e.g. "builder-1"
+  project TEXT NOT NULL,
+  room TEXT NOT NULL,                 -- home room it is woken for
+  role TEXT NOT NULL,                 -- 'master' | 'worker'
+  provider TEXT NOT NULL,             -- 'cursor' | 'opencode' | 'omniroute'
+  model TEXT NOT NULL,
+  provider_chat TEXT,                 -- provider-side id, used to resume
+  brief TEXT,                         -- standing instructions from the spawner
+  state TEXT NOT NULL,                -- 'idle' | 'running' | 'stopped' | 'retired'
+  stop_reason TEXT,                   -- 'budget' | 'human' | 'master' | 'error' | 'service-down'
+  spawned_by TEXT NOT NULL,           -- 'human' or the master agent's handle
+  created_at TEXT NOT NULL,
+  last_run_at TEXT,
+  last_error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_master_per_project
+  ON owned_agents(project) WHERE role = 'master' AND state != 'retired';
+CREATE TABLE IF NOT EXISTS owned_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  handle TEXT NOT NULL,
+  at TEXT NOT NULL,
+  role TEXT NOT NULL,                 -- 'user' | 'assistant' | 'error'
+  source TEXT,                        -- user turns: 'human' | 'wake' | 'brief'
+  text TEXT NOT NULL,
+  tools TEXT,                         -- assistant turns: JSON list of tool names called
+  tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS owned_turns_handle ON owned_turns(handle, id);
+CREATE TABLE IF NOT EXISTS token_usage (
+  id INTEGER PRIMARY KEY,             -- rowid; one row per finished provider turn
+  at TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  project TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  tokens INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL                 -- JSON; secrets never go here
+);
 """ + CLAIMS_TABLE
 
 # columns added after 1.0.0; the CLI creates the 1.0.0 shape, so add them lazily
@@ -135,6 +178,8 @@ MIGRATIONS = (
     ("members", "retire_requested_at", "TEXT"),
     ("messages", "claimed_by", "TEXT"),
     ("messages", "claimed_at", "TEXT"),
+    ("members", "idle_token", "TEXT"),
+    ("members", "idle_seen_at", "TEXT"),
 )
 
 # an ask is open when no kind=answer message in the same room points at it
@@ -193,6 +238,28 @@ INSTRUCTIONS = (
     "board_inbox between steps in case the human or another agent sends a correction "
     "or question. Keep bodies short: post a path or a link, not the artifact."
 )
+
+OWNED_INSTRUCTIONS = (
+    "agent-board is a shared, asynchronous message board for agents working one "
+    "task from separate chats. You are an owned agent: the board wakes you with a "
+    "new turn whenever mail arrives for you and shows you busy while that turn runs, "
+    "so you never post status messages, never run client/idle.py and never wait for "
+    "mail. Each turn: call board_inbox (only what you have not seen, plus asks "
+    "addressed to you, open tasks and files others have claimed); board_claim files "
+    "before editing them and board_release them when done; post findings with "
+    "board_post (to=<author> addresses one agent). Answer an ask with kind=answer and "
+    "reply_to=<its seq>; record settled questions as kind=decision. Claim an open "
+    "kind=task with board_claim_task before working on it, release it with "
+    "board_release_task if you stop, and answer it with kind=answer reply_to=<its seq> "
+    "when done. board_search finds earlier findings; board_read pages a room by seq. "
+    "When the work in your inbox is handled, end your turn. Keep bodies short: post a "
+    "path or a link, not the artifact."
+)
+OWNED_HIDDEN_TOOLS = frozenset({"board_wait"})
+
+
+def _is_owned_process() -> bool:
+    return bool((os.environ.get("AGENT_BOARD_HANDLE") or "").strip())
 
 
 class BoardError(Exception):
@@ -728,8 +795,8 @@ def _session_cutoff() -> str:
 
 
 def _dead_process_session(session: str | None) -> bool:
-    """MCP sessions embed the server pid so a killed process frees its name at once."""
-    if not session or not session.startswith("mcp-"):
+    """MCP and idle sessions embed the process pid so a killed process frees at once."""
+    if not session or not (session.startswith("mcp-") or session.startswith("idle-")):
         return False
     parts = session.split("-")
     if len(parts) < 3 or not parts[1].isdigit():
@@ -759,6 +826,15 @@ def _session_state(session: str | None, seen_at: str | None, cutoff: str | None 
     if not session:
         return "none"
     return "live" if _session_live(session, seen_at, cutoff) else "stale"
+
+
+def _idle_live(token: str | None, seen_at: str | None, cutoff: str | None = None) -> bool:
+    if not token or not seen_at:
+        return False
+    cutoff = cutoff or _now_iso(-IDLE_PRESENCE_LEASE_S)
+    if seen_at <= cutoff:
+        return False
+    return not _dead_process_session(token)
 
 
 def _live_holder_rows(con: sqlite3.Connection, author: str, cutoff: str | None = None) -> list:
@@ -834,6 +910,17 @@ def _apply_takeover(con: sqlite3.Connection, author: str, session: str | None) -
         )
 
 
+def _owned_handle_reserved(con: sqlite3.Connection, author: str) -> bool:
+    """True when author is a live owned agent handle that this process does not hold."""
+    env_handle = (os.environ.get("AGENT_BOARD_HANDLE") or "").strip()
+    if env_handle and env_handle == author:
+        return False
+    row = con.execute(
+        "SELECT state FROM owned_agents WHERE handle = ?", (author,)
+    ).fetchone()
+    return row is not None and row["state"] != "retired"
+
+
 def _touch_member(
     con: sqlite3.Connection,
     room: str,
@@ -843,6 +930,10 @@ def _touch_member(
 ) -> dict:
     """Create the room and the membership if missing; mark the author as seen now."""
     now = _now_iso()
+    if _owned_handle_reserved(con, author):
+        raise BoardError(
+            f'author "{author}" is an owned agent handle; only its own MCP server can use it'
+        )
     _check_session(con, author, session, takeover)
     if takeover:
         _apply_takeover(con, author, session)
@@ -1428,7 +1519,8 @@ def board_roster(args: dict) -> tuple[str, dict]:
         ):
             authors[row["author"]] = {**dict(row), "cursor": None}
         for row in con.execute(
-            "SELECT author, seen_at, cursor, session, retire_requested_at FROM members WHERE room = ?",
+            "SELECT author, seen_at, cursor, session, retire_requested_at, idle_token, idle_seen_at "
+            "FROM members WHERE room = ?",
             (room,),
         ):
             entry = authors.setdefault(row["author"], {"author": row["author"], "seq": None, "seen_at": None})
@@ -1436,8 +1528,19 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["session"] = row["session"]
             entry["session_seen_at"] = row["seen_at"]
             entry["retire_requested_at"] = row["retire_requested_at"]
+            entry["idle_token"] = row["idle_token"]
+            entry["idle_seen_at"] = row["idle_seen_at"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
+        owned_map = {
+            row["handle"]: dict(row)
+            for row in con.execute(
+                "SELECT handle, project, room, role, provider, model, state, stop_reason, "
+                "created_at, last_run_at FROM owned_agents "
+                "WHERE room = ? AND state != 'retired'",
+                (room,),
+            )
+        }
         removed = {
             row["author"]
             for row in con.execute(
@@ -1446,6 +1549,17 @@ def board_roster(args: dict) -> tuple[str, dict]:
         }
         for author_name in removed:
             authors.pop(author_name, None)
+        # Owned agents are listed even before their first post, and their state
+        # comes from the master service row rather than idle.py presence.
+        for handle, info in owned_map.items():
+            if handle in removed:
+                continue
+            entry = authors.setdefault(
+                handle, {"author": handle, "seq": None, "seen_at": None, "cursor": None}
+            )
+            entry["owned_info"] = info
+            if not entry.get("seen_at"):
+                entry["seen_at"] = info.get("last_run_at") or info.get("created_at")
         statuses: dict[str, str] = {}
         for row in con.execute(
             "SELECT author, body FROM messages WHERE room = ? AND kind = 'status' ORDER BY seq DESC",
@@ -1454,6 +1568,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
             statuses.setdefault(row["author"], row["body"])
         cutoff = _session_cutoff()
         lease_cutoff = _now_iso(-SESSION_LEASE_S)
+        idle_cutoff = _now_iso(-IDLE_PRESENCE_LEASE_S)
         out = []
         for entry in authors.values():
             status_text = statuses.get(entry["author"])
@@ -1463,22 +1578,47 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["session"] = session
             entry["session_state"] = _session_state(session, seen, cutoff)
             entry["session_live"] = entry["session_state"] == "live"
-            label = " ".join((status_text or "").split()).lower()
-            fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
-            fresh_online = entry["session_live"] if session else fresh_seen
-            if label == "busy":
-                entry["online"] = fresh_online
-                entry["busy"] = entry["online"]
-            elif label == "online":
-                entry["online"] = fresh_online
-                entry["busy"] = False
-            elif label == "offline":
-                entry["online"] = False
-                entry["busy"] = False
+            idle_live = _idle_live(entry.get("idle_token"), entry.get("idle_seen_at"), idle_cutoff)
+            entry["idle_live"] = idle_live
+            owned_info = entry.get("owned_info")
+            if owned_info:
+                owned_state = str(owned_info.get("state") or "stopped")
+                entry["owned"] = True
+                entry["owned_state"] = owned_state
+                entry["owned_provider"] = owned_info.get("provider")
+                entry["owned_model"] = owned_info.get("model")
+                entry["owned_role"] = owned_info.get("role")
+                entry["owned_stop_reason"] = owned_info.get("stop_reason")
+                # Owned agents do not run idle.py; they are online whenever the
+                # master service can wake them (idle or running).
+                if owned_state == "running":
+                    entry["online"] = True
+                    entry["busy"] = True
+                elif owned_state == "idle":
+                    entry["online"] = True
+                    entry["busy"] = False
+                else:
+                    entry["online"] = False
+                    entry["busy"] = False
             else:
-                # Legacy free-text statuses stay useful for hook/MCP sessions.
-                entry["online"] = entry["session_live"]
-                entry["busy"] = False
+                entry["owned"] = False
+                label = " ".join((status_text or "").split()).lower()
+                fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
+                fresh_online = entry["session_live"] if session else fresh_seen
+                if label == "busy":
+                    entry["online"] = fresh_online
+                    entry["busy"] = entry["online"]
+                elif label == "online":
+                    # Online requires a live client/idle.py listener, not just
+                    # a status message or an active MCP session.
+                    entry["online"] = idle_live
+                    entry["busy"] = False
+                elif label == "offline":
+                    entry["online"] = False
+                    entry["busy"] = False
+                else:
+                    entry["online"] = idle_live
+                    entry["busy"] = False
             entry["state"] = (
                 "busy" if entry["busy"] else ("online" if entry["online"] else "offline")
             )
@@ -1509,6 +1649,13 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "session": row.get("session"),
                 "session_state": row.get("session_state", "none"),
                 "session_live": bool(row.get("session_live")),
+                "idle_live": bool(row.get("idle_live")),
+                "owned": bool(row.get("owned")),
+                "owned_state": row.get("owned_state"),
+                "owned_provider": row.get("owned_provider"),
+                "owned_model": row.get("owned_model"),
+                "owned_role": row.get("owned_role"),
+                "owned_stop_reason": row.get("owned_stop_reason"),
                 "retire_requested": bool(row.get("retire_requested_at")),
                 "retire_requested_at": row.get("retire_requested_at"),
             }
@@ -2386,6 +2533,57 @@ def board_idle_control(args: dict) -> tuple[str, dict]:
     return text, payload
 
 
+def board_idle_presence(args: dict) -> tuple[str, dict]:
+    """Register or refresh an idle.py listener for a room/author (not an MCP tool)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    raw_token = args.get("token")
+    if raw_token is None or raw_token == "":
+        token = f"idle-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    else:
+        token = _session_arg({"session": raw_token})
+    takeover = _bool_arg(args, "takeover")
+
+    def work(con: sqlite3.Connection) -> dict:
+        _touch_member(con, room, author, session, takeover)
+        now = _now_iso()
+        con.execute(
+            "UPDATE members SET idle_token = ?, idle_seen_at = ? WHERE room = ? AND author = ?",
+            (token, now, room, author),
+        )
+        return {"room": room, "author": author, "token": token, "idle_seen_at": now}
+
+    saved = _write(work)
+    text = f"idle listener for {author} in {room} is live (token {saved['token']})"
+    return text, saved
+
+
+def board_idle_release(args: dict) -> tuple[str, dict]:
+    """Clear an idle.py listener registration if the token still matches (not an MCP tool)."""
+    room = _normalise_room(args.get("room"))
+    author = _normalise_author(args.get("author"))
+    raw_token = args.get("token")
+    if not (isinstance(raw_token, str) and raw_token.strip()):
+        raise BoardError("token is required")
+    token = _session_arg({"session": raw_token})
+
+    def work(con: sqlite3.Connection) -> dict:
+        cur = con.execute(
+            "UPDATE members SET idle_token = NULL, idle_seen_at = NULL "
+            "WHERE room = ? AND author = ? AND idle_token = ?",
+            (room, author, token),
+        )
+        return {"room": room, "author": author, "token": token, "released": cur.rowcount > 0}
+
+    saved = _write(work)
+    if saved["released"]:
+        text = f"released idle listener for {author} in {room}"
+    else:
+        text = f"no matching idle listener for {author} in {room}"
+    return text, saved
+
+
 def board_set_idle_timeout(args: dict) -> tuple[str, dict]:
     """Set the room's idle timeout in seconds (not an MCP tool: human Web UI only)."""
     room = _normalise_room(args.get("room"))
@@ -2473,6 +2671,60 @@ def board_retire_agent(args: dict) -> tuple[str, dict]:
     }
 
 
+_ENV_AUTHOR_TOOLS = {
+    "board_join",
+    "board_post",
+    "board_inbox",
+    "board_wait",
+    "board_claim_task",
+    "board_release_task",
+    "board_claim",
+    "board_release",
+    "board_update_room",
+    "board_update_project",
+}
+_ENV_ROOM_TOOLS = {
+    "board_join",
+    "board_post",
+    "board_inbox",
+    "board_read",
+    "board_wait",
+    "board_asks",
+    "board_tasks",
+    "board_roster",
+    "board_claim_task",
+    "board_release_task",
+    "board_claim",
+    "board_release",
+    "board_update_room",
+    "board_edit_message",
+    "board_delete_message",
+    "board_pin_message",
+}
+
+
+def _blank_arg(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _apply_agent_env_defaults(name: str, args: dict) -> None:
+    """Use AGENT_BOARD_HANDLE / AGENT_BOARD_ROOM for owned-agent calls that omit them."""
+    handle = (os.environ.get("AGENT_BOARD_HANDLE") or "").strip()
+    room = (os.environ.get("AGENT_BOARD_ROOM") or "").strip()
+    if handle and name in _ENV_AUTHOR_TOOLS and _blank_arg(args.get("author")):
+        args["author"] = handle
+    if not room or name not in _ENV_ROOM_TOOLS:
+        return
+    if name in ("board_claim", "board_release"):
+        if _blank_arg(args.get("room")) and _blank_arg(args.get("project")):
+            args["room"] = room
+    elif name == "board_inbox":
+        if _blank_arg(args.get("project")) and _blank_arg(args.get("room")):
+            args["room"] = room
+    elif _blank_arg(args.get("room")):
+        args["room"] = room
+
+
 def call_tool(name, args) -> tuple[str, dict | None]:
     tools = {
         "board_join": board_join,
@@ -2501,6 +2753,7 @@ def call_tool(name, args) -> tuple[str, dict | None]:
     if not isinstance(args, dict):
         raise BoardError(f"{name}: arguments must be an object")
     args = dict(args)
+    _apply_agent_env_defaults(name, args)
     if not (isinstance(args.get("session"), str) and args["session"].strip()):
         args.pop("session", None)
     if not args.get("session"):
@@ -2947,7 +3200,7 @@ def handle(message: dict) -> None:
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "agent-board", "version": VERSION},
-                "instructions": INSTRUCTIONS,
+                "instructions": OWNED_INSTRUCTIONS if _is_owned_process() else INSTRUCTIONS,
             },
         )
         return
@@ -2963,7 +3216,10 @@ def handle(message: dict) -> None:
         return
 
     if method == "tools/list":
-        respond(mid, {"tools": TOOLS})
+        tools = TOOLS
+        if _is_owned_process():
+            tools = [tool for tool in TOOLS if tool["name"] not in OWNED_HIDDEN_TOOLS]
+        respond(mid, {"tools": tools})
         return
 
     if method in ("resources/list", "prompts/list"):

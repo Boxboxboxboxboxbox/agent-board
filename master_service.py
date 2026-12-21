@@ -1,0 +1,1864 @@
+#!/usr/bin/env python3
+"""Master service — lets the standalone Web UI spawn and drive owned agents.
+
+Phase 2 step 1b: a small skeleton over the backends package. It loads provider
+credentials from ``~/.agent-board/providers.toml`` (refused unless the file is
+mode 0600 and never logged or returned), loads limits from the ``settings``
+table in board.db, and exposes spawn / prompt / retire / list. Its wake loop
+resumes idle owned agents when mail arrives for them. There is no budget
+shutdown or key store yet (later steps).
+
+Run it only from the standalone Web UI (``webui.py`` / ``./run.sh``): the
+background Web UI started inside MCP server processes must not own agents.
+
+providers.toml (mode 0600), both table styles are accepted:
+
+    [providers.opencode]
+    base_url = "http://127.0.0.1:4096"
+    password = "..."
+
+    [providers.cursor]
+    api_key = "..."
+
+Limits live in the ``settings`` table as JSON. Either one ``limits`` row with
+the whole object, or separate rows named ``providers``, ``tokens_per_hour``
+and ``per_project_max_agents``:
+
+    {
+      "providers": {
+        "cursor":   {"enabled": true, "max_agents": 2, "allowed_models": ["composer-2.5"]},
+        "opencode": {"enabled": true, "max_agents": 6, "allowed_models": ["*"]}
+      },
+      "tokens_per_hour": 2000000,
+      "per_project_max_agents": 8
+    }
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import credentials as credential_store  # noqa: E402
+import server as board  # noqa: E402
+from backends import (  # noqa: E402
+    create_backend,
+    cursor_backend,
+    get_backend_class,
+    opencode_backend,
+    usage_total_tokens,
+)
+
+PROVIDERS_FILE = "providers.toml"
+DEFAULT_MASTER_HANDLE = "master-agent"
+MAX_BRIEF_BYTES = 16 * 1024
+MAX_PROMPT_BYTES = 32 * 1024
+MODELS_CACHE_TTL_S = 300.0
+DEFAULT_ALLOWED_MODELS: dict[str, list[str]] = {
+    "cursor": [cursor_backend.DEFAULT_MODEL, "composer-2.5"],
+    "opencode": ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
+}
+
+# Defaults mirror the example in plan.md. A provider missing from the settings
+# table and from these defaults is treated as not configured, so test providers
+# (for example "fake") must be enabled explicitly in settings.
+DEFAULT_LIMITS: dict[str, Any] = {
+    "providers": {
+        "cursor": {
+            "enabled": True,
+            "max_agents": 2,
+            "allowed_models": list(DEFAULT_ALLOWED_MODELS["cursor"]),
+        },
+        "opencode": {
+            "enabled": True,
+            "max_agents": 6,
+            "allowed_models": list(DEFAULT_ALLOWED_MODELS["opencode"]),
+        },
+        "omniroute": {
+            "enabled": False,
+            "max_agents": 1,
+            "allowed_models": ["*"],
+        },
+    },
+    "tokens_per_hour": 2_000_000,
+    "per_project_max_agents": 8,
+}
+
+
+class MasterServiceError(Exception):
+    """A caller or provider problem the Web UI or an agent can read."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+# --------------------------------------------------------------------------- config / limits
+
+
+def default_limits() -> dict[str, Any]:
+    return copy.deepcopy(DEFAULT_LIMITS)
+
+
+def providers_path(home: Path | None = None) -> Path:
+    return (home or board.HOME) / PROVIDERS_FILE
+
+
+_LEGACY_SECRET_KEYS = frozenset(
+    {"api_key", "api-key", "apikey", "password", "secret", "token", "access_token", "refresh_token"}
+)
+_EXTRA_CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {"opencode": ("password",)}
+_MODELS_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, str]]]] = {}
+_MODELS_CACHE_LOCK = threading.Lock()
+
+
+def _normalise_provider_id(value: Any) -> str:
+    provider_id = str(value or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", provider_id):
+        raise MasterServiceError(f"invalid provider id {value!r}")
+    return provider_id
+
+
+def _backend_credential_defs(provider_id: str) -> list[dict[str, Any]]:
+    """Credential fields declared by a backend, without any set flags."""
+    try:
+        backend_cls = get_backend_class(provider_id)
+        backend = backend_cls()
+    except Exception:
+        return []
+    raw = getattr(backend, "credential_fields", []) or []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(
+            {
+                "name": name,
+                "label": str(item.get("label") or name),
+                "required": bool(item.get("required", True)),
+            }
+        )
+    return out
+
+
+def _secret_field_names(provider_id: str) -> set[str]:
+    names = {field["name"].strip().lower() for field in _backend_credential_defs(provider_id)}
+    names.update(_LEGACY_SECRET_KEYS)
+    for extra in _EXTRA_CREDENTIAL_FIELDS.get(provider_id, ()):
+        names.add(extra.strip().lower())
+    return names
+
+
+def _parse_provider_tables(raw: Any) -> dict[str, dict[str, Any]]:
+    providers: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return providers
+    for table_name in ("providers", "backends"):
+        table = raw.get(table_name)
+        if isinstance(table, dict):
+            for raw_id, settings in table.items():
+                provider = str(raw_id).strip().lower()
+                if provider and isinstance(settings, dict):
+                    providers.setdefault(provider, {}).update(settings)
+    for raw_id, settings in raw.items():
+        if raw_id in ("providers", "backends"):
+            continue
+        provider = str(raw_id).strip().lower()
+        if provider and isinstance(settings, dict):
+            providers.setdefault(provider, {}).update(settings)
+    return providers
+
+
+def _toml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{key} = {_toml_scalar(item)}" for key, item in value.items() if isinstance(key, str)
+        ) + " }"
+    return json.dumps(str(value))
+
+
+def _dump_provider_toml(providers: dict[str, dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for provider_id in sorted(providers):
+        cfg = providers[provider_id]
+        if not isinstance(cfg, dict):
+            continue
+        lines.append(f"[providers.{provider_id}]")
+        for key, value in cfg.items():
+            if isinstance(key, str):
+                lines.append(f"{key} = {_toml_scalar(value)}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _strip_secret_toml_lines(text: str, secret_map: dict[str, set[str]]) -> tuple[str, int]:
+    out: list[str] = []
+    current: list[str] = []
+    removed = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            match = re.match(r"^\[([^\]]+)\]", stripped)
+            if match:
+                current = [
+                    part.strip().strip("\"'").lower()
+                    for part in match.group(1).split(".")
+                ]
+            out.append(line)
+            continue
+        match = re.match(
+            r"^(\s*)(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_-]+))\s*=", line
+        )
+        if match:
+            key = (match.group(2) or match.group(3) or match.group(4) or "").strip().lower()
+            provider = None
+            if len(current) >= 2 and current[0] in ("providers", "backends"):
+                provider = current[1]
+            elif len(current) == 1 and current[0] not in ("providers", "backends"):
+                provider = current[0]
+            if provider and key in secret_map.get(provider, set()):
+                removed += 1
+                continue
+        out.append(line)
+    new_text = "\n".join(out)
+    if text.endswith("\n") and new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    return new_text, removed
+
+
+def _rewrite_providers_file(path: Path, text: str) -> None:
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=".providers-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(text)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception as exc:  # noqa: BLE001
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise MasterServiceError(f"could not rewrite {path} without legacy secrets: {exc}") from None
+
+
+def load_providers(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load non-secret provider settings from providers.toml.
+
+    The file must be mode 0600. Legacy secret keys are imported once into the
+    OS keyring and removed from the file; without a working keyring the load is
+    refused. Secret values are never returned, logged or put in an error.
+    """
+    path = Path(path) if path is not None else providers_path()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise MasterServiceError(f"cannot read {path}: {exc}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise MasterServiceError(f"{path} must be a regular file with mode 0600")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != 0o600:
+        raise MasterServiceError(
+            f"{path} must have mode 0600 (currently {mode:04o}); run: chmod 600 {path}"
+        )
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MasterServiceError(f"cannot read {path}: {exc}") from None
+    try:
+        import tomllib
+
+        raw = tomllib.loads(text)
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+        raise MasterServiceError("providers.toml needs Python 3.11+ (tomllib)") from None
+    except Exception as exc:
+        raise MasterServiceError(f"{path} is not valid TOML: {exc}") from None
+
+    providers = _parse_provider_tables(raw)
+    secret_map = {provider: _secret_field_names(provider) for provider in providers}
+    legacy_secrets: list[tuple[str, str, str]] = []
+    for provider, settings in providers.items():
+        names = secret_map[provider]
+        for key in list(settings):
+            if isinstance(key, str) and key.strip().lower() in names:
+                value = settings.pop(key)
+                if isinstance(value, str) and value.strip():
+                    legacy_secrets.append((provider, key, value))
+    if not legacy_secrets:
+        return providers
+
+    reason = credential_store.unavailable_reason()
+    if reason:
+        raise MasterServiceError(
+            f"{path} contains legacy secrets, but {reason}. "
+            "Refusing to use secrets without the OS keyring; move them to the "
+            "Provider manager or remove them from the file."
+        )
+    for provider, key, value in legacy_secrets:
+        try:
+            if credential_store.get(provider, key) is None:
+                credential_store.set(provider, key, value)
+        except credential_store.CredentialError as exc:
+            raise MasterServiceError(
+                f"could not import legacy credential {provider}.{key} into the OS keyring: {exc}"
+            ) from None
+
+    stripped, removed = _strip_secret_toml_lines(text, secret_map)
+    expected_ok = False
+    if removed:
+        try:
+            import tomllib
+
+            expected_ok = _parse_provider_tables(tomllib.loads(stripped)) == providers
+        except Exception:
+            expected_ok = False
+    if not expected_ok:
+        stripped = _dump_provider_toml(providers)
+    _rewrite_providers_file(path, stripped)
+    return providers
+
+
+def _merge_limits(target: dict[str, Any], payload: Any) -> None:
+    if not isinstance(payload, dict):
+        return
+    providers = payload.get("providers")
+    if isinstance(providers, dict):
+        for raw_id, raw_cfg in providers.items():
+            provider = str(raw_id).strip().lower()
+            if not provider or not isinstance(raw_cfg, dict):
+                continue
+            current = target["providers"].setdefault(
+                provider, {"enabled": False, "max_agents": 1, "allowed_models": []}
+            )
+            current.update(raw_cfg)
+    for key in ("tokens_per_hour", "per_project_max_agents"):
+        if key in payload:
+            target[key] = payload[key]
+
+
+def _normalise_limits(limits: dict[str, Any]) -> dict[str, Any]:
+    providers: dict[str, dict[str, Any]] = {}
+    raw_providers = limits.get("providers") if isinstance(limits.get("providers"), dict) else {}
+    for raw_id, cfg in raw_providers.items():
+        provider = str(raw_id).strip().lower()
+        if not provider:
+            continue
+        cfg = cfg if isinstance(cfg, dict) else {}
+        try:
+            max_agents = max(0, int(cfg.get("max_agents", 0)))
+        except (TypeError, ValueError):
+            max_agents = 0
+        raw_models = cfg.get("allowed_models")
+        if isinstance(raw_models, str):
+            raw_models = [raw_models]
+        allowed = (
+            [str(item).strip() for item in raw_models if str(item).strip()]
+            if isinstance(raw_models, (list, tuple))
+            else []
+        )
+        if provider == "cursor":
+            allowed = list(dict.fromkeys(cursor_backend.canonical_model(item) for item in allowed))
+        providers[provider] = {
+            "enabled": bool(cfg.get("enabled", False)),
+            "max_agents": max_agents,
+            "allowed_models": allowed,
+        }
+    out = dict(limits)
+    out["providers"] = providers
+    for key in ("tokens_per_hour", "per_project_max_agents"):
+        try:
+            out[key] = max(0, int(out.get(key, 0)))
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
+def load_limits(con) -> dict[str, Any]:
+    """Read limits from the settings table (merged over the defaults)."""
+    limits = default_limits()
+    rows = {row["key"]: row["value"] for row in con.execute("SELECT key, value FROM settings")}
+    for key in ("providers", "tokens_per_hour", "per_project_max_agents"):
+        if key in rows:
+            try:
+                payload = json.loads(rows[key])
+            except (TypeError, ValueError):
+                raise MasterServiceError(f"settings row {key!r} is not valid JSON") from None
+            _merge_limits(limits, {key: payload})
+    if "limits" in rows:
+        try:
+            payload = json.loads(rows["limits"])
+        except (TypeError, ValueError):
+            raise MasterServiceError("settings row 'limits' is not valid JSON") from None
+        _merge_limits(limits, payload)
+    return _normalise_limits(limits)
+
+
+def limits_public_dict(limits: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "providers": {
+            provider_id: {
+                "enabled": bool(cfg["enabled"]),
+                "max_agents": int(cfg["max_agents"]),
+                "allowed_models": list(cfg["allowed_models"]),
+            }
+            for provider_id, cfg in sorted(limits["providers"].items())
+        },
+        "tokens_per_hour": int(limits["tokens_per_hour"]),
+        "per_project_max_agents": int(limits["per_project_max_agents"]),
+    }
+
+
+def limits_snapshot(board_module=None) -> dict[str, Any]:
+    board_module = board_module or board
+    return limits_public_dict(board_module._read(load_limits))
+
+
+def _patch_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise MasterServiceError(f"{name} must be a whole number")
+    if value < 0:
+        raise MasterServiceError(f"{name} cannot be negative")
+    return value
+
+
+def _apply_limits_patch(current: dict[str, Any], patch: Any) -> dict[str, Any]:
+    if not isinstance(patch, dict):
+        raise MasterServiceError("limits body must be a JSON object")
+    unknown = set(patch) - {"providers", "tokens_per_hour", "per_project_max_agents"}
+    if unknown:
+        raise MasterServiceError(f"unknown limits field: {sorted(unknown)[0]}")
+    merged = copy.deepcopy(_normalise_limits(current))
+    for key in ("tokens_per_hour", "per_project_max_agents"):
+        if key in patch:
+            merged[key] = _patch_int(key, patch[key])
+    if "providers" in patch:
+        raw_providers = patch["providers"]
+        if not isinstance(raw_providers, dict):
+            raise MasterServiceError("providers must be an object keyed by provider id")
+        for raw_id, raw_cfg in raw_providers.items():
+            provider_id = str(raw_id).strip().lower() if isinstance(raw_id, str) else ""
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", provider_id):
+                raise MasterServiceError(f"invalid provider id {raw_id!r}")
+            if not isinstance(raw_cfg, dict):
+                raise MasterServiceError(f"providers.{provider_id} must be an object")
+            unknown_cfg = set(raw_cfg) - {"enabled", "max_agents", "allowed_models"}
+            if unknown_cfg:
+                raise MasterServiceError(
+                    f"unknown limits field: providers.{provider_id}.{sorted(unknown_cfg)[0]}"
+                )
+            current_cfg = merged["providers"].get(provider_id)
+            if current_cfg is None:
+                current_cfg = {"enabled": False, "max_agents": 0, "allowed_models": []}
+            cfg = copy.deepcopy(current_cfg)
+            if "enabled" in raw_cfg:
+                if not isinstance(raw_cfg["enabled"], bool):
+                    raise MasterServiceError(
+                        f"providers.{provider_id}.enabled must be true or false"
+                    )
+                cfg["enabled"] = raw_cfg["enabled"]
+            if "max_agents" in raw_cfg:
+                cfg["max_agents"] = _patch_int(
+                    f"providers.{provider_id}.max_agents", raw_cfg["max_agents"]
+                )
+            if "allowed_models" in raw_cfg:
+                models = raw_cfg["allowed_models"]
+                if isinstance(models, str):
+                    models = [models]
+                if not isinstance(models, list):
+                    raise MasterServiceError(
+                        f"providers.{provider_id}.allowed_models must be a list of model names"
+                    )
+                cleaned: list[str] = []
+                for item in models:
+                    if not isinstance(item, str) or not item.strip():
+                        raise MasterServiceError(
+                            f"providers.{provider_id}.allowed_models must contain non-empty strings"
+                        )
+                    cleaned.append(item.strip())
+                cfg["allowed_models"] = cleaned
+            merged["providers"][provider_id] = cfg
+    return _normalise_limits(merged)
+
+
+def update_limits_in_db(board_module, patch: Any) -> dict[str, Any]:
+    """Validate and save a partial limits patch; returns the public limits shape."""
+    board_module = board_module or board
+    current = board_module._read(load_limits)
+    updated = _apply_limits_patch(current, patch)
+    text = json.dumps(updated)
+
+    def work(con):
+        con.execute(
+            "INSERT INTO settings (key, value) VALUES ('limits', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (text,),
+        )
+
+    board_module._write(work)
+    return limits_public_dict(updated)
+
+
+# --------------------------------------------------------------------------- snapshot helpers
+
+OWNED_PUBLIC_FIELDS = (
+    "handle",
+    "project",
+    "room",
+    "role",
+    "provider",
+    "model",
+    "state",
+    "stop_reason",
+    "spawned_by",
+    "created_at",
+    "last_run_at",
+    "last_error",
+)
+
+
+def _tokens_last_hour(board_module) -> tuple[dict[str, int], int]:
+    cutoff = board_module._now_iso(-3600)
+
+    def work(con):
+        per_handle = {
+            row["handle"]: int(row["total"] or 0)
+            for row in con.execute(
+                "SELECT handle, SUM(tokens) AS total FROM token_usage WHERE at >= ? GROUP BY handle",
+                (cutoff,),
+            )
+        }
+        total = con.execute(
+            "SELECT COALESCE(SUM(tokens), 0) FROM token_usage WHERE at >= ?", (cutoff,)
+        ).fetchone()[0]
+        return per_handle, int(total or 0)
+
+    return board_module._read(work)
+
+
+def owned_public_view(row: dict[str, Any], tokens_hour: int = 0) -> dict[str, Any]:
+    view = {key: row.get(key) for key in OWNED_PUBLIC_FIELDS}
+    view["tokens_hour"] = int(tokens_hour)
+    return view
+
+
+def provider_is_known(provider_id: Any, board_module=None) -> bool:
+    provider_id = _normalise_provider_id(provider_id)
+    board_module = board_module or board
+    try:
+        limits = board_module._read(load_limits)
+        if provider_id in limits["providers"]:
+            return True
+    except Exception:
+        pass
+    try:
+        get_backend_class(provider_id)
+        return True
+    except Exception:
+        pass
+    try:
+        if provider_id in load_providers():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def provider_credential_fields(provider_id: Any) -> list[dict[str, Any]]:
+    """Declared fields plus a set flag; never returns credential values."""
+    provider_id = _normalise_provider_id(provider_id)
+    out: list[dict[str, Any]] = []
+    for field in _backend_credential_defs(provider_id):
+        out.append(
+            {
+                "name": field["name"],
+                "label": field["label"],
+                "required": bool(field["required"]),
+                "set": credential_store.get(provider_id, field["name"]) is not None,
+            }
+        )
+    return out
+
+
+def _extra_credential_values(provider_id: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name in _EXTRA_CREDENTIAL_FIELDS.get(provider_id, ()):
+        value = credential_store.get(provider_id, name)
+        if value:
+            out[name] = value
+    return out
+
+
+def _provider_credentials(provider_id: str) -> dict[str, str]:
+    creds: dict[str, str] = {}
+    for field in _backend_credential_defs(provider_id):
+        value = credential_store.get(provider_id, field["name"])
+        if value:
+            creds[field["name"]] = value
+    for name, value in _extra_credential_values(provider_id).items():
+        creds.setdefault(name, value)
+    return creds
+
+
+def _provider_backend_settings(
+    provider_id: str, providers_map: dict[str, dict[str, Any]] | None = None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    providers_map = providers_map if providers_map is not None else load_providers()
+    settings = dict(providers_map.get(provider_id, {}))
+    creds = _provider_credentials(provider_id)
+    if creds:
+        settings["credentials"] = dict(creds)
+        for extra in _EXTRA_CREDENTIAL_FIELDS.get(provider_id, ()):
+            if creds.get(extra):
+                settings[extra] = creds[extra]
+    return settings, creds
+
+
+def _validate_credential_field(provider_id: Any, field: Any) -> tuple[str, dict[str, Any]]:
+    provider_id = _normalise_provider_id(provider_id)
+    if not provider_is_known(provider_id):
+        raise MasterServiceError(f"provider {provider_id} is not available", 404)
+    if not isinstance(field, str) or not field.strip():
+        raise MasterServiceError("credential field is required")
+    field = field.strip()
+    defs = {item["name"]: item for item in _backend_credential_defs(provider_id)}
+    if field not in defs:
+        raise MasterServiceError(f"provider {provider_id} has no credential field {field!r}")
+    return provider_id, defs[field]
+
+
+def set_provider_credentials(provider_id: Any, values: Any) -> None:
+    provider_id = _normalise_provider_id(provider_id)
+    if not isinstance(values, dict) or not values:
+        raise MasterServiceError("credential body must be a non-empty JSON object")
+    validated: list[tuple[str, str]] = []
+    for raw_field, raw_value in values.items():
+        _, field_def = _validate_credential_field(provider_id, raw_field)
+        field_id = str(field_def["name"])
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            raise MasterServiceError(f"credential {field_id} must be a non-empty string")
+        validated.append((field_id, raw_value))
+    reason = credential_store.unavailable_reason()
+    if reason:
+        raise MasterServiceError(reason, 400)
+    for field_id, value in validated:
+        try:
+            credential_store.set(provider_id, field_id, value)
+        except credential_store.CredentialError as exc:
+            raise MasterServiceError(str(exc), 400) from None
+
+
+def delete_provider_credential(provider_id: Any, field: Any) -> bool:
+    provider_id, _ = _validate_credential_field(provider_id, field)
+    try:
+        return credential_store.delete(provider_id, str(field).strip())
+    except credential_store.CredentialError as exc:
+        raise MasterServiceError(str(exc), 400) from None
+
+
+def _detect_opencode() -> dict[str, Any]:
+    try:
+        info = opencode_backend.detect()
+    except Exception:
+        return {"installed": None, "path": None, "version": None}
+    if not isinstance(info, dict):
+        return {"installed": None, "path": None, "version": None}
+    installed = info.get("installed")
+    if installed is not None:
+        installed = bool(installed)
+    return {
+        "installed": installed,
+        "path": info.get("path"),
+        "version": info.get("version"),
+    }
+
+
+def cursor_sdk_installed() -> bool:
+    return bool(cursor_backend.detect().get("installed"))
+
+
+def opencode_install_command() -> str | None:
+    try:
+        return opencode_backend.install_command()
+    except Exception:
+        return None
+
+
+def _provider_public_status(
+    provider_id: str,
+    cfg: dict[str, Any] | None,
+    active: dict[str, int],
+    settings_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    cfg = cfg or {"enabled": False, "max_agents": 0, "allowed_models": []}
+    fields = provider_credential_fields(provider_id)
+    required_ok = all(not field["required"] or field["set"] for field in fields)
+    installed: bool | None = None
+    version: str | None = None
+    path: str | None = None
+    command: str | None = None
+    if provider_id == "opencode":
+        info = _detect_opencode()
+        installed = info.get("installed")
+        version = info.get("version")
+        path = info.get("path")
+        command = opencode_install_command()
+    elif provider_id == "cursor":
+        installed = cursor_sdk_installed()
+        if installed:
+            version = cursor_backend.detect().get("version")
+        else:
+            command = cursor_backend.install_command()
+    any_cred = any(field["set"] for field in fields) or bool(_extra_credential_values(provider_id))
+    has_settings = provider_id in settings_map
+    configured = bool(
+        has_settings or any_cred or (provider_id == "opencode" and installed is True)
+    )
+    if provider_id == "opencode":
+        ready = bool(required_ok and installed is True)
+    else:
+        ready = bool(required_ok and configured and installed is not False)
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "configured": configured,
+        "max_agents": int(cfg["max_agents"]),
+        "live_agents": int(active.get(provider_id, 0)),
+        "allowed_models": list(cfg["allowed_models"]),
+        "installed": installed,
+        "version": version,
+        "path": path,
+        "ready": ready,
+        "credential_fields": fields,
+        "install_command": command,
+    }
+
+
+def _provider_fallback_models(
+    provider_id: str, provider_cfg: dict[str, Any] | None
+) -> list[dict[str, str]]:
+    names = list(DEFAULT_ALLOWED_MODELS.get(provider_id, []))
+    if isinstance(provider_cfg, dict):
+        current = provider_cfg.get("allowed_models")
+        if isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, str) and item.strip() and item.strip() != "*":
+                    names.append(item.strip())
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            out.append({"id": name, "display_name": name})
+    return out
+
+
+def _collect_backend_models(
+    board_module,
+    provider_id: str,
+    settings: dict[str, Any],
+    backend_factory: Callable[[str, dict[str, Any]], Any],
+) -> list[dict[str, str]]:
+    backend = None
+    try:
+        backend = backend_factory(provider_id, settings)
+        if provider_id == "opencode":
+            info = _detect_opencode()
+            if info.get("installed") is not True:
+                return []
+            connect = getattr(backend, "connect", None)
+            if callable(connect):
+                try:
+                    connect(str(getattr(board_module, "HOME", HERE)))
+                except Exception:
+                    return []
+        list_models = getattr(backend, "list_models", None)
+        if not callable(list_models):
+            return []
+        rows = list_models() or []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for row in rows:
+            if isinstance(row, dict):
+                mid = row.get("id")
+                display = row.get("display_name")
+            else:
+                mid = getattr(row, "id", None)
+                display = getattr(row, "display_name", None)
+            mid = str(mid or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            out.append({"id": mid, "display_name": str(display or mid)})
+        return out
+    except Exception:
+        return []
+    finally:
+        if backend is not None:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
+def clear_models_cache() -> None:
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE.clear()
+
+
+def provider_models(
+    board_module=None, provider_id: Any = "", service: Any = None
+) -> list[dict[str, str]]:
+    """Live backend models (cached 5 min) or defaults plus allowed_models."""
+    board_module = board_module or board
+    provider_id = _normalise_provider_id(provider_id)
+    if not provider_is_known(provider_id, board_module):
+        raise MasterServiceError(f"provider {provider_id} is not available", 404)
+    limits = board_module._read(load_limits)
+    provider_cfg = limits["providers"].get(provider_id)
+    cache_key = (
+        str(getattr(board_module, "DB_PATH", "") or getattr(board_module, "HOME", "")),
+        provider_id,
+    )
+    now = time.time()
+    with _MODELS_CACHE_LOCK:
+        cached = _MODELS_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < MODELS_CACHE_TTL_S:
+        return [dict(item) for item in cached[1]]
+    try:
+        providers_map = load_providers(
+            service.providers_file if service is not None else None
+        )
+    except MasterServiceError:
+        providers_map = {}
+    models: list[dict[str, str]] = []
+    try:
+        settings, _ = _provider_backend_settings(provider_id, providers_map)
+        if provider_id == "opencode":
+            settings.setdefault("auto_start", False)
+        factory = (
+            service._backend_factory
+            if service is not None
+            else lambda provider, cfg: create_backend(provider, cfg)
+        )
+        models = _collect_backend_models(board_module, provider_id, settings, factory)
+    except Exception:
+        models = []
+    if models:
+        with _MODELS_CACHE_LOCK:
+            _MODELS_CACHE[cache_key] = (now, [dict(item) for item in models])
+        return [dict(item) for item in models]
+    return _provider_fallback_models(provider_id, provider_cfg)
+
+
+def snapshot(
+    board_module=None,
+    service: Any = None,
+    *,
+    project: Any = None,
+    include_retired: bool = False,
+) -> dict[str, Any]:
+    """GET /api/owned payload. Works with or without a master service."""
+    board_module = board_module or board
+    if project is not None and not (isinstance(project, str) and not project.strip()):
+        try:
+            project = board_module._normalise_project(project)
+        except Exception as exc:
+            raise MasterServiceError(str(exc) or "invalid project") from None
+    else:
+        project = None
+    limits = board_module._read(load_limits)
+    config_error = None
+    try:
+        credentials = load_providers(service.providers_file if service is not None else None)
+    except MasterServiceError as exc:
+        credentials = {}
+        config_error = str(exc)
+
+    def db_read(con):
+        params: list[Any] = []
+        where: list[str] = []
+        if project is not None:
+            where.append("project = ?")
+            params.append(project)
+        if not include_retired:
+            where.append("state != 'retired'")
+        sql = "SELECT * FROM owned_agents"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at, handle"
+        rows = [dict(row) for row in con.execute(sql, tuple(params))]
+        active = {
+            row["provider"]: int(row["count"] or 0)
+            for row in con.execute(
+                "SELECT provider, COUNT(*) AS count FROM owned_agents "
+                "WHERE state != 'retired' GROUP BY provider"
+            )
+        }
+        return rows, active
+
+    rows, active = board_module._read(db_read)
+    per_handle, tokens_hour = _tokens_last_hour(board_module)
+    providers: dict[str, dict[str, Any]] = {}
+    provider_ids = sorted(set(limits["providers"]) | set(credentials))
+    for provider_id in provider_ids:
+        cfg = limits["providers"].get(provider_id)
+        providers[provider_id] = _provider_public_status(
+            provider_id, cfg, active, credentials
+        )
+    return {
+        "service": {"running": service is not None},
+        "usage": {
+            "tokens_hour": tokens_hour,
+            "tokens_per_hour": int(limits["tokens_per_hour"]),
+        },
+        "providers": providers,
+        "owned": [owned_public_view(row, per_handle.get(row["handle"], 0)) for row in rows],
+        "config_error": config_error,
+    }
+
+
+# --------------------------------------------------------------------------- MCP config
+
+
+def agent_mcp_server(board_module=None, handle: str = "", room: str = "") -> dict[str, Any]:
+    """The stdio agent-board MCP server entry handed to an owned agent."""
+    board_module = board_module or board
+    server_path = getattr(board_module, "__file__", None) or str(HERE / "server.py")
+    env = {
+        "AGENT_BOARD_HANDLE": str(handle),
+        "AGENT_BOARD_ROOM": str(room),
+    }
+    home = getattr(board_module, "HOME", None)
+    if home is not None:
+        env["AGENT_BOARD_HOME"] = str(home)
+    db_path = getattr(board_module, "DB_PATH", None)
+    if db_path is not None:
+        env["AGENT_BOARD_DB"] = str(db_path)
+    return {
+        "command": sys.executable,
+        "args": [str(Path(server_path).resolve())],
+        "env": env,
+    }
+
+
+OWNED_TURN_RULES = (
+    "The board wakes you whenever new mail arrives and shows you busy while your turn "
+    "runs, so never post status messages, never run client/idle.py and never "
+    "board_wait. board_claim files before editing them and board_release them when "
+    "done, post what you did with board_post, then end your turn."
+)
+WAKE_PREVIEW_LIMIT = 10
+WAKE_BODY_PREVIEW = 200
+
+
+def agent_first_prompt(
+    handle: str, room: str, brief: Any = "", role: str = "worker", project: str = ""
+) -> str:
+    """The first prompt an owned agent gets: its brief plus its board identity."""
+    if role == "master":
+        intro = (
+            f"you are {handle}, the master agent of project {project or 'this project'}, with "
+            f"home room #{room}. The human talks to you directly from the board's Swarm page: "
+            "answer them in your reply. Use board_inbox, board_read and board_post to follow "
+            f"and coordinate the project's rooms. {OWNED_TURN_RULES}"
+        )
+    else:
+        intro = f"you are {handle} in #{room}, use board_inbox to read your messages. {OWNED_TURN_RULES}"
+    text = str(brief or "").strip()
+    return f"{text}\n\n{intro}" if text else intro
+
+
+def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        tools = json.loads(row.get("tools") or "[]")
+    except (TypeError, ValueError):
+        tools = []
+    return {
+        "id": row["id"],
+        "at": row["at"],
+        "role": row["role"],
+        "source": row.get("source"),
+        "text": row["text"],
+        "tools": tools if isinstance(tools, list) else [],
+        "tokens": row.get("tokens"),
+    }
+
+
+def wake_prompt(handle: str, room: str, due: list[dict[str, Any]]) -> str:
+    """The prompt that wakes an idle owned agent: who it is plus a preview of its mail."""
+    lines = [f"agent-board: new mail for {handle} in #{room}."]
+    for row in due[:WAKE_PREVIEW_LIMIT]:
+        body = " ".join(str(row.get("body") or "").split())
+        if len(body) > WAKE_BODY_PREVIEW:
+            body = body[: WAKE_BODY_PREVIEW - 1] + "…"
+        target = f" to {row['to_author']}" if row.get("to_author") else ""
+        lines.append(f"  #{row['seq']} {row['kind']} from {row['author']}{target}: {body}")
+    if len(due) > WAKE_PREVIEW_LIMIT:
+        lines.append(f"  (+{len(due) - WAKE_PREVIEW_LIMIT} more)")
+    lines.append(f"Call board_inbox to read it in full and handle it. {OWNED_TURN_RULES}")
+    return "\n".join(lines)
+
+
+def due_mail(con, agent: dict[str, Any], after_seq: int = 0) -> list[dict[str, Any]]:
+    """Messages that should wake an owned agent, oldest first.
+
+    Due: anything addressed to it, plus unaddressed asks, tasks and human posts in
+    its room. Its own posts, status posts (quiet) and anything older than the agent
+    or already delivered by board_inbox are skipped.
+    """
+    member = con.execute(
+        "SELECT cursor FROM members WHERE room = ? AND author = ?",
+        (agent["room"], agent["handle"]),
+    ).fetchone()
+    threshold = max(int(member["cursor"]) if member else 0, int(after_seq or 0))
+    return [
+        dict(row)
+        for row in con.execute(
+            "SELECT seq, author, kind, to_author, body FROM messages "
+            "WHERE room = ? AND seq > ? AND author != ? AND created_at >= ? AND kind != 'status' "
+            "AND (to_author = ? OR (to_author IS NULL AND "
+            "(kind IN ('ask', 'task') OR author = 'human'))) ORDER BY seq LIMIT 50",
+            (agent["room"], threshold, agent["handle"], agent["created_at"], agent["handle"]),
+        )
+    ]
+
+
+def agent_mcp_servers(board_module=None, handle: str = "", room: str = "") -> dict[str, Any]:
+    """Canonical ``mcp_servers`` mapping for backend.create(…)/resume(…)."""
+    return {"agent-board": agent_mcp_server(board_module, handle, room)}
+
+
+def owned_agent_settings(board_module=None, handle: str = "", room: str = "") -> dict[str, Any]:
+    """Provider settings that point an owned agent at agent-board's MCP server."""
+    return {
+        "handle": str(handle),
+        "room": str(room),
+        "mcpServers": agent_mcp_servers(board_module, handle, room),
+    }
+
+
+# --------------------------------------------------------------------------- service
+
+
+def _msg_field(message: Any, name: str, default: Any = None) -> Any:
+    if isinstance(message, dict):
+        return message.get(name, default)
+    return getattr(message, name, default)
+
+
+def _assistant_text(message: Any) -> str:
+    inner = _msg_field(message, "message")
+    content = _msg_field(inner, "content") if inner is not None else None
+    parts: list[str] = []
+    if isinstance(content, (list, tuple)):
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+            elif getattr(block, "type", None) == "text":
+                parts.append(str(getattr(block, "text", "") or ""))
+    if parts:
+        return "".join(parts)
+    direct = _msg_field(message, "text")
+    return str(direct) if isinstance(direct, str) else ""
+
+
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
+def _invoke_backend(
+    fn: Callable[..., Any],
+    *args: Any,
+    credentials: Any = None,
+    **kwargs: Any,
+) -> Any:
+    if credentials is not None and _accepts_keyword(fn, "credentials"):
+        kwargs["credentials"] = credentials
+    return fn(*args, **kwargs)
+
+
+RETRYABLE_STOP_REASONS = frozenset({"error", "service-down"})
+
+
+def _human_can_retry(row: dict[str, Any], source: str) -> bool:
+    """A human prompt retries an agent that a provider failure stopped."""
+    return source == "human" and (row.get("stop_reason") or "") in RETRYABLE_STOP_REASONS
+
+
+class MasterService:
+    """Skeleton master service: spawn/prompt/retire/list owned agents."""
+
+    def __init__(
+        self,
+        board_module=None,
+        *,
+        providers_file: Path | str | None = None,
+        backend_factory: Callable[[str, dict[str, Any]], Any] | None = None,
+    ):
+        self.board = board_module or board
+        self.providers_file = (
+            Path(providers_file) if providers_file is not None else providers_path(self.board.HOME)
+        )
+        self._backend_factory = backend_factory or self._default_backend_factory
+        self._lock = threading.RLock()
+        self._backends: dict[str, Any] = {}
+        # Highest seq each agent was already woken for, so an agent that skips
+        # board_inbox is not woken again for the same mail.
+        self._wake_seen: dict[str, int] = {}
+        self._waking: set[str] = set()
+        self._wake_stop = threading.Event()
+        self._wake_thread: threading.Thread | None = None
+        self._budget_blocked = False
+
+        def recover(con):
+            con.execute(
+                "UPDATE owned_agents SET state = 'stopped', stop_reason = 'service-down' "
+                "WHERE state = 'running'"
+            )
+
+        # A turn cannot survive a service restart: clear stale running rows.
+        self.board._write(recover)
+
+    @staticmethod
+    def _default_backend_factory(provider: str, settings: dict[str, Any]):
+        return create_backend(provider, settings)
+
+    # -- small helpers ---------------------------------------------------
+
+    @staticmethod
+    def _norm(normalise: Callable[[Any], str], value: Any) -> str:
+        try:
+            return normalise(value)
+        except Exception as exc:
+            message = str(exc) or "invalid value"
+            raise MasterServiceError(message) from None
+
+    def _home_room(self, project: str) -> str:
+        row = self.board._read(
+            lambda con: con.execute(
+                "SELECT id FROM rooms WHERE project = ? ORDER BY created_at, id LIMIT 1",
+                (project,),
+            ).fetchone()
+        )
+        if row is None:
+            raise MasterServiceError(f"project {project} has no rooms yet; create a room first")
+        return row["id"]
+
+    def _project_and_room(self, project: str, room: str) -> dict[str, Any]:
+        def work(con):
+            row = con.execute(
+                "SELECT id, name, root_path FROM projects WHERE id = ?", (project,)
+            ).fetchone()
+            if row is None:
+                raise MasterServiceError(f"project {project} does not exist", 404)
+            room_row = con.execute(
+                "SELECT id, project FROM rooms WHERE id = ?", (room,)
+            ).fetchone()
+            if room_row is None:
+                raise MasterServiceError(f"room {room} does not exist", 404)
+            if room_row["project"] != project:
+                raise MasterServiceError(
+                    f"room {room} belongs to project {room_row['project']}, not {project}"
+                )
+            return dict(row)
+
+        return self.board._read(work)
+
+    def _next_handle(self, con, provider: str, bare_first: bool = False) -> str:
+        prefix = re.sub(r"[^a-z0-9-]+", "-", provider.lower()).strip("-") or "agent"
+        taken = {row["handle"] for row in con.execute("SELECT handle FROM owned_agents")}
+        taken.update(row["author"] for row in con.execute("SELECT DISTINCT author FROM members"))
+        taken.add("human")
+        max_len = int(getattr(self.board, "AUTHOR_MAX", 64))
+        if bare_first and prefix[:max_len] not in taken:
+            return prefix[:max_len]
+        for number in range(2 if bare_first else 1, 10000):
+            suffix = f"-{number}"
+            stem = prefix[: max(1, max_len - len(suffix))]
+            candidate = f"{stem}{suffix}"
+            if candidate not in taken:
+                return candidate
+        raise MasterServiceError("could not allocate an owned agent handle")
+
+    def _get_agent(self, handle: str) -> dict[str, Any]:
+        def work(con):
+            row = con.execute("SELECT * FROM owned_agents WHERE handle = ?", (handle,)).fetchone()
+            if row is None:
+                raise MasterServiceError(f"owned agent {handle} does not exist", 404)
+            return dict(row)
+
+        return self.board._read(work)
+
+    def _make_backend(self, provider: str, settings: dict[str, Any]):
+        try:
+            return self._backend_factory(provider, settings)
+        except MasterServiceError:
+            raise
+        except KeyError as exc:
+            message = str(exc.args[0]) if exc.args else str(exc)
+            raise MasterServiceError(f"provider {provider} is not available: {message}") from None
+        except Exception as exc:
+            raise MasterServiceError(f"could not start provider {provider}: {exc}") from None
+
+    def _close_backend(self, handle: str) -> None:
+        backend = self._backends.pop(handle, None)
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                pass
+
+    # -- public API ------------------------------------------------------
+
+    def list(self, project: str | None = None, include_retired: bool = False) -> list[dict[str, Any]]:
+        params: list[Any] = []
+        where: list[str] = []
+        if project is not None:
+            project = self._norm(self.board._normalise_project, project)
+            where.append("project = ?")
+            params.append(project)
+        if not include_retired:
+            where.append("state != 'retired'")
+        sql = "SELECT * FROM owned_agents"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at, handle"
+        return self.board._read(
+            lambda con: [dict(row) for row in con.execute(sql, tuple(params))]
+        )
+
+    def spawn(
+        self,
+        project: Any,
+        room: Any,
+        provider: Any,
+        model: Any = "",
+        brief: Any = "",
+        spawned_by: Any = "human",
+        handle: Any = None,
+        role: Any = "worker",
+    ) -> dict[str, Any]:
+        role = str(role or "worker").strip().lower()
+        if role not in ("worker", "master"):
+            raise MasterServiceError('role must be "worker" or "master"')
+        project = self._norm(self.board._normalise_project, project)
+        if role == "master" and not str(room or "").strip():
+            room = self._home_room(project)
+        room = self._norm(self.board._normalise_room, room)
+        provider_id = str(provider or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", provider_id):
+            raise MasterServiceError('provider is required, e.g. "opencode" or "cursor"')
+        model_id = str(model or "").strip()
+        if provider_id == "cursor":
+            model_id = cursor_backend.canonical_model(model_id)
+        brief_text = str(brief or "")
+        if len(brief_text.encode("utf-8")) > MAX_BRIEF_BYTES:
+            raise MasterServiceError("brief is too large (16 KB max)")
+        spawned = self._norm(self.board._normalise_author, spawned_by or "human")
+        requested_handle = None
+        if handle is not None and not (isinstance(handle, str) and not handle.strip()):
+            requested_handle = self._norm(self.board._normalise_author, handle)
+
+        with self._lock:
+            proj = self._project_and_room(project, room)
+            if role == "master":
+                existing = self.board._read(
+                    lambda con: con.execute(
+                        "SELECT handle FROM owned_agents WHERE project = ? AND role = 'master' "
+                        "AND state != 'retired'",
+                        (project,),
+                    ).fetchone()
+                )
+                if existing is not None:
+                    raise MasterServiceError(
+                        f"project {project} already has a master agent (@{existing['handle']})", 409
+                    )
+            limits = self.board._read(load_limits)
+            provider_cfg = limits["providers"].get(provider_id)
+            if provider_cfg is None:
+                raise MasterServiceError(
+                    f"provider {provider_id} is not configured; add it to the settings limits first"
+                )
+            if not provider_cfg["enabled"]:
+                raise MasterServiceError(f"provider {provider_id} is disabled")
+            if provider_cfg["max_agents"] <= 0:
+                raise MasterServiceError(f"provider {provider_id} allows no owned agents (max_agents is 0)")
+            active_provider, active_project = self.board._read(
+                lambda con: (
+                    con.execute(
+                        "SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND state != 'retired'",
+                        (provider_id,),
+                    ).fetchone()[0],
+                    con.execute(
+                        "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired'",
+                        (project,),
+                    ).fetchone()[0],
+                )
+            )
+            if active_provider >= provider_cfg["max_agents"]:
+                raise MasterServiceError(
+                    f"provider {provider_id} is at its limit "
+                    f"({active_provider}/{provider_cfg['max_agents']} owned agents)"
+                )
+            if active_project >= limits["per_project_max_agents"]:
+                raise MasterServiceError(
+                    f"project {project} is at its limit "
+                    f"({active_project}/{limits['per_project_max_agents']} owned agents)"
+                )
+
+            # Refuses insecure providers.toml / legacy secrets without keyring before work.
+            providers_map = load_providers(self.providers_file)
+            if requested_handle is not None:
+                handle = requested_handle
+                if handle in ("human",) or self.board._read(
+                    lambda con: bool(
+                        con.execute("SELECT 1 FROM owned_agents WHERE handle = ?", (handle,)).fetchone()
+                        or con.execute("SELECT 1 FROM members WHERE author = ?", (handle,)).fetchone()
+                    )
+                ):
+                    raise MasterServiceError(f"handle {handle} is already taken", 409)
+            else:
+                if role == "master":
+                    handle = self.board._read(
+                        lambda con: self._next_handle(con, DEFAULT_MASTER_HANDLE, bare_first=True)
+                    )
+                else:
+                    handle = self.board._read(lambda con: self._next_handle(con, provider_id))
+            settings, provider_creds = _provider_backend_settings(provider_id, providers_map)
+            settings.update(owned_agent_settings(self.board, handle, room))
+            backend = self._make_backend(provider_id, settings)
+            cwd = proj.get("root_path") or str(HERE)
+            try:
+                problem = _invoke_backend(backend.validate, credentials=provider_creds)
+                if problem:
+                    raise MasterServiceError(f"provider {provider_id} is not ready: {problem}")
+                if not model_id:
+                    model_id = str(backend.default_model() or "").strip()
+                    if provider_id == "cursor":
+                        model_id = cursor_backend.canonical_model(model_id)
+                if not model_id:
+                    raise MasterServiceError(f"model is required for provider {provider_id}")
+                allowed = provider_cfg["allowed_models"]
+                if "*" not in allowed and model_id not in allowed:
+                    raise MasterServiceError(
+                        f"model {model_id} is not allowed for provider {provider_id} "
+                        f"(allowed: {', '.join(allowed) or 'none'})"
+                    )
+                backend.connect(cwd)
+                agent = _invoke_backend(
+                    backend.create,
+                    cwd,
+                    name=handle,
+                    model=model_id,
+                    mcp_servers=agent_mcp_servers(self.board, handle, room),
+                    credentials=provider_creds,
+                )
+                provider_chat = str(getattr(agent, "agent_id", "") or "")
+            except BaseException as exc:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+                if isinstance(exc, Exception) and not isinstance(exc, MasterServiceError):
+                    raise MasterServiceError(f"provider {provider_id} could not start: {exc}") from None
+                raise
+
+            now = self.board._now_iso()
+
+            def insert(con):
+                con.execute(
+                    "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                    "provider_chat, brief, state, stop_reason, spawned_by, created_at, "
+                    "last_run_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', "
+                    "NULL, ?, ?, NULL, NULL)",
+                    (
+                        handle,
+                        project,
+                        room,
+                        role,
+                        provider_id,
+                        model_id,
+                        provider_chat,
+                        brief_text,
+                        spawned,
+                        now,
+                    ),
+                )
+                row = con.execute("SELECT * FROM owned_agents WHERE handle = ?", (handle,)).fetchone()
+                return dict(row)
+
+            try:
+                row = self.board._write(insert)
+            except Exception as exc:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+                raise MasterServiceError(f"could not save owned agent {handle}: {exc}") from None
+            self._backends[handle] = backend
+            if brief_text.strip():
+                self.prompt(handle, brief_text, source="brief")
+                row = self._get_agent(handle)
+            return row
+
+    def _check_prompt_text(self, text: Any) -> None:
+        if not isinstance(text, str) or not text.strip():
+            raise MasterServiceError("text is required")
+        if len(text.encode("utf-8")) > MAX_PROMPT_BYTES:
+            raise MasterServiceError("prompt is too large (32 KB max)")
+
+    def prompt_async(self, handle: Any, text: Any, source: str = "human") -> dict[str, Any]:
+        """Start a prompt turn in the background; poll history() for the reply."""
+        handle = self._norm(self.board._normalise_author, handle)
+        self._check_prompt_text(text)
+        with self._lock:
+            row = self._get_agent(handle)
+            if row["state"] == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            if row["state"] == "running" or handle in self._waking:
+                raise MasterServiceError(f"owned agent {handle} is already running", 409)
+            if row["state"] == "stopped" and not _human_can_retry(row, source):
+                reason = row.get("stop_reason") or "stopped"
+                raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+            self._waking.add(handle)
+
+        def run():
+            try:
+                self.prompt(handle, text, source=source)
+            except Exception as exc:  # noqa: BLE001 - recorded as an error turn
+                self.board.log(f"master service: prompt to {handle} failed: {exc}")
+            finally:
+                with self._lock:
+                    self._waking.discard(handle)
+
+        threading.Thread(target=run, name=f"prompt-{handle}", daemon=True).start()
+        return row
+
+    def history(self, handle: Any, after: Any = 0, limit: Any = 500) -> list[dict[str, Any]]:
+        """Every recorded turn of an owned agent (retired ones too), oldest first."""
+        handle = self._norm(self.board._normalise_author, handle)
+        self._get_agent(handle)
+        try:
+            after_id = max(0, int(after or 0))
+            count = min(2000, max(1, int(limit or 500)))
+        except (TypeError, ValueError):
+            raise MasterServiceError("after and limit must be numbers") from None
+        rows = self.board._read(
+            lambda con: [
+                dict(row)
+                for row in con.execute(
+                    "SELECT * FROM (SELECT * FROM owned_turns WHERE handle = ? AND id > ? "
+                    "ORDER BY id DESC LIMIT ?) ORDER BY id",
+                    (handle, after_id, count),
+                )
+            ]
+        )
+        return [_turn_view(row) for row in rows]
+
+    def _record_turn(
+        self,
+        con,
+        handle: str,
+        role: str,
+        text: str,
+        *,
+        source: str | None = None,
+        tools: list[str] | None = None,
+        tokens: int | None = None,
+        at: str | None = None,
+    ) -> None:
+        con.execute(
+            "INSERT INTO owned_turns (handle, at, role, source, text, tools, tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                handle,
+                at or self.board._now_iso(),
+                role,
+                source,
+                text,
+                json.dumps(tools) if tools else None,
+                tokens,
+            ),
+        )
+
+    def prompt(self, handle: Any, text: Any, source: str = "human") -> dict[str, Any]:
+        handle = self._norm(self.board._normalise_author, handle)
+        self._check_prompt_text(text)
+
+        with self._lock:
+            row = self._get_agent(handle)
+            if row["state"] == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            if row["state"] == "running":
+                raise MasterServiceError(f"owned agent {handle} is already running")
+            if row["state"] == "stopped" and not _human_can_retry(row, source):
+                reason = row.get("stop_reason") or "stopped"
+                raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+
+            proj = self._project_and_room(row["project"], row["room"])
+            cwd = proj.get("root_path") or str(HERE)
+            providers_map = load_providers(self.providers_file)
+            provider_creds = _provider_credentials(row["provider"])
+            backend = self._backends.get(handle)
+            if backend is None:
+                settings, provider_creds = _provider_backend_settings(
+                    row["provider"], providers_map
+                )
+                settings.update(owned_agent_settings(self.board, handle, row["room"]))
+                backend = self._make_backend(row["provider"], settings)
+                try:
+                    problem = _invoke_backend(backend.validate, credentials=provider_creds)
+                    if problem:
+                        raise MasterServiceError(f"provider {row['provider']} is not ready: {problem}")
+                    backend.connect(cwd)
+                except BaseException as exc:
+                    try:
+                        backend.close()
+                    except Exception:
+                        pass
+                    if isinstance(exc, Exception) and not isinstance(exc, MasterServiceError):
+                        raise MasterServiceError(
+                            f"provider {row['provider']} could not start: {exc}"
+                        ) from None
+                    raise
+                self._backends[handle] = backend
+            provider_chat = row.get("provider_chat") or ""
+            if not provider_chat:
+                raise MasterServiceError(f"owned agent {handle} has no provider chat; spawn it again")
+
+            def start(con):
+                first = con.execute(
+                    "SELECT 1 FROM owned_turns WHERE handle = ? LIMIT 1", (handle,)
+                ).fetchone() is None
+                con.execute("UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,))
+                if not first:
+                    self._record_turn(con, handle, "user", text, source=source)
+                    return text
+                # The first turn carries the agent's identity; it is recorded as
+                # its own intro turn so the transcript shows the human's words alone.
+                intro = agent_first_prompt(
+                    handle, row["room"], "", role=row.get("role") or "worker", project=row["project"]
+                )
+                self._record_turn(con, handle, "user", intro, source="intro")
+                self._record_turn(con, handle, "user", text, source=source)
+                return f"{text.strip()}\n\n{intro}"
+
+            text = self.board._write(start)
+            model = row["model"]
+            project = row["project"]
+            provider_id = row["provider"]
+            room = row["room"]
+
+        # Provider turns can take minutes: never hold self._lock across them.
+        try:
+            agent = _invoke_backend(
+                backend.resume,
+                cwd,
+                provider_chat,
+                model=model,
+                mcp_servers=agent_mcp_servers(self.board, handle, room),
+                credentials=provider_creds,
+            )
+            run = agent.send(text, model=model)
+            result = self._consume_run(run)
+        except MasterServiceError as exc:
+            with self._lock:
+                self._mark_error(handle, str(exc))
+            raise
+        except Exception as exc:
+            message = f"provider error: {exc}"
+            with self._lock:
+                self._mark_error(handle, message)
+            raise MasterServiceError(message) from None
+
+        status = result["status"]
+        reply = result["reply"]
+        tokens = result["tokens"]
+        now = self.board._now_iso()
+        if status in ("error", "failed"):
+            message = result.get("error") or "provider turn failed"
+            with self._lock:
+                self._mark_error(handle, message, now=now)
+            raise MasterServiceError(f"provider error from {handle}: {message}")
+
+        def finish(con):
+            con.execute(
+                "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                "last_error = NULL, last_run_at = ? WHERE handle = ? AND state = 'running'",
+                (now, handle),
+            )
+            if tokens is not None:
+                con.execute(
+                    "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (now, handle, project, provider_id, model, int(tokens)),
+                )
+            # Errors since the last reply are resolved by this one; drop them like the card does.
+            con.execute(
+                "DELETE FROM owned_turns WHERE handle = ? AND role = 'error' AND id > "
+                "COALESCE((SELECT MAX(id) FROM owned_turns WHERE handle = ? AND role = 'assistant'), 0)",
+                (handle, handle),
+            )
+            self._record_turn(
+                con, handle, "assistant", reply, tools=result.get("tools"), tokens=tokens, at=now
+            )
+
+        with self._lock:
+            self.board._write(finish)
+            agent_row = self._get_agent(handle)
+        return {
+            "handle": handle,
+            "reply": reply,
+            "status": status,
+            "tokens": tokens,
+            "usage": {"total_tokens": int(tokens)} if tokens is not None else None,
+            "last_run_at": now,
+            "agent": agent_row,
+        }
+
+    def retire(self, handle: Any, by: str = "human") -> dict[str, Any]:
+        handle = self._norm(self.board._normalise_author, handle)
+        stop_reason = "human" if str(by or "human") == "human" else "master"
+        with self._lock:
+            row = self._get_agent(handle)
+            if row["state"] == "retired":
+                return row
+
+            def update(con):
+                con.execute(
+                    "UPDATE owned_agents SET state = 'retired', stop_reason = ? WHERE handle = ?",
+                    (stop_reason, handle),
+                )
+                updated = con.execute(
+                    "SELECT * FROM owned_agents WHERE handle = ?", (handle,)
+                ).fetchone()
+                return dict(updated)
+
+            updated = self.board._write(update)
+            self._close_backend(handle)
+            return updated
+
+    def providers_public(self) -> dict[str, Any]:
+        """Provider limits and credential status. Never includes secret values."""
+        return snapshot(self.board, self)["providers"]
+
+    def snapshot(self, project: str | None = None, include_retired: bool = False) -> dict[str, Any]:
+        return snapshot(
+            self.board, self, project=project, include_retired=include_retired
+        )
+
+    def agent_view(self, row: dict[str, Any]) -> dict[str, Any]:
+        per_handle, _ = _tokens_last_hour(self.board)
+        return owned_public_view(row, per_handle.get(row["handle"], 0))
+
+    def limits_public(self) -> dict[str, Any]:
+        return limits_snapshot(self.board)
+
+    def update_limits(self, patch: Any) -> dict[str, Any]:
+        with self._lock:
+            return update_limits_in_db(self.board, patch)
+
+    # -- wake loop -------------------------------------------------------
+
+    def start_wake_loop(self, interval: float = 1.0) -> None:
+        """Poll the board and wake idle owned agents that have due mail."""
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            return
+        self._wake_stop.clear()
+
+        def loop():
+            while not self._wake_stop.wait(interval):
+                try:
+                    self.wake_tick()
+                except Exception as exc:  # noqa: BLE001 - keep polling
+                    self.board.log(f"master service wake tick failed: {type(exc).__name__}: {exc}")
+
+        self._wake_thread = threading.Thread(target=loop, name="master-wake", daemon=True)
+        self._wake_thread.start()
+
+    def stop_wake_loop(self) -> None:
+        self._wake_stop.set()
+        thread = self._wake_thread
+        if thread is not None:
+            thread.join(timeout=5.0)
+        self._wake_thread = None
+
+    def _over_budget(self) -> bool:
+        limit = int(self.board._read(load_limits).get("tokens_per_hour") or 0)
+        if limit <= 0:
+            return False
+        _, total = _tokens_last_hour(self.board)
+        return total >= limit
+
+    def wake_tick(self, *, background: bool = True) -> list[str]:
+        """Wake every idle owned agent with due mail; returns the handles woken."""
+        with self._lock:
+            agents = self.board._read(
+                lambda con: [
+                    (dict(row), due_mail(con, dict(row), self._wake_seen.get(row["handle"], 0)))
+                    for row in con.execute("SELECT * FROM owned_agents WHERE state = 'idle'")
+                    if row["handle"] not in self._waking
+                ]
+            )
+            due_agents = [(agent, due) for agent, due in agents if due]
+            if not due_agents:
+                return []
+            if self._over_budget():
+                if not self._budget_blocked:
+                    self.board.log("master service: token budget reached, owned agents are not woken")
+                self._budget_blocked = True
+                return []
+            self._budget_blocked = False
+            woken = []
+            for agent, due in due_agents:
+                handle = agent["handle"]
+                self._wake_seen[handle] = max(row["seq"] for row in due)
+                self._waking.add(handle)
+                woken.append((handle, wake_prompt(handle, agent["room"], due)))
+
+        for handle, text in woken:
+            if background:
+                threading.Thread(
+                    target=self._run_wake, args=(handle, text), name=f"wake-{handle}", daemon=True
+                ).start()
+            else:
+                self._run_wake(handle, text)
+        return [handle for handle, _ in woken]
+
+    def _run_wake(self, handle: str, text: str) -> None:
+        try:
+            self.prompt(handle, text, source="wake")
+        except Exception as exc:  # noqa: BLE001 - prompt already marks the agent stopped
+            self.board.log(f"master service: waking {handle} failed: {exc}")
+        finally:
+            with self._lock:
+                self._waking.discard(handle)
+
+    def close(self) -> None:
+        self.stop_wake_loop()
+        with self._lock:
+            for handle in list(self._backends):
+                self._close_backend(handle)
+
+    # -- internals -------------------------------------------------------
+
+    def _consume_run(self, run: Any) -> dict[str, Any]:
+        reply_parts: list[str] = []
+        usage_tokens: int | None = None
+        status = ""
+        error_text = ""
+        tools: list[str] = []
+        seen_calls: set[str] = set()
+        for message in run.messages() or ():
+            message_type = _msg_field(message, "type")
+            if message_type == "tool_call":
+                name = str(_msg_field(message, "name") or "tool")
+                call_id = str(_msg_field(message, "call_id") or "")
+                if (not call_id or call_id not in seen_calls) and len(tools) < 200:
+                    tools.append(name)
+                if call_id:
+                    seen_calls.add(call_id)
+            elif message_type == "usage":
+                tokens = usage_total_tokens(_msg_field(message, "usage"))
+                if tokens:
+                    usage_tokens = tokens
+            elif message_type == "status":
+                status = str(_msg_field(message, "status") or status)
+                text = _msg_field(message, "text")
+                if text and status in ("error", "failed"):
+                    error_text = str(text)
+            elif message_type == "assistant":
+                chunk = _assistant_text(message)
+                if chunk:
+                    reply_parts.append(chunk)
+        result = run.wait()
+        result_status = getattr(result, "status", None) or status or "finished"
+        if usage_tokens is None:
+            tokens = usage_total_tokens(getattr(result, "usage", None))
+            if tokens:
+                usage_tokens = tokens
+        if usage_tokens is None:
+            try:
+                tokens = int(getattr(run, "total_tokens", 0) or 0)
+            except (TypeError, ValueError):
+                tokens = 0
+            if tokens:
+                usage_tokens = tokens
+        try:
+            reply = run.text()
+        except Exception:
+            reply = ""
+        if not reply and reply_parts:
+            reply = "".join(reply_parts)
+        return {
+            "status": str(result_status),
+            "reply": str(reply or ""),
+            "tokens": int(usage_tokens) if usage_tokens is not None else None,
+            "error": error_text,
+            "tools": tools,
+        }
+
+    def _mark_error(self, handle: str, message: str, now: str | None = None) -> None:
+        stamp = now or self.board._now_iso()
+        short = str(message)[:500]
+
+        def work(con):
+            con.execute(
+                "UPDATE owned_agents SET state = 'stopped', stop_reason = 'error', "
+                "last_error = ?, last_run_at = ? WHERE handle = ? AND state != 'retired'",
+                (short, stamp, handle),
+            )
+            self._record_turn(con, handle, "error", short, at=stamp)
+
+        try:
+            self.board._write(work)
+        except Exception:
+            pass

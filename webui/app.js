@@ -143,6 +143,11 @@ const state = {
   attachments: [],
   uploading: 0,
   settingsOpener: null,
+  providersOpen: false,
+  providersReturn: null,
+  providersDirty: false,
+  providerModels: {},
+  providerModelCustom: {},
   deleteRoomId: '',
   deleteRoomOpener: null,
   deletingRoom: false,
@@ -153,6 +158,28 @@ const state = {
   onboardPreview: '',
   promptCache: '',
   searchTimer: null,
+  swarmOpen: false,
+  swarmProject: '',
+  swarmSig: '',
+  owned: null,
+  ownedMap: {},
+  ownedError: '',
+  ownedFetching: false,
+  spawnProject: '',
+  spawnOpener: null,
+  spawningOwned: false,
+  promptHandle: '',
+  promptOpener: null,
+  promptingOwned: false,
+  retireOwnedHandle: '',
+  retireOwnedOpener: null,
+  retiringOwned: false,
+  limits: null,
+  limitsSig: '',
+  limitsLoading: false,
+  savingLimits: false,
+  credentialBusy: false,
+  installJobs: {},
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -493,7 +520,16 @@ function enhanceSelect(select) {
 }
 
 function initCustomSelects() {
-  for (const id of ['onboard-project', 'composer-kind', 'new-room-project', 'edit-message-kind', 'idle-timeout']) {
+  for (const id of [
+    'onboard-project',
+    'composer-kind',
+    'new-room-project',
+    'edit-message-kind',
+    'idle-timeout',
+    'spawn-room',
+    'spawn-provider',
+    'spawn-model',
+  ]) {
     enhanceSelect($(`#${id}`));
   }
   document.addEventListener(
@@ -530,8 +566,22 @@ function readHashRoom() {
   }
 }
 
+function readHashSwarm() {
+  const raw = window.location.hash || '';
+  if (!raw.startsWith('#swarm=')) return '';
+  try {
+    return decodeURIComponent(raw.slice('#swarm='.length));
+  } catch (err) {
+    return '';
+  }
+}
+
+function readHashProviders() {
+  return (window.location.hash || '') === '#providers';
+}
+
 function writeHash(room) {
-  if (state.brandOpen) return;
+  if (state.brandOpen || state.swarmOpen || state.providersOpen) return;
   const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
   if (window.location.hash !== target) {
     history.replaceState(null, '', target);
@@ -693,6 +743,8 @@ function presenceInfo(seenAt) {
 
 function agentOnline(agent) {
   if (!agent) return false;
+  const owned = state.ownedMap && state.ownedMap[agent.author];
+  if (owned) return ownedView(owned).online;
   if (typeof agent.online === 'boolean') return agent.online;
   const label = String(agent.status || '').trim().toLowerCase();
   const active = presenceInfo(agent.seen_at).cls === 'is-active';
@@ -702,7 +754,10 @@ function agentOnline(agent) {
 }
 
 function agentBusy(agent) {
-  if (!agent || !agentOnline(agent)) return false;
+  if (!agent) return false;
+  const owned = state.ownedMap && state.ownedMap[agent.author];
+  if (owned) return ownedView(owned).busy;
+  if (!agentOnline(agent)) return false;
   if (typeof agent.busy === 'boolean') return agent.busy;
   return String(agent.status || '').trim().toLowerCase() === 'busy';
 }
@@ -856,8 +911,14 @@ async function api(path, options = {}) {
     payload = null;
   }
   if (!response.ok) {
-    const message = payload && payload.error ? payload.error : `Request failed (${response.status})`;
-    throw new Error(message);
+    const serverMessage =
+      payload && typeof payload === 'object'
+        ? [payload.error, payload.reason, payload.message, payload.detail].find((value) => typeof value === 'string' && value.trim())
+        : '';
+    const message = serverMessage || `Request failed (${response.status})`;
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
   return payload;
 }
@@ -911,6 +972,7 @@ function applyState(data) {
 
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
+  if (state.swarmOpen || state.providersOpen || !state.owned) refreshOwned();
 }
 
 // --------------------------------------------------------------------------- onboarding / room list
@@ -1098,6 +1160,7 @@ function renderRooms(rooms, projects = []) {
       project.name,
       project.purpose,
       project.root_path,
+      state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
       (project.rooms || []).map((room) => [
         room.id,
         room.purpose,
@@ -1159,6 +1222,21 @@ function renderRooms(rooms, projects = []) {
       el('span', { class: 'project-name' }, label),
       el('span', { class: 'project-count' }, String((project.rooms || []).length))
     );
+    const swarmBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-swarm',
+        'aria-label': `Open swarm for ${label}`,
+        title: `Owned agents for ${label}`,
+        'aria-pressed': state.swarmOpen && state.swarmProject === project.id ? 'true' : 'false',
+        onclick: (event) => {
+          event.stopPropagation();
+          openSwarm(project.id, { opener: event.currentTarget });
+        },
+      },
+      icon('swarm', 'icon icon-sm')
+    );
     const addBtn = el(
       'button',
       {
@@ -1212,7 +1290,7 @@ function renderRooms(rooms, projects = []) {
       el(
         'section',
         { class: 'project-group', dataset: { project: project.id } },
-        el('div', { class: 'project-head' }, toggle, addBtn, editBtn, deleteBtn),
+        el('div', { class: 'project-head' }, toggle, swarmBtn, addBtn, editBtn, deleteBtn),
         metaRow,
         hasRooms ? roomList : null,
         empty
@@ -1223,7 +1301,21 @@ function renderRooms(rooms, projects = []) {
 
 function selectRoom(roomId) {
   closeSidebar({ restoreFocus: false });
-  if (state.selectedRoom === roomId) return;
+  if (state.swarmOpen) {
+    state.swarmOpen = false;
+    applySwarmView();
+  }
+  if (state.providersOpen) {
+    state.providersOpen = false;
+    state.providersReturn = null;
+    closeAllModelPickers();
+    applyProvidersView();
+  }
+  if (state.selectedRoom === roomId) {
+    writeHash(roomId);
+    if (state.data) render();
+    return;
+  }
   state.selectedRoom = roomId;
   state.filterKind = 'all';
   state.search = '';
@@ -1265,24 +1357,38 @@ function render() {
   const room = data.room || null;
   const rooms = data.rooms || [];
   const hasRooms = rooms.length > 0;
+  const swarmActive = Boolean(state.swarmOpen);
+  const providersActive = Boolean(state.providersOpen);
 
   const projects = Array.isArray(data.projects) ? data.projects : [];
   renderRooms(rooms, projects);
+  renderProviderCard();
   syncProjectSelects(projects);
   renderTopbar(room, hasRooms);
   updateOnboardPreview();
 
   const onboarding = $('#onboarding');
   const dashboard = $('#dashboard');
-  onboarding.hidden = hasRooms;
-  dashboard.hidden = !hasRooms || !room;
+  const swarmView = $('#swarm-view');
+  const providersView = $('#providers-view');
+  onboarding.hidden = hasRooms || swarmActive || providersActive;
+  dashboard.hidden = !hasRooms || !room || swarmActive || providersActive;
+  if (swarmView) swarmView.hidden = !swarmActive;
+  if (providersView) providersView.hidden = !providersActive;
 
+  if (providersActive) {
+    renderProvidersPage();
+    return;
+  }
+  if (swarmActive) {
+    renderSwarm();
+    return;
+  }
   if (!hasRooms || !room) {
     renderOnboarding(data);
     return;
   }
 
-  renderMetrics(room, data);
   renderFilters(room);
   renderMessages(room);
   renderPins(room);
@@ -1297,6 +1403,17 @@ function render() {
 }
 
 function renderTopbar(room, hasRooms) {
+  const swarmOpenBtn = $('#swarm-open-btn');
+  const swarmBackBtn = $('#swarm-back-btn');
+  const swarmSpawnBtn = $('#swarm-spawn-btn');
+  const swarmSub = $('#swarm-subtitle');
+  const setSwarmControls = (mode) => {
+    if (swarmOpenBtn) swarmOpenBtn.hidden = mode !== 'room';
+    if (swarmBackBtn) swarmBackBtn.hidden = mode !== 'swarm';
+    if (swarmSpawnBtn) swarmSpawnBtn.hidden = mode !== 'swarm';
+    if (swarmSub) swarmSub.hidden = mode !== 'swarm';
+  };
+  setSwarmControls('none');
   if (state.brandOpen) {
     document.title = 'agent-board · all your agents, one command deck';
     return;
@@ -1306,6 +1423,30 @@ function renderTopbar(room, hasRooms) {
   const eyebrow = $('#room-eyebrow');
   const editPurpose = $('#edit-purpose-btn');
 
+  if (state.providersOpen) {
+    eyebrow.textContent = 'Global providers';
+    title.textContent = 'Provider manager';
+    purpose.textContent = 'Credentials and limits for the whole board, shared by every project.';
+    purpose.title = purpose.textContent;
+    if (editPurpose) editPurpose.hidden = true;
+    document.title = 'Providers · agent-board';
+    return;
+  }
+
+  if (state.swarmOpen) {
+    const project = projectList().find((item) => item.id === state.swarmProject);
+    const label = (project && (project.name || project.id)) || state.swarmProject || 'Swarm';
+    eyebrow.textContent = 'Swarm manager';
+    title.textContent = label;
+    const parts = [project && project.root_path, project && project.purpose].filter(Boolean);
+    purpose.textContent = parts.length ? parts.join(' · ') : 'Owned agents for this project.';
+    purpose.title = purpose.textContent;
+    if (editPurpose) editPurpose.hidden = true;
+    setSwarmControls('swarm');
+    document.title = `Swarm manager · ${label} · agent-board`;
+    return;
+  }
+
   if (room) {
     eyebrow.textContent = 'Command deck';
     clear(title);
@@ -1314,6 +1455,7 @@ function renderTopbar(room, hasRooms) {
     purpose.textContent = room.purpose || 'No purpose set for this room.';
     purpose.title = room.purpose || '';
     if (editPurpose) editPurpose.hidden = false;
+    if (hasRooms) setSwarmControls('room');
     document.title = `#${room.id} · agent-board`;
   } else if (!hasRooms) {
     eyebrow.textContent = 'Setup';
@@ -1330,37 +1472,6 @@ function renderTopbar(room, hasRooms) {
     if (editPurpose) editPurpose.hidden = true;
     document.title = 'agent-board · command deck';
   }
-}
-
-function renderMetrics(room, data) {
-  const stats = data.stats || {};
-  const agents = (room.roster || []).filter((entry) => entry.author !== HUMAN);
-  const online = agents.filter(agentOnline).length;
-  const busy = agents.filter(agentBusy).length;
-  const agentCount = agents.length;
-  $('#metric-agents').textContent = String(agentCount);
-  $('#metric-agents-sub').textContent = agentCount
-    ? online
-      ? `${online} online${busy ? `, ${busy} busy` : ''} — ready for new messages`
-      : 'All offline — wake an agent to continue'
-    : 'Waiting for the first agent';
-
-  const total = stats.messages || 0;
-  const shown = stats.shown_messages || 0;
-  $('#metric-messages').textContent = String(total);
-  $('#metric-messages-sub').textContent = total
-    ? total > shown
-      ? `Showing the latest ${shown} messages`
-      : 'Full room history'
-    : 'No posts yet';
-
-  const asks = stats.open_asks || 0;
-  $('#metric-asks').textContent = String(asks);
-  $('#metric-asks-sub').textContent = asks ? 'Awaiting an answer' : 'Nothing waiting';
-
-  const claims = stats.claims || 0;
-  $('#metric-claims').textContent = String(claims);
-  $('#metric-claims-sub').textContent = claims ? 'Active file leases' : 'No files claimed';
 }
 
 // --------------------------------------------------------------------------- feed
@@ -2006,6 +2117,10 @@ function scrollToMessage(seq) {
   }
   card.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
   card.focus({ preventScroll: true });
+  card.classList.remove('is-jump-target');
+  void card.offsetWidth;
+  card.classList.add('is-jump-target');
+  window.setTimeout(() => card.classList.remove('is-jump-target'), 1800);
 }
 
 // --------------------------------------------------------------------------- right rail
@@ -2048,6 +2163,10 @@ function renderAgents(room) {
       agent.session_state,
       agent.retire_requested,
       agent.retire_requested_at,
+      (() => {
+        const owned = state.ownedMap[agent.author];
+        return owned ? [owned.provider, owned.model, owned.state, owned.stop_reason, owned.project] : null;
+      })(),
     ]),
     asksByAgent,
     claimsByAgent,
@@ -2061,38 +2180,34 @@ function renderAgents(room) {
 
   if (!agents.length) {
     list.appendChild(
-      el(
-        'div',
-        { class: 'rail-empty' },
-        'No agents in this room yet. Copy the prompt and paste it into an AI chat.',
-        el('br'),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-secondary btn-small',
-            onclick: (event) => openConnectDialog({ room: room.id, tab: 'agent', opener: event.currentTarget }),
-          },
-          icon('broadcast'),
-          el('span', {}, 'Open integration kit')
-        )
-      )
+      el('div', { class: 'rail-empty' }, 'No agents in this room yet. Use Connect agent to bring one in.')
     );
     return;
   }
 
   for (const agent of agents) {
-    const online = agentOnline(agent);
-    const busy = agentBusy(agent);
-    const retiring = Boolean(agent.retire_requested);
-    const presence = {
-      cls: busy ? 'is-busy' : online ? 'is-online' : 'is-offline',
-      label: busy ? 'Busy' : online ? 'Online' : 'Offline',
-    };
+    const owned = state.ownedMap[agent.author] || null;
+    const ownedInfo = owned ? ownedView(owned) : null;
+    const online = ownedInfo ? ownedInfo.online : agentOnline(agent);
+    const busy = ownedInfo ? ownedInfo.busy : agentBusy(agent);
+    const retiring = Boolean(agent.retire_requested) && !owned;
+    const presence = ownedInfo
+      ? { cls: ownedInfo.cls, label: ownedInfo.label }
+      : {
+          cls: busy ? 'is-busy' : online ? 'is-online' : 'is-offline',
+          label: busy ? 'Busy' : online ? 'Online' : 'Offline',
+        };
     const asks = asksByAgent[agent.author] || 0;
     const claims = claimsByAgent[agent.author] || 0;
     const tasks = tasksByAgent[agent.author] || 0;
     const meta = el('div', { class: 'agent-meta' });
+    if (ownedInfo) {
+      meta.appendChild(
+        el('span', { class: 'meta-pill is-provider', title: `Provider: ${owned.provider || 'unknown'}` }, owned.provider || 'provider')
+      );
+      if (owned.model) meta.appendChild(el('span', { class: 'meta-pill' }, modelDisplayName(owned.provider, owned.model)));
+      if (owned.role === 'master') meta.appendChild(el('span', { class: 'meta-pill is-task' }, 'master'));
+    }
     meta.appendChild(
       el(
         'span',
@@ -2155,7 +2270,18 @@ function renderAgents(room) {
         el(
           'div',
           { class: 'agent-id' },
-          el('span', { class: 'agent-name' }, `@${agent.author}`),
+          el(
+            'span',
+            { class: 'agent-name-line' },
+            el('span', { class: 'agent-name' }, `@${agent.author}`),
+            owned
+              ? el(
+                  'span',
+                  { class: 'owned-badge', title: 'Owned agent — spawned and woken by the master service' },
+                  'owned'
+                )
+              : null
+          ),
           el(
             'span',
             { class: 'agent-presence' },
@@ -2163,28 +2289,32 @@ function renderAgents(room) {
             presence.label
           )
         ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'icon-btn icon-btn-sm agent-remove-btn',
-            'aria-label': `Remove ${agent.author} from Connected agents`,
-            title: `Remove ${agent.author} from Connected`,
-            onclick: (event) => openRemoveAgentDialog(agent.author, room.id, event.currentTarget),
-          },
-          icon('close')
-        )
+        owned
+          ? null
+          : el(
+              'button',
+              {
+                type: 'button',
+                class: 'icon-btn icon-btn-sm agent-remove-btn',
+                'aria-label': `Remove ${agent.author} from Connected agents`,
+                title: `Remove ${agent.author} from Connected`,
+                onclick: (event) => openRemoveAgentDialog(agent.author, room.id, event.currentTarget),
+              },
+              icon('close')
+            )
       ),
       el(
         'div',
-        { class: 'agent-status', title: agent.status || '' },
-        retiring && (online || busy)
-          ? 'Retiring — asked to stop idling.'
-          : busy
-            ? 'Busy — working on a task.'
-            : online
-              ? 'Online — ready for new messages.'
-              : 'Offline — wake this agent to continue.'
+        { class: 'agent-status', title: owned ? owned.status || '' : agent.status || '' },
+        ownedInfo
+          ? `Owned agent via ${owned.provider || 'provider'}. ${ownedInfo.status}`
+          : retiring && (online || busy)
+            ? 'Retiring — asked to stop idling.'
+            : busy
+              ? 'Busy — working on a task.'
+              : online
+                ? 'Online — ready for new messages.'
+                : 'Offline — wake this agent to continue.'
       ),
       meta,
       el(
@@ -2201,21 +2331,34 @@ function renderAgents(room) {
           icon('chat'),
           el('span', {}, 'Message')
         ),
-        !online && !busy
+        owned
           ? el(
               'button',
               {
                 type: 'button',
-                class: 'btn btn-secondary agent-comeback-btn',
-                'aria-label': `Copy a come back online prompt for ${agent.author}`,
-                title: `Copy a prompt that asks @${agent.author} to come back online`,
-                onclick: () => copyComeBackOnlinePrompt(agent.author, room.id),
+                class: 'btn btn-secondary',
+                'aria-label': `Open the swarm for ${owned.project}`,
+                title: 'Open the project swarm view',
+                onclick: () => openSwarm(owned.project),
               },
-              icon('refresh'),
-              el('span', {}, 'Come back online')
+              icon('swarm'),
+              el('span', {}, 'Swarm')
             )
-          : null,
-        online || busy
+          : !online && !busy
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-secondary agent-comeback-btn',
+                  'aria-label': `Copy a come back online prompt for ${agent.author}`,
+                  title: `Copy a prompt that asks @${agent.author} to come back online`,
+                  onclick: () => copyComeBackOnlinePrompt(agent.author, room.id),
+                },
+                icon('refresh'),
+                el('span', {}, 'Come back online')
+              )
+            : null,
+        !owned && (online || busy)
           ? el(
               'button',
               {
@@ -2347,8 +2490,10 @@ function renderAsks(room) {
       { class: 'ask-footer' },
       el('span', {}, own ? `Waiting on ${target}` : `to ${target}`)
     );
+    const actions = el('div', { class: 'ask-actions' }, jumpButton(ask.seq));
+    footer.appendChild(actions);
     if (!own) {
-      footer.appendChild(
+      actions.appendChild(
         el(
           'button',
           {
@@ -2419,8 +2564,10 @@ function renderTasks(room) {
         claimedBy ? `Claimed by @${claimedBy}` : 'Unclaimed'
       )
     );
+    const actions = el('div', { class: 'ask-actions' }, jumpButton(task.seq));
+    footer.appendChild(actions);
     if (claimedBy && claimedBy !== HUMAN) {
-      footer.appendChild(
+      actions.appendChild(
         el(
           'button',
           {
@@ -3408,6 +3555,28 @@ function closePinsDialog() {
 
 function jumpToPinned(seq) {
   closePinsDialog();
+  jumpToMessage(seq);
+}
+
+function jumpButton(seq) {
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-secondary',
+      title: `Jump to message #${seq}`,
+      'aria-label': `Jump to message #${seq}`,
+      onclick: () => {
+        closeSidebar({ restoreFocus: false });
+        jumpToMessage(seq);
+      },
+    },
+    icon('arrow-right', 'icon icon-sm'),
+    el('span', {}, 'Jump')
+  );
+}
+
+function jumpToMessage(seq) {
   const room = currentRoom();
   if (!room) return;
   const loaded = (room.messages || []).some((m) => Number(m.seq) === Number(seq));
@@ -4101,7 +4270,7 @@ function openConnectDialog(options = {}) {
   closeSidebar({ restoreFocus: false });
   const dialog = $('#connect-dialog');
   state.connectOpener =
-    options.opener || document.activeElement || $('#connect-btn');
+    options.opener || document.activeElement || $('#rail-connect-btn');
   const authorInput = $('#connect-author');
   const roomInput = $('#connect-room');
   if (options.author) {
@@ -4480,6 +4649,7 @@ async function confirmDeleteProject() {
     const deletedId = (result && result.data && result.data.project) || projectId;
     state.collapsedProjects.delete(deletedId);
     saveCollapsedProjects();
+    if (state.swarmOpen && state.swarmProject === deletedId) closeSwarm();
     if (wasActive) {
       state.selectedRoom = '';
       state.lastRenderedRoom = '';
@@ -4635,6 +4805,85 @@ function closeSettingsDialog() {
   disarmShutdown();
 }
 
+function renderProviderCard() {
+  const status = $('#provider-card-status');
+  if (!status) return;
+  const payload = state.owned;
+  let text;
+  if (!payload) {
+    text = state.ownedError ? 'Provider status unavailable.' : 'Loading providers…';
+  } else {
+    const entries = providerEntries(payload.providers || {});
+    const total = entries.length;
+    const ready = entries.filter(([, info]) => info && info.enabled && providerReady(info)).length;
+    const usage = payload.usage || {};
+    const tokens = Math.max(0, Number(usage.tokens_hour) || 0);
+    const limit = Math.max(0, Number(usage.tokens_per_hour) || 0);
+    const pct = limit > 0 ? Math.min(100, Math.round((tokens / limit) * 100)) : 0;
+    text = `${ready} of ${total} provider${total === 1 ? '' : 's'} ready · ${pct}% of hourly tokens`;
+  }
+  if (status.textContent !== text) status.textContent = text;
+}
+
+function applyProvidersView() {
+  const open = Boolean(state.providersOpen);
+  const view = $('#providers-view');
+  if (view) view.hidden = !open;
+  document.body.classList.toggle('is-providers', open);
+  const card = $('#provider-card');
+  if (card) card.classList.toggle('is-active', open);
+}
+
+function openProvidersView({ returnTo = '', focus = true } = {}) {
+  closeSidebar({ restoreFocus: false });
+  if (state.brandOpen) {
+    state.brandOpen = false;
+    applyBrandView();
+  }
+  if (state.swarmOpen) {
+    state.providersReturn = returnTo || 'swarm';
+    state.swarmOpen = false;
+    state.swarmSig = '';
+    applySwarmView();
+  } else if (returnTo) {
+    state.providersReturn = returnTo;
+  } else if (!state.providersOpen) {
+    state.providersReturn = 'room';
+  }
+  const wasOpen = state.providersOpen;
+  state.providersOpen = true;
+  applyProvidersView();
+  const target = '#providers';
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (!wasOpen) window.scrollTo(0, 0);
+  if (state.data) render();
+  else renderProvidersPage();
+  if (!wasOpen || !state.limits || !state.owned) loadProvidersSettings();
+  if (focus) {
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
+  }
+}
+
+function closeProvidersView() {
+  if (!state.providersOpen) return;
+  state.providersOpen = false;
+  const returnTo = state.providersReturn;
+  state.providersReturn = null;
+  closeAllModelPickers();
+  applyProvidersView();
+  if (returnTo === 'swarm' && state.swarmProject) {
+    openSwarm(state.swarmProject);
+    return;
+  }
+  const room = state.selectedRoom || readHashRoom();
+  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (state.data) render();
+  const main = $('#main');
+  if (main) main.focus({ preventScroll: true });
+}
+
 function disarmShutdown() {
   window.clearTimeout(state.shutdownArmTimer);
   state.shutdownArmTimer = null;
@@ -4727,6 +4976,2794 @@ function applyGlassBlur(enabled) {
   if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
+// --------------------------------------------------------------------------- owned agents: API
+
+function ownedApi(path, options = {}) {
+  return api(path, options);
+}
+
+// --------------------------------------------------------------------------- owned agents: helpers
+
+function normalizeCredentialFields(raw) {
+  const list = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const name = String(item.name || '').trim();
+      if (!name) continue;
+      list.push({
+        name,
+        label: String(item.label || name),
+        required: item.required !== false,
+        set: Boolean(item.set),
+      });
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [name, item] of Object.entries(raw)) {
+      if (typeof item === 'string') {
+        list.push({ name, label: name, required: true, set: false });
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      list.push({
+        name,
+        label: String(item.label || name),
+        required: item.required !== false,
+        set: Boolean(item.set),
+      });
+    }
+  }
+  return list;
+}
+
+function normalizeOwnedProviders(raw) {
+  const out = {};
+  const add = (id, item) => {
+    if (!id || !item || typeof item !== 'object') return;
+    const rawCreds = item.credential_fields !== undefined ? item.credential_fields : item.credentialFields;
+    const hasCreds = Array.isArray(rawCreds) || Boolean(rawCreds && typeof rawCreds === 'object');
+    const installed = typeof item.installed === 'boolean' ? item.installed : item.installed === null ? null : undefined;
+    const ready = typeof item.ready === 'boolean' ? item.ready : undefined;
+    const version = item.version ? String(item.version).replace(/^v/i, '') : '';
+    const path = String(item.path || item.install_path || item.binary_path || item.location || '');
+    out[id] = {
+      enabled: Boolean(item.enabled),
+      configured: Boolean(item.configured),
+      max_agents: Number(item.max_agents) || 0,
+      live_agents: Number(item.live_agents !== undefined ? item.live_agents : item.active) || 0,
+      allowed_models: Array.isArray(item.allowed_models) ? item.allowed_models.slice() : ['*'],
+      installed,
+      version,
+      path,
+      ready,
+      credential_fields: normalizeCredentialFields(rawCreds),
+      has_credential_fields: hasCreds,
+      install_command: extractInstallCommand(item),
+    };
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) add(item && item.id, item);
+  } else if (raw && typeof raw === 'object') {
+    for (const [id, item] of Object.entries(raw)) add(id, item);
+  }
+  return out;
+}
+
+function applyOwned(payload) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  const list = Array.isArray(raw.owned) ? raw.owned.filter((item) => item && typeof item === 'object') : [];
+  const providers = normalizeOwnedProviders(raw.providers);
+  const usageRaw = raw.usage && typeof raw.usage === 'object' ? raw.usage : {};
+  const sumHour = list.reduce((sum, item) => sum + (Number(item.tokens_hour) || 0), 0);
+  const hourValue = Number(usageRaw.tokens_hour);
+  const tokensHour = usageRaw.tokens_hour !== undefined && usageRaw.tokens_hour !== null && Number.isFinite(hourValue) ? hourValue : sumHour;
+  let tokensPerHour = 0;
+  for (const value of [usageRaw.tokens_per_hour, raw.tokens_per_hour, state.limits && state.limits.tokens_per_hour]) {
+    const number = Number(value);
+    if (Number.isFinite(number) && number > 0) {
+      tokensPerHour = number;
+      break;
+    }
+  }
+  let running = true;
+  if (raw.service && typeof raw.service.running === 'boolean') running = raw.service.running;
+  else if (raw.service_running !== undefined) running = Boolean(raw.service_running);
+  const agents = list.map((item) => ({ ...item, tokens_hour: Number(item.tokens_hour) || 0 }));
+  state.owned = {
+    service: { running },
+    usage: { tokens_hour: tokensHour, tokens_per_hour: tokensPerHour },
+    providers,
+    owned: agents,
+    extra: {
+      tokens_per_hour: Number(raw.tokens_per_hour) || 0,
+      per_project_max_agents: Number(raw.per_project_max_agents) || 0,
+      config_error: raw.config_error || '',
+      providers_file: raw.providers_file || '',
+    },
+  };
+  const map = {};
+  for (const item of agents) {
+    if (item.handle && item.state !== 'retired') map[item.handle] = item;
+  }
+  state.ownedMap = map;
+  renderProviderCard();
+}
+
+async function refreshOwned() {
+  if (state.ownedFetching) return;
+  state.ownedFetching = true;
+  try {
+    const payload = await ownedApi('/api/owned');
+    applyOwned(payload);
+    state.ownedError = '';
+  } catch (err) {
+    state.ownedError = err.message || 'Could not load owned agents.';
+    if (!state.owned) {
+      applyOwned({ service: { running: false }, usage: { tokens_hour: 0, tokens_per_hour: 0 }, providers: {}, owned: [] });
+    } else {
+      state.owned.service = { running: false };
+    }
+    renderProviderCard();
+  } finally {
+    state.ownedFetching = false;
+  }
+  if (state.data) render();
+}
+
+function projectRooms(projectId) {
+  const project = projectList().find((item) => item.id === projectId);
+  const rooms = project && Array.isArray(project.rooms) ? project.rooms : [];
+  if (rooms.length) return rooms;
+  return ((state.data && state.data.rooms) || []).filter((room) => (room.project || 'default') === projectId);
+}
+
+function providerEntries(providers) {
+  const order = ['cursor', 'opencode', 'omniroute'];
+  const ids = Object.keys(providers || {});
+  ids.sort((a, b) => {
+    const ai = order.indexOf(a);
+    const bi = order.indexOf(b);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    return a.localeCompare(b);
+  });
+  return ids.map((id) => [id, providers[id]]);
+}
+
+function ownedServiceRunning() {
+  return Boolean(state.owned && state.owned.service && state.owned.service.running);
+}
+
+const STOP_REASON_LABELS = {
+  budget: 'token budget reached',
+  human: 'stopped by the human',
+  master: 'stopped by the master agent',
+  error: 'provider error',
+  'service-down': 'master service not running',
+};
+
+function stopReasonLabel(reason) {
+  const key = String(reason || '').trim();
+  if (!key) return 'stopped';
+  return STOP_REASON_LABELS[key] || key.replace(/[-_]+/g, ' ');
+}
+
+function ownedEffective(agent) {
+  const raw = String((agent && agent.state) || 'stopped');
+  if (raw === 'idle' || raw === 'running') {
+    if (!ownedServiceRunning()) return { state: 'stopped', reason: 'service-down' };
+    return { state: raw, reason: (agent && agent.stop_reason) || '' };
+  }
+  return { state: 'stopped', reason: (agent && agent.stop_reason) || '' };
+}
+
+function ownedView(agent) {
+  const eff = ownedEffective(agent);
+  if (eff.state === 'running') {
+    return { cls: 'is-busy', label: 'Busy', online: true, busy: true, detail: 'Busy · running', status: 'Busy — running a turn.' };
+  }
+  if (eff.state === 'idle') {
+    return { cls: 'is-online', label: 'Online', online: true, busy: false, detail: 'Online · idle', status: 'Online — wakes on new mail.' };
+  }
+  const reason = stopReasonLabel(eff.reason);
+  return { cls: 'is-offline', label: 'Stopped', online: false, busy: false, detail: `Stopped · ${reason}`, status: `Stopped — ${reason}.` };
+}
+
+// --------------------------------------------------------------------------- owned agents: swarm view
+
+function formatTokens(value) {
+  const number = Math.max(0, Number(value) || 0);
+  if (number >= 1e6) return `${Number((number / 1e6).toFixed(2))}M`;
+  if (number >= 1e3) {
+    const thousands = Number((number / 1e3).toFixed(1));
+    if (thousands >= 1000) return `${Number((number / 1e6).toFixed(2))}M`;
+    return `${thousands}k`;
+  }
+  return String(Math.round(number));
+}
+
+function parseTokenLimit(raw) {
+  const text = String(raw === undefined || raw === null ? '' : raw).trim().replace(/,/g, '').replace(/\s+/g, '');
+  if (!text) throw new Error('Enter a token budget per hour, for example 2M or 10k.');
+  const match = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(text);
+  if (!match) throw new Error('Use a plain number or K/M, for example 10k or 1.5M.');
+  const suffix = match[2] ? match[2].toLowerCase() : '';
+  const multiplier = suffix === 'm' ? 1e6 : suffix === 'k' ? 1e3 : 1;
+  const value = Number(match[1]) * multiplier;
+  if (!Number.isFinite(value) || Math.abs(value - Math.round(value)) > 1e-6) {
+    throw new Error('Tokens per hour must be a whole number of tokens.');
+  }
+  const whole = Math.round(value);
+  if (whole > 9007199254740991) throw new Error('Tokens per hour is too large.');
+  return whole;
+}
+
+function renderUsageMeter(prefix, usage) {
+  const tokens = Math.max(0, Number(usage && usage.tokens_hour) || 0);
+  const limit = Math.max(0, Number(usage && usage.tokens_per_hour) || 0);
+  const pct = limit > 0 ? Math.min(100, Math.round((tokens / limit) * 100)) : tokens > 0 ? 100 : 0;
+  const label = $(`${prefix}-label`);
+  const meter = $(`${prefix}-meter`);
+  const fill = $(`${prefix}-fill`);
+  if (label) {
+    label.textContent = limit > 0
+      ? `${formatTokens(tokens)} / ${formatTokens(limit)} (${pct}%)`
+      : `${formatTokens(tokens)} this hour · no hourly limit`;
+  }
+  if (meter) {
+    meter.setAttribute('aria-valuenow', String(pct));
+    meter.classList.toggle('is-warn', pct >= 80 && pct < 100);
+    meter.classList.toggle('is-full', pct >= 100);
+  }
+  if (fill) fill.style.width = `${limit > 0 ? pct : tokens > 0 ? 100 : 0}%`;
+}
+
+function applySwarmView() {
+  const open = Boolean(state.swarmOpen);
+  const view = $('#swarm-view');
+  if (view) view.hidden = !open;
+  document.body.classList.toggle('is-swarm', open);
+}
+
+function openSwarm(projectId, { focus = true } = {}) {
+  const pid = String(
+    projectId ||
+      state.swarmProject ||
+      (currentRoom() && currentRoom().project) ||
+      (projectList()[0] && projectList()[0].id) ||
+      'default'
+  );
+  if (state.brandOpen) {
+    state.brandOpen = false;
+    applyBrandView();
+  }
+  if (state.providersOpen) {
+    state.providersOpen = false;
+    state.providersReturn = null;
+    closeAllModelPickers();
+    applyProvidersView();
+  }
+  const wasOpen = state.swarmOpen;
+  state.swarmOpen = true;
+  state.swarmProject = pid;
+  closeSidebar({ restoreFocus: false });
+  applySwarmView();
+  const target = `#swarm=${encodeURIComponent(pid)}`;
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (!wasOpen) {
+    state.swarmSig = '';
+    window.scrollTo(0, 0);
+  }
+  if (state.data) render();
+  refreshOwned();
+  if (focus) {
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
+  }
+}
+
+function closeSwarm() {
+  if (!state.swarmOpen) return;
+  state.swarmOpen = false;
+  state.swarmSig = '';
+  stopMasterPoll();
+  applySwarmView();
+  const room = state.selectedRoom || readHashRoom();
+  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (state.data) render();
+}
+
+function providerReady(info) {
+  if (!info) return false;
+  if (typeof info.ready === 'boolean') return info.ready;
+  return Boolean(info.configured);
+}
+
+function providerSpawnBlock(info) {
+  if (!info) return 'unknown provider';
+  if (!info.enabled) return 'disabled';
+  if (info.installed === false) return 'not installed';
+  if (typeof info.ready === 'boolean' ? !info.ready : !info.configured) return 'no credentials';
+  if (info.max_agents <= 0) return 'max_agents is 0';
+  if (info.live_agents >= info.max_agents) return `at max agents (${info.live_agents}/${info.max_agents})`;
+  if (!info.allowed_models.length) return 'no allowed models';
+  return '';
+}
+
+function spawnBlockReason(projectId) {
+  const pid = projectId || state.swarmProject || 'default';
+  if (!state.owned) return 'Loading owned agents…';
+  if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
+  if (!projectRooms(pid).length) return 'This project has no rooms yet — create a room first.';
+  const entries = providerEntries(state.owned.providers || {});
+  if (!entries.length) return 'No providers configured — set them up in the Provider manager.';
+  const usable = entries.some(([, info]) => !providerSpawnBlock(info));
+  if (usable) return '';
+  if (entries.some(([, info]) => info.enabled && providerReady(info) && info.live_agents >= info.max_agents)) {
+    return 'Every configured provider is at its max_agents limit — raise it in the Provider manager or retire an agent.';
+  }
+  if (entries.some(([, info]) => info.enabled && !providerReady(info))) {
+    return 'No enabled provider is ready — install OpenCode or add credentials in the Provider manager.';
+  }
+  return 'No enabled provider can spawn — enable one in the Provider manager.';
+}
+
+function renderSwarm() {
+  if (!state.swarmOpen) return;
+  const pid = state.swarmProject || 'default';
+  const project = projectList().find((item) => item.id === pid) || { id: pid, name: pid, rooms: projectRooms(pid) };
+  const label = project.name || project.id;
+  const payload = state.owned;
+  const running = ownedServiceRunning();
+  const usage = (payload && payload.usage) || { tokens_hour: 0, tokens_per_hour: 0 };
+  const providers = (payload && payload.providers) || {};
+  const agents = ((payload && payload.owned) || []).filter((agent) => agent && agent.project === pid && agent.state !== 'retired');
+  const subParts = [
+    `${agents.length} owned agent${agents.length === 1 ? '' : 's'}`,
+    running ? 'master service running' : 'master service not running',
+  ];
+  const signature = JSON.stringify([
+    pid, label, project.root_path || '', project.purpose || '',
+    usage, providers, agents, state.ownedError, running, Boolean(payload),
+  ]);
+  renderMasterDock(pid);
+  if (signature === state.swarmSig) return;
+  state.swarmSig = signature;
+
+  const title = $('#swarm-title');
+  if (title) title.textContent = 'Swarm manager';
+  const sub = $('#swarm-subtitle');
+  if (sub) sub.textContent = subParts.join(' · ');
+
+  const banner = $('#swarm-banner');
+  let bannerText = '';
+  if (state.ownedError) bannerText = `Could not load owned agents: ${state.ownedError}`;
+  else if (payload && !running) {
+    bannerText = 'The master service is not running. Start the board with ./run.sh to spawn or wake owned agents. Owned agents show as stopped until it is back.';
+  }
+  if (banner) banner.hidden = !bannerText;
+  const bannerTextEl = $('#swarm-banner-text');
+  if (bannerTextEl) bannerTextEl.textContent = bannerText;
+
+  renderUsageMeter('#swarm-usage', usage);
+  const hint = $('#swarm-usage-hint');
+  if (hint) {
+    hint.textContent = payload
+      ? 'All owned agents share one rolling hourly token budget. At 100% every owned agent stops.'
+      : 'Loading owned agents…';
+  }
+
+  const chips = $('#swarm-provider-chips');
+  if (chips) {
+    clear(chips);
+    const entries = providerEntries(providers);
+    if (!entries.length) {
+      chips.appendChild(el('div', { class: 'rail-empty' }, payload ? 'No providers configured. Add limits in the Provider manager.' : 'Loading providers…'));
+    } else {
+      for (const [id, info] of entries) {
+        const ready = providerReady(info);
+        const notInstalled = id === 'opencode' && info.installed === false;
+        const cls = !info.enabled ? ' is-off' : !ready ? ' is-unconfigured' : '';
+        const stateText = ready ? 'ready' : notInstalled ? 'not installed' : 'needs API key';
+        const bits = [
+          info.enabled ? 'enabled' : 'disabled',
+          stateText,
+          `${info.live_agents}/${info.max_agents} agents`,
+        ];
+        chips.appendChild(
+          el(
+            'span',
+            {
+              class: `swarm-provider-chip${cls}`,
+              title: `${id}: ${bits.join(' · ')}${info.enabled && !ready ? ' — finish setup in the Provider manager' : ''}`,
+            },
+            el('span', { class: 'provider-dot', 'aria-hidden': 'true' }),
+            el('span', {}, id),
+            el('span', { class: 'swarm-provider-meta' }, bits.join(' · '))
+          )
+        );
+      }
+    }
+  }
+
+  const spawnBtn = $('#swarm-spawn-btn');
+  const spawnReason = spawnBlockReason(pid);
+  if (spawnBtn) {
+    spawnBtn.disabled = Boolean(spawnReason);
+    spawnBtn.title = spawnReason || 'Spawn an owned agent in this project';
+  }
+  const spawnReasonEl = $('#swarm-spawn-reason');
+  if (spawnReasonEl) {
+    const showReason = Boolean(spawnReason) && !bannerText;
+    spawnReasonEl.hidden = !showReason;
+    spawnReasonEl.textContent = showReason ? spawnReason : '';
+  }
+
+  const count = $('#swarm-agent-count');
+  if (count) count.textContent = String(agents.length);
+  renderSwarmAgents(agents, running, pid);
+}
+
+function renderSwarmAgents(agents, running, projectId) {
+  const list = $('#swarm-list');
+  if (!list) return;
+  clear(list);
+  if (!agents.length) {
+    const spawnReason = spawnBlockReason(projectId);
+    list.appendChild(
+      el(
+        'div',
+        { class: 'swarm-empty' },
+        el('span', { class: 'swarm-empty-icon-wrap', 'aria-hidden': 'true' }, icon('swarm', 'icon swarm-empty-icon')),
+        el('h3', {}, 'No owned agents in this project yet'),
+        el('p', {}, running
+          ? 'Spawn an owned agent to work in this project. The master service wakes it when it gets mail in its room.'
+          : 'Owned agents need the master service. Start the board with ./run.sh, then spawn an agent here.'),
+        el(
+          'button',
+          {
+            class: 'btn btn-primary swarm-empty-btn',
+            type: 'button',
+            disabled: spawnReason ? true : null,
+            title: spawnReason || 'Spawn an owned agent',
+            onclick: (event) => openSpawnDialog(projectId, event.currentTarget),
+          },
+          icon('plus', 'icon icon-sm'),
+          el('span', {}, 'Spawn agent')
+        )
+      )
+    );
+    return;
+  }
+  for (const agent of agents) {
+    const eff = ownedEffective(agent);
+    const view = ownedView(agent);
+    const tokens = Number(agent.tokens_hour) || 0;
+    const providerName = agent.provider || 'unknown';
+    const modelName = agent.model ? modelDisplayName(agent.provider, agent.model) : 'default model';
+    const stats = [
+      ['Tokens this hour', formatTokens(tokens), tokens ? 'is-accent' : ''],
+      ['Room', agent.room ? `#${agent.room}` : '—', ''],
+      ['Spawned by', agent.spawned_by ? (agent.spawned_by === HUMAN ? 'human' : `@${agent.spawned_by}`) : '—', ''],
+      ['Last run', agent.last_run_at ? relativeTime(agent.last_run_at) : 'never', ''],
+    ];
+    const stateBadge = el(
+      'span',
+      { class: `state-badge ${view.cls}`, title: view.detail },
+      el('span', { class: 'presence-dot', 'aria-hidden': 'true' }),
+      view.label
+    );
+    const promptBlocked = eff.state === 'stopped' && !RETRYABLE_STOP_REASONS.has(eff.reason)
+      ? `Agent is stopped (${stopReasonLabel(eff.reason)}).`
+      : !running ? 'Master service is not running.' : '';
+    list.appendChild(
+      el(
+        'article',
+        { class: `agent-card owned-card ${view.cls}`, dataset: { handle: agent.handle } },
+        el(
+          'div',
+          { class: 'owned-card-head' },
+          el(
+            'div',
+            { class: 'agent-top' },
+            el('span', { class: `avatar agent-avatar ${avatarClass(agent.handle)}`, 'aria-hidden': 'true' }, avatarText(agent.handle)),
+            el(
+              'div',
+              { class: 'agent-id' },
+              el(
+                'div',
+                { class: 'agent-name-line' },
+                el('span', { class: 'agent-name' }, `@${agent.handle}`),
+                el('span', { class: 'owned-badge', title: 'Owned agent — spawned by the master service' }, 'owned'),
+                agent.role === 'master' ? el('span', { class: 'role-pill', title: 'Master agent for this project' }, 'master') : null
+              ),
+              el(
+                'div',
+                { class: 'agent-subline' },
+                el('span', { class: 'provider-tag', title: `Provider: ${providerName}` }, providerName),
+                el('span', { class: 'agent-model', title: `Model: ${modelName}` }, modelName)
+              )
+            )
+          ),
+          stateBadge
+        ),
+        el(
+          'div',
+          { class: 'owned-card-stats' },
+          ...stats.map(([label, value, extra]) =>
+            el(
+              'div',
+              { class: 'owned-stat' },
+              el('span', { class: 'owned-stat-label' }, label),
+              el(
+                'span',
+                {
+                  class: `owned-stat-value${extra ? ` ${extra}` : ''}`,
+                  title: label === 'Last run' && agent.last_run_at ? fullTime(agent.last_run_at) : undefined,
+                },
+                value
+              )
+            )
+          )
+        ),
+        el('p', { class: 'agent-status owned-card-status' }, view.status),
+        agent.last_error
+          ? el('p', { class: 'owned-error', title: 'Last provider error' }, `Last error: ${String(agent.last_error).slice(0, 400)}`)
+          : null,
+        el(
+          'div',
+          { class: 'agent-actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-secondary',
+              disabled: promptBlocked ? true : null,
+              title: promptBlocked || `Send a prompt to @${agent.handle}`,
+              onclick: (event) => openPromptDialog(agent.handle, event.currentTarget),
+            },
+            icon('send'),
+            el('span', {}, 'Prompt')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-secondary',
+              title: `Full chat history of @${agent.handle}`,
+              onclick: (event) => openHistoryDialog(agent.handle, event.currentTarget),
+            },
+            icon('clock'),
+            el('span', {}, 'History')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-secondary owned-retire-btn',
+              title: `Retire @${agent.handle}`,
+              onclick: (event) => openRetireOwnedDialog(agent.handle, event.currentTarget),
+            },
+            icon('stop'),
+            el('span', {}, 'Retire')
+          )
+        )
+      )
+    );
+  }
+}
+
+// --------------------------------------------------------------------------- owned agents: chat and history
+
+const TURN_SOURCE_LABELS = { human: 'You', wake: 'Board wake-up', brief: 'Brief', intro: 'Board intro' };
+const CHAT_POLL_MS = 1500;
+
+function projectMaster(projectId) {
+  const list = (state.owned && state.owned.owned) || [];
+  return list.find((agent) => agent && agent.project === projectId && agent.role === 'master' && agent.state !== 'retired') || null;
+}
+
+function toolSummary(tools) {
+  const counts = new Map();
+  for (const name of tools || []) counts.set(name, (counts.get(name) || 0) + 1);
+  return Array.from(counts, ([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(', ');
+}
+
+function chatTurnNode(turn, handle) {
+  const role = turn.role;
+  const cls = role === 'user'
+    ? (turn.source === 'human' ? 'is-human' : 'is-system')
+    : role === 'error' ? 'is-error' : 'is-agent';
+  const who = role === 'user'
+    ? (TURN_SOURCE_LABELS[turn.source] || 'Prompt')
+    : role === 'error' ? 'Provider error' : `@${handle}`;
+  const tools = toolSummary(turn.tools);
+  return el(
+    'article',
+    { class: `chat-turn ${cls}`, dataset: { turn: String(turn.id) } },
+    el(
+      'div',
+      { class: 'chat-turn-head' },
+      el('span', { class: 'chat-turn-who' }, who),
+      el('time', { class: 'chat-turn-time', datetime: turn.at, title: fullTime(turn.at) }, relativeTime(turn.at)),
+      turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
+    ),
+    el('p', { class: 'chat-turn-body' }, turn.text || (role === 'assistant' ? '(no text reply)' : '')),
+    tools ? el('p', { class: 'chat-turn-tools', title: 'Tools called during this turn' }, `Tools: ${tools}`) : null
+  );
+}
+
+function renderChatLog(container, turns, handle, options = {}) {
+  if (!container) return;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  clear(container);
+  if (!turns.length && !options.thinking) {
+    container.appendChild(el('div', { class: 'chat-empty' }, options.emptyText || 'No turns yet.'));
+  }
+  for (const turn of turns) container.appendChild(chatTurnNode(turn, handle));
+  if (options.thinking) {
+    container.appendChild(
+      el(
+        'div',
+        { class: 'chat-thinking', role: 'status' },
+        el('span', { class: 'chat-dots', 'aria-hidden': 'true' }, el('span'), el('span'), el('span')),
+        el('span', {}, `@${handle} is working…`)
+      )
+    );
+  }
+  if (nearBottom || options.forceScroll) container.scrollTop = container.scrollHeight;
+}
+
+function chatStore(handle) {
+  if (!state.chatTurns) state.chatTurns = {};
+  if (!state.chatTurns[handle]) state.chatTurns[handle] = { turns: [], lastId: 0, loaded: false, agent: null, pending: false, pendingAfter: 0 };
+  return state.chatTurns[handle];
+}
+
+// Same rule as the server: an error followed by a later reply is resolved.
+function dropRecoveredErrors(turns) {
+  let replied = false;
+  const kept = [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i];
+    if (turn.role === 'assistant') replied = true;
+    if (turn.role === 'error' && replied) continue;
+    kept.push(turn);
+  }
+  return kept.reverse();
+}
+
+async function fetchTurns(handle) {
+  const store = chatStore(handle);
+  const data = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/history?after=${store.lastId}&limit=2000`);
+  const turns = Array.isArray(data && data.turns) ? data.turns : [];
+  const firstLoad = !store.loaded;
+  if (turns.length) {
+    store.turns.push(...turns);
+    store.lastId = turns[turns.length - 1].id;
+    if (turns.some((turn) => turn.role === 'assistant')) store.turns = dropRecoveredErrors(store.turns);
+  }
+  store.loaded = true;
+  if (data && data.agent) store.agent = data.agent;
+  if (store.pending) {
+    const answered = turns.some((turn) => turn.role !== 'user' && turn.id > store.pendingAfter);
+    const stopped = store.agent && store.agent.state !== 'running' && store.agent.state !== 'idle';
+    if (answered || stopped) store.pending = false;
+  }
+  return { store, changed: turns.length > 0 || firstLoad };
+}
+
+function chatThinking(store, agent) {
+  const agentState = (store.agent && store.agent.state) || (agent && agent.state);
+  return Boolean(store.pending) || agentState === 'running';
+}
+
+function masterPromptBlock(master) {
+  if (!ownedServiceRunning()) return 'The master service is not running — start the board with ./run.sh.';
+  const eff = ownedEffective(master);
+  if (eff.state === 'stopped' && !RETRYABLE_STOP_REASONS.has(eff.reason)) {
+    return `The master agent is stopped (${stopReasonLabel(eff.reason)}).`;
+  }
+  return '';
+}
+
+const RETRYABLE_STOP_REASONS = new Set(['error', 'service-down']);
+
+function renderMasterDock(projectId) {
+  const master = projectMaster(projectId);
+  const empty = $('#master-empty');
+  const chat = $('#master-chat');
+  const meta = $('#master-dock-meta');
+  const stateSlot = $('#master-dock-state');
+  if (empty) empty.hidden = Boolean(master);
+  if (chat) chat.hidden = !master;
+  if (stateSlot) clear(stateSlot);
+  if (!master) {
+    const reason = spawnBlockReason(projectId);
+    const button = $('#master-configure-btn');
+    if (button) {
+      button.disabled = Boolean(reason);
+      button.title = reason || 'Spawn this project\'s master agent';
+    }
+    const reasonEl = $('#master-configure-reason');
+    if (reasonEl) {
+      reasonEl.hidden = !reason;
+      reasonEl.textContent = reason;
+    }
+    if (meta) meta.textContent = 'Talk to this project\'s master agent on demand.';
+    stopMasterPoll();
+    return;
+  }
+  const view = ownedView(master);
+  if (stateSlot) {
+    stateSlot.appendChild(
+      el('span', { class: `state-badge ${view.cls}`, title: view.detail }, el('span', { class: 'presence-dot', 'aria-hidden': 'true' }), view.label)
+    );
+  }
+  if (meta) {
+    meta.textContent = [`@${master.handle}`, master.provider, master.model && modelDisplayName(master.provider, master.model), master.room ? `home #${master.room}` : ''].filter(Boolean).join(' · ');
+  }
+  const block = masterPromptBlock(master);
+  const input = $('#master-input');
+  const send = $('#master-send');
+  if (input) {
+    input.disabled = Boolean(block);
+    input.placeholder = block || `Message @${master.handle}…`;
+  }
+  if (send && !state.masterSending) send.disabled = Boolean(block);
+  if (state.masterHandle !== master.handle) {
+    state.masterHandle = master.handle;
+    const log = $('#master-log');
+    if (log) delete log.dataset.sig;
+  }
+  renderMasterLog({ forceScroll: false });
+  startMasterPoll();
+}
+
+function renderMasterLog(options = {}) {
+  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const log = $('#master-log');
+  if (!master || !log) return;
+  const store = chatStore(master.handle);
+  const thinking = chatThinking(store, master);
+  const sig = `${master.handle}:${store.lastId}:${thinking}:${store.loaded}`;
+  if (log.dataset.sig === sig) return;
+  const firstPaint = !log.dataset.sig;
+  log.dataset.sig = sig;
+  renderChatLog(log, store.turns, master.handle, {
+    thinking,
+    emptyText: store.loaded ? 'No messages yet. Your first message also tells the master agent who it is.' : 'Loading chat…',
+    forceScroll: firstPaint || options.forceScroll,
+  });
+}
+
+async function pollMaster() {
+  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  if (!master) {
+    stopMasterPoll();
+    return;
+  }
+  try {
+    const before = chatStore(master.handle).agent;
+    const { store } = await fetchTurns(master.handle);
+    renderMasterLog();
+    const was = before ? before.state : master.state;
+    if (store.agent && store.agent.state !== was) refreshOwned();
+  } catch (err) {
+    // A missed poll is retried on the next tick.
+  }
+}
+
+function startMasterPoll() {
+  if (state.masterPollTimer) return;
+  pollMaster();
+  state.masterPollTimer = window.setInterval(pollMaster, CHAT_POLL_MS);
+}
+
+function stopMasterPoll() {
+  if (state.masterPollTimer) window.clearInterval(state.masterPollTimer);
+  state.masterPollTimer = null;
+}
+
+async function handleMasterSend(event) {
+  if (event) event.preventDefault();
+  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  if (!master || state.masterSending) return;
+  const input = $('#master-input');
+  const text = ((input && input.value) || '').trim();
+  const errorEl = $('#master-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  if (!text) return;
+  const button = $('#master-send');
+  const store = chatStore(master.handle);
+  state.masterSending = true;
+  setButtonBusy(button, true, 'Sending…');
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/prompt`, { method: 'POST', body: { text, wait: false } });
+    if (input) input.value = '';
+    store.pending = true;
+    store.pendingAfter = store.lastId;
+    renderMasterLog({ forceScroll: true });
+    pollMaster();
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not send the message.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.masterSending = false;
+    setButtonBusy(button, false);
+    if (input) input.focus();
+  }
+}
+
+function openHistoryDialog(handle, opener) {
+  const dialog = $('#history-dialog');
+  if (!dialog || !handle) return;
+  const agent = state.ownedMap[handle] || null;
+  state.historyHandle = handle;
+  state.historyOpener = opener || document.activeElement;
+  const title = $('#history-title');
+  if (title) title.textContent = `@${handle} chat history`;
+  const subtitle = $('#history-subtitle');
+  if (subtitle) {
+    subtitle.textContent = agent
+      ? `${agent.role === 'master' ? 'Master agent' : 'Owned agent'} · ${agent.provider || 'provider'}${agent.model ? ` · ${modelDisplayName(agent.provider, agent.model)}` : ''}. Every prompt it got and every reply it gave.`
+      : 'Every prompt this agent got and every reply it gave.';
+  }
+  const log = $('#history-log');
+  if (log) {
+    delete log.dataset.sig;
+    clear(log);
+    log.appendChild(el('div', { class: 'chat-empty' }, 'Loading history…'));
+  }
+  if (!dialog.open) dialog.showModal();
+  pollHistory();
+  if (state.historyTimer) window.clearInterval(state.historyTimer);
+  state.historyTimer = window.setInterval(pollHistory, CHAT_POLL_MS);
+}
+
+async function pollHistory() {
+  const handle = state.historyHandle;
+  const dialog = $('#history-dialog');
+  if (!handle || !dialog || !dialog.open) {
+    closeHistoryDialog();
+    return;
+  }
+  try {
+    const { store } = await fetchTurns(handle);
+    const log = $('#history-log');
+    if (!log || state.historyHandle !== handle) return;
+    const thinking = chatThinking(store, state.ownedMap[handle]);
+    const sig = `${store.lastId}:${thinking}`;
+    if (log.dataset.sig === sig) return;
+    const firstPaint = !log.dataset.sig;
+    log.dataset.sig = sig;
+    renderChatLog(log, store.turns, handle, { thinking, emptyText: 'This agent has not run a turn yet.', forceScroll: firstPaint });
+  } catch (err) {
+    const log = $('#history-log');
+    if (log && !log.dataset.sig) {
+      clear(log);
+      log.appendChild(el('div', { class: 'chat-empty' }, err.message || 'Could not load the history.'));
+    }
+  }
+}
+
+function closeHistoryDialog() {
+  if (state.historyTimer) window.clearInterval(state.historyTimer);
+  state.historyTimer = null;
+  state.historyHandle = null;
+  const dialog = $('#history-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+// --------------------------------------------------------------------------- owned agents: dialogs
+
+function setSelectOptions(select, options, preferred) {
+  if (!select) return '';
+  const current = select.value;
+  clear(select);
+  for (const option of options) {
+    select.appendChild(el('option', { value: option.value, disabled: option.disabled ? true : null }, option.label));
+  }
+  const candidates = [preferred, current].filter(Boolean);
+  const wanted = candidates.find((value) => options.some((option) => option.value === value && !option.disabled));
+  const firstEnabled = options.find((option) => !option.disabled);
+  select.value = wanted || (firstEnabled ? firstEnabled.value : options[0] ? options[0].value : '');
+  refreshCustomSelect(select);
+  return select.value;
+}
+
+function readSpawnModel() {
+  const custom = $('#spawn-model-custom');
+  if (custom && !custom.hidden) return (custom.value || '').trim();
+  const select = $('#spawn-model');
+  return select ? String(select.value || '').trim() : '';
+}
+
+function populateSpawnModels() {
+  const providerSelect = $('#spawn-provider');
+  const modelSelect = $('#spawn-model');
+  const customInput = $('#spawn-model-custom');
+  const hint = $('#spawn-model-hint');
+  const provider = providerSelect ? providerSelect.value : '';
+  const info = (state.owned && state.owned.providers && state.owned.providers[provider]) || null;
+  const models = info && Array.isArray(info.allowed_models) ? info.allowed_models : [];
+  const anyModel = models.includes('*');
+  const wrapper = modelSelect && modelSelect.closest ? modelSelect.closest('.dropdown') : null;
+  if (anyModel || !models.length) {
+    if (wrapper) wrapper.hidden = true;
+    if (customInput) {
+      customInput.hidden = false;
+      customInput.value = '';
+      customInput.placeholder = anyModel ? 'any model, e.g. opencode/gpt-5' : 'provider/model';
+    }
+    if (hint) {
+      hint.textContent = anyModel
+        ? 'This provider allows any model its backend lists. Enter the model name (for example provider/model).'
+        : 'No allowed models for this provider. Set allowed models in the Provider manager.';
+    }
+  } else {
+    if (customInput) {
+      customInput.hidden = true;
+      customInput.value = '';
+    }
+    if (wrapper) wrapper.hidden = false;
+    setSelectOptions(modelSelect, models.map((model) => ({ value: model, label: modelDisplayName(provider, model) })), null);
+    if (hint) hint.textContent = 'Models are limited to the provider\'s allowed models in the Provider manager.';
+  }
+  updateSpawnAvailability();
+}
+
+function spawnDialogBlock() {
+  if (!state.owned) return 'Owned agents are not loaded yet.';
+  if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
+  if (!projectRooms(state.spawnProject).length) return 'This project has no rooms yet — create a room first.';
+  const providerId = ($('#spawn-provider') && $('#spawn-provider').value) || '';
+  const providers = state.owned.providers || {};
+  if (!providerId || !providers[providerId]) return 'Choose a provider that has credentials and a free slot.';
+  const block = providerSpawnBlock(providers[providerId]);
+  if (!block) return '';
+  if (block === 'no credentials') {
+    return `Provider ${providerId} is not ready — check its install and credentials in the Provider manager.`;
+  }
+  if (block.startsWith('at max agents')) {
+    return `Provider ${providerId} is ${block}. Raise max_agents in the Provider manager or retire an agent.`;
+  }
+  return `Provider ${providerId} cannot spawn: ${block}.`;
+}
+
+function updateSpawnAvailability() {
+  const submit = $('#spawn-submit');
+  const reasonEl = $('#spawn-reason');
+  const reason = spawnDialogBlock();
+  if (reasonEl) {
+    reasonEl.hidden = !reason;
+    reasonEl.textContent = reason;
+  }
+  if (submit && !state.spawningOwned) submit.disabled = Boolean(reason);
+}
+
+function openSpawnDialog(projectId, opener, options = {}) {
+  const pid = projectId || state.swarmProject || 'default';
+  const dialog = $('#spawn-dialog');
+  if (!dialog) return;
+  closeAllCustomDropdowns();
+  state.spawnProject = pid;
+  state.spawnRole = options.role === 'master' ? 'master' : 'worker';
+  state.spawnOpener = opener || document.activeElement;
+  state.spawningOwned = false;
+  const form = $('#spawn-form');
+  if (form) form.reset();
+  const error = $('#spawn-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  const project = projectList().find((item) => item.id === pid);
+  const label = (project && (project.name || project.id)) || pid;
+  const isMaster = state.spawnRole === 'master';
+  const titleEl = $('#spawn-title');
+  if (titleEl) titleEl.textContent = isMaster ? 'Configure master agent' : 'Spawn an agent';
+  const submitLabel = $('#spawn-submit span');
+  if (submitLabel) submitLabel.textContent = isMaster ? 'Create master agent' : 'Spawn agent';
+  const fields = $('#spawn-fields');
+  const roomField = $('#spawn-room-field');
+  const modelField = $('#spawn-model-field');
+  if (roomField) roomField.hidden = isMaster;
+  if (fields && modelField) {
+    if (isMaster) fields.appendChild(modelField);
+    else fields.after(modelField);
+  }
+  const handleLabel = $('#spawn-handle-label');
+  if (handleLabel) handleLabel.textContent = isMaster ? 'Name' : 'Handle';
+  const handleInput = $('#spawn-handle');
+  if (handleInput) {
+    handleInput.value = isMaster ? DEFAULT_MASTER_HANDLE : '';
+    handleInput.placeholder = isMaster ? DEFAULT_MASTER_HANDLE : 'auto, for example builder-1';
+  }
+  const handleHint = $('#spawn-handle-hint');
+  if (handleHint) {
+    handleHint.textContent = isMaster
+      ? 'How the master appears on the board and in @mentions. One word, no spaces.'
+      : 'Board author name for the agent. Leave empty to let the service pick the next free name.';
+  }
+  const briefInput = $('#spawn-brief');
+  if (briefInput) {
+    briefInput.placeholder = isMaster
+      ? 'Standing instructions: how the master should run this project. Leave empty to start talking right away.'
+      : 'Standing instructions: what this agent works on and how it should report back.';
+  }
+  const subtitle = $('#spawn-subtitle');
+  if (subtitle) {
+    subtitle.textContent = isMaster
+      ? `The master agent for ${label}: an owned agent you can talk to from the Swarm page at any time. Pick its provider and model.`
+      : `Spawn an owned agent in ${label}. The master service starts it and wakes it when it gets mail.`;
+  }
+  const labelEl = $('#spawn-project-label');
+  if (labelEl) {
+    const parts = [`Project: ${label}`];
+    if (project && project.root_path) parts.push(`cwd ${project.root_path}`);
+    labelEl.textContent = parts.join(' · ');
+  }
+  const rooms = projectRooms(pid);
+  setSelectOptions(
+    $('#spawn-room'),
+    rooms.length
+      ? rooms.map((room) => ({ value: room.id, label: `#${room.id}` }))
+      : [{ value: '', label: 'No rooms in this project', disabled: true }],
+    state.selectedRoom
+  );
+  const entries = providerEntries((state.owned && state.owned.providers) || {});
+  const providerOptions = entries.map(([id, info]) => {
+    const block = providerSpawnBlock(info);
+    return { value: id, label: block ? `${id} (${block})` : id, disabled: Boolean(block) };
+  });
+  if (!providerOptions.length) providerOptions.push({ value: '', label: 'No providers configured', disabled: true });
+  setSelectOptions($('#spawn-provider'), providerOptions, null);
+  populateSpawnModels();
+  updateSpawnAvailability();
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    const roomToggle = isMaster ? null : $('#spawn-room-toggle');
+    const providerToggle = $('#spawn-provider-toggle');
+    const target = roomToggle && !roomToggle.disabled ? roomToggle : providerToggle && !providerToggle.disabled ? providerToggle : $('#spawn-close');
+    if (target) target.focus();
+  }, 0);
+}
+
+function closeSpawnDialog() {
+  const dialog = $('#spawn-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+function showSpawnError(message) {
+  const errorEl = $('#spawn-error');
+  if (!errorEl) return;
+  errorEl.textContent = message;
+  errorEl.hidden = false;
+}
+
+async function handleSpawnSubmit(event) {
+  event.preventDefault();
+  if (state.spawningOwned) return;
+  const errorEl = $('#spawn-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  const isMaster = state.spawnRole === 'master';
+  const roomSelect = $('#spawn-room');
+  const room = !isMaster && roomSelect ? roomSelect.value : '';
+  const provider = ($('#spawn-provider') && $('#spawn-provider').value) || '';
+  const model = readSpawnModel();
+  if (!room && !isMaster) {
+    showSpawnError('Choose a room for the agent.');
+    return;
+  }
+  if (!provider) {
+    showSpawnError('Choose a provider.');
+    return;
+  }
+  if (!model) {
+    showSpawnError('Enter or choose a model.');
+    return;
+  }
+  const handleInput = $('#spawn-handle');
+  const handle = handleInput ? handleInput.value.trim() : '';
+  if (handle && !/^[A-Za-z0-9_.:-]+$/.test(handle)) {
+    showSpawnError(isMaster
+      ? 'Name must be one word without spaces, for example master-agent.'
+      : 'Handle must be one token without spaces, for example builder-1.');
+    return;
+  }
+  const brief = ($('#spawn-brief') && $('#spawn-brief').value) || '';
+  const body = { project: state.spawnProject, provider, model, brief: brief.trim() };
+  if (room) body.room = room;
+  if (handle && !(isMaster && handle === DEFAULT_MASTER_HANDLE)) body.handle = handle;
+  if (state.spawnRole === 'master') body.role = 'master';
+  const button = $('#spawn-submit');
+  state.spawningOwned = true;
+  setButtonBusy(button, true, 'Spawning…');
+  try {
+    const result = await ownedApi('/api/owned', { method: 'POST', body });
+    const agent = (result && (result.agent || result.owned || (result.data && result.data.agent) || result.data)) || {};
+    closeSpawnDialog();
+    showToast(
+      state.spawnRole === 'master'
+        ? `Master agent @${agent.handle || handle || 'agent'} is ready`
+        : `Spawned @${agent.handle || handle || 'agent'} (${provider}/${model})`,
+      'success'
+    );
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    showSpawnError(err.message || 'Could not spawn the agent.');
+  } finally {
+    state.spawningOwned = false;
+    setButtonBusy(button, false);
+    updateSpawnAvailability();
+  }
+}
+
+function openPromptDialog(handle, opener) {
+  const dialog = $('#prompt-dialog');
+  if (!dialog || !handle) return;
+  const agent = state.ownedMap[handle] || null;
+  state.promptHandle = handle;
+  state.promptOpener = opener || document.activeElement;
+  state.promptingOwned = false;
+  const form = $('#prompt-form');
+  if (form) form.reset();
+  const error = $('#prompt-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  const title = $('#prompt-title');
+  if (title) title.textContent = `Prompt @${handle}`;
+  const subtitle = $('#prompt-subtitle');
+  if (subtitle) {
+    subtitle.textContent = agent
+      ? `Send a direct prompt to the owned agent (${agent.provider || 'provider'}${agent.model ? ` · ${modelDisplayName(agent.provider, agent.model)}` : ''}). The master service wakes it at once.`
+      : 'Send a direct prompt to the owned agent. The master service wakes it at once.';
+  }
+  const submit = $('#prompt-submit');
+  if (submit) submit.disabled = false;
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    const input = $('#prompt-text');
+    if (input) input.focus();
+  }, 0);
+}
+
+function closePromptDialog() {
+  const dialog = $('#prompt-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+async function handlePromptSubmit(event) {
+  event.preventDefault();
+  if (state.promptingOwned) return;
+  const handle = state.promptHandle;
+  const input = $('#prompt-text');
+  const text = ((input && input.value) || '').trim();
+  const errorEl = $('#prompt-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  if (!handle) return;
+  if (!text) {
+    if (errorEl) {
+      errorEl.textContent = 'Write a prompt first.';
+      errorEl.hidden = false;
+    }
+    if (input) input.focus();
+    return;
+  }
+  const button = $('#prompt-submit');
+  state.promptingOwned = true;
+  setButtonBusy(button, true, 'Sending…');
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/prompt`, { method: 'POST', body: { text } });
+    closePromptDialog();
+    showToast(`Prompt sent to @${handle}`, 'success');
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not send the prompt.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.promptingOwned = false;
+    setButtonBusy(button, false);
+  }
+}
+
+function openRetireOwnedDialog(handle, opener) {
+  const dialog = $('#owned-retire-dialog');
+  if (!dialog || !handle) return;
+  state.retireOwnedHandle = handle;
+  state.retireOwnedOpener = opener || document.activeElement;
+  state.retiringOwned = false;
+  const name = $('#owned-retire-name');
+  if (name) name.textContent = `@${handle}`;
+  const error = $('#owned-retire-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  const button = $('#owned-retire-confirm');
+  if (button) {
+    button.disabled = false;
+    const span = button.querySelector('span');
+    if (span) span.textContent = 'Retire agent';
+  }
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    const cancel = $('#owned-retire-cancel');
+    if (cancel) cancel.focus();
+  }, 0);
+}
+
+function closeRetireOwnedDialog() {
+  const dialog = $('#owned-retire-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
+async function confirmRetireOwned() {
+  if (state.retiringOwned || !state.retireOwnedHandle) return;
+  const handle = state.retireOwnedHandle;
+  const errorEl = $('#owned-retire-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  const button = $('#owned-retire-confirm');
+  state.retiringOwned = true;
+  setButtonBusy(button, true, 'Retiring…');
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/retire`, { method: 'POST', body: {} });
+    closeRetireOwnedDialog();
+    showToast(`Retired @${handle}`, 'success');
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not retire the agent.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.retiringOwned = false;
+    setButtonBusy(button, false);
+  }
+}
+
+// --------------------------------------------------------------------------- provider manager
+
+function providersLimitsUnion() {
+  const ownedProviders = (state.owned && state.owned.providers) || {};
+  const limitsProviders = (state.limits && state.limits.providers) || {};
+  const union = {};
+  for (const [id, info] of Object.entries(ownedProviders)) {
+    union[id] = {
+      ...info,
+      enabled: Boolean(info.enabled),
+      configured: Boolean(info.configured),
+      max_agents: Number(info.max_agents) || 0,
+      allowed_models: Array.isArray(info.allowed_models) ? info.allowed_models.slice() : ['*'],
+      live_agents: Number(info.live_agents) || 0,
+    };
+  }
+  for (const [id, cfg] of Object.entries(limitsProviders)) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const base = union[id] || {};
+    union[id] = {
+      ...base,
+      enabled: Boolean(cfg.enabled),
+      configured: typeof base.configured === 'boolean' ? base.configured : null,
+      max_agents: Number(cfg.max_agents) || 0,
+      allowed_models: Array.isArray(cfg.allowed_models) ? cfg.allowed_models.slice() : [],
+      live_agents: Number(base.live_agents) || 0,
+    };
+  }
+  return union;
+}
+
+function normalizeLimitsResponse(response) {
+  const raw = response && response.providers ? response : response && response.data && response.data.providers ? response.data : response && typeof response === 'object' ? response : {};
+  const rawProviders = raw.providers;
+  const providers = {};
+  const add = (id, cfg) => {
+    if (!id || !cfg || typeof cfg !== 'object') return;
+    providers[id] = {
+      enabled: Boolean(cfg.enabled),
+      max_agents: Number(cfg.max_agents) || 0,
+      allowed_models: Array.isArray(cfg.allowed_models) ? cfg.allowed_models.slice() : [],
+    };
+  };
+  if (Array.isArray(rawProviders)) {
+    for (const item of rawProviders) add(item && item.id, item);
+  } else if (rawProviders && typeof rawProviders === 'object') {
+    for (const [id, cfg] of Object.entries(rawProviders)) add(id, cfg);
+  }
+  return {
+    providers,
+    tokens_per_hour: Math.max(0, Number(raw.tokens_per_hour) || 0),
+    per_project_max_agents: Math.max(0, Number(raw.per_project_max_agents) || 0),
+  };
+}
+
+async function loadProvidersSettings() {
+  if (state.limitsLoading) return;
+  state.limitsLoading = true;
+  const status = $('#providers-status');
+  const errorEl = $('#providers-error');
+  if (status) status.textContent = 'Loading…';
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  const tokensErrorEl = $('#limits-tokens-error');
+  if (tokensErrorEl) {
+    tokensErrorEl.hidden = true;
+    tokensErrorEl.textContent = '';
+  }
+  const tokensField = $('#limits-tokens-per-hour');
+  if (tokensField) {
+    tokensField.classList.remove('is-invalid');
+    tokensField.removeAttribute('aria-invalid');
+  }
+  state.providersDirty = false;
+  state.providerModels = {};
+  state.providerModelCustom = {};
+  const errors = [];
+  try {
+    const [limitsOutcome, ownedOutcome] = await Promise.allSettled([
+      ownedApi('/api/settings/limits'),
+      ownedApi('/api/owned'),
+    ]);
+    if (ownedOutcome.status === 'fulfilled') {
+      applyOwned(ownedOutcome.value);
+      state.ownedError = '';
+    } else {
+      errors.push((ownedOutcome.reason && ownedOutcome.reason.message) || 'Could not load owned agents.');
+    }
+    if (limitsOutcome.status === 'fulfilled') {
+      state.limits = normalizeLimitsResponse(limitsOutcome.value);
+    } else {
+      errors.push((limitsOutcome.reason && limitsOutcome.reason.message) || 'Could not load provider limits.');
+      if (state.owned) {
+        const providers = {};
+        for (const [id, info] of Object.entries(state.owned.providers || {})) {
+          providers[id] = {
+            enabled: Boolean(info.enabled),
+            max_agents: Number(info.max_agents) || 0,
+            allowed_models: Array.isArray(info.allowed_models) ? info.allowed_models.slice() : [],
+          };
+        }
+        state.limits = {
+          providers,
+          tokens_per_hour: Number(state.owned.extra && state.owned.extra.tokens_per_hour) || Number(state.owned.usage && state.owned.usage.tokens_per_hour) || 0,
+          per_project_max_agents: Number(state.owned.extra && state.owned.extra.per_project_max_agents) || 0,
+        };
+      }
+    }
+    if (errors.length && errorEl) {
+      errorEl.textContent = errors[0];
+      errorEl.hidden = false;
+    }
+    if (status) status.textContent = 'Changes save automatically';
+  } finally {
+    state.limitsLoading = false;
+  }
+  renderProvidersSettings({ force: true });
+}
+
+const PROVIDER_INSTALLERS = {
+  opencode: { label: 'OpenCode' },
+  cursor: { label: 'Cursor SDK' },
+};
+
+function extractInstallCommand(...sources) {
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const candidates = [
+      source.install_command,
+      source.installCommand,
+      typeof source.command === 'string' ? source.command : null,
+      Array.isArray(source.command) ? source.command : null,
+      source.plan && source.plan.command,
+      source.job && source.job.command,
+      source.job && source.job.install_command,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      if (Array.isArray(candidate) && candidate.length) return candidate.map((part) => String(part)).join(' ');
+    }
+  }
+  return '';
+}
+
+function providerStatusInfo(id, info) {
+  if (id === 'opencode') {
+    if (info.installed === true) {
+      const bits = ['Installed'];
+      if (info.version) bits.push(`v${String(info.version).replace(/^v/i, '')}`);
+      if (info.path) bits.push(`at ${info.path}`);
+      return { text: bits.join(' '), cls: 'is-ready', install: false };
+    }
+    if (info.installed === false || info.installed === null) {
+      return { text: 'Not installed', cls: 'is-missing', install: true };
+    }
+    return { text: 'Install status unavailable', cls: 'is-unknown', install: false };
+  }
+  if (id === 'cursor' && info.installed === false) {
+    return { text: 'Not installed', cls: 'is-missing', install: true };
+  }
+  if (info.ready === true) return { text: 'Ready', cls: 'is-ready', install: false };
+  if (info.ready === false) return { text: 'Needs API key', cls: 'is-missing', install: false };
+  return info.enabled && info.configured
+    ? { text: 'Ready', cls: 'is-ready', install: false }
+    : { text: 'Needs API key', cls: 'is-missing', install: false };
+}
+
+function credDomId(providerId, fieldName) {
+  return `provider-${String(providerId).replace(/[^a-zA-Z0-9_-]/g, '-')}-cred-${String(fieldName).replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+}
+
+function buildCredentialField(providerId, field) {
+  const inputId = credDomId(providerId, field.name);
+  const labelText = field.label || field.name;
+  const label = el('label', { for: inputId }, labelText);
+  if (!field.required) label.appendChild(el('span', { class: 'optional' }, 'optional'));
+  const savedRow = el(
+    'div',
+    { class: 'provider-cred-saved', hidden: !field.set },
+    el('span', { class: 'provider-cred-saved-text' }, 'Saved in system keyring'),
+    el(
+      'div',
+      { class: 'provider-cred-actions' },
+      el('button', { type: 'button', class: 'btn btn-secondary btn-small', dataset: { credAction: 'replace' } }, 'Replace'),
+      el('button', { type: 'button', class: 'btn btn-danger btn-small', dataset: { credAction: 'remove' } }, 'Remove')
+    )
+  );
+  const input = el('input', {
+    id: inputId,
+    type: 'password',
+    autocomplete: 'new-password',
+    spellcheck: 'false',
+    placeholder: `Enter ${labelText}`,
+    dataset: { credInput: field.name },
+  });
+  const reveal = el(
+    'button',
+    {
+      type: 'button',
+      class: 'secret-reveal',
+      title: `Show ${labelText}`,
+      'aria-label': `Show ${labelText}`,
+      'aria-pressed': 'false',
+      'aria-controls': inputId,
+      dataset: { credAction: 'reveal' },
+    },
+    icon('eye')
+  );
+  const editRow = el(
+    'div',
+    { class: 'provider-cred-edit', hidden: Boolean(field.set) },
+    el('div', { class: 'secret-input' }, input, reveal),
+    el('button', { type: 'button', class: 'btn btn-secondary btn-small', dataset: { credAction: 'save' } }, 'Save'),
+    el('button', { type: 'button', class: 'btn btn-ghost btn-small', dataset: { credAction: 'cancel' }, hidden: !field.set }, 'Cancel')
+  );
+  return el(
+    'div',
+    {
+      class: 'provider-cred',
+      dataset: {
+        provider: providerId,
+        credField: field.name,
+        credRequired: field.required ? 'true' : 'false',
+        credSet: field.set ? 'true' : 'false',
+      },
+    },
+    el('div', { class: 'provider-cred-head' }, label),
+    savedRow,
+    editRow,
+    el('p', { class: 'form-error provider-cred-error', role: 'alert', hidden: true })
+  );
+}
+
+function renderProvidersPage() {
+  const backLabel = $('#providers-back-label');
+  if (backLabel) {
+    backLabel.textContent = state.providersReturn === 'swarm'
+      ? 'Back to swarm'
+      : state.selectedRoom
+        ? 'Back to room'
+        : 'Back to board';
+  }
+  const limits = state.limits;
+  const owned = state.owned;
+  const usage = (owned && owned.usage) || null;
+  if (limits || usage) {
+    renderUsageMeter('#providers-usage', {
+      tokens_hour: (usage && usage.tokens_hour) || 0,
+      tokens_per_hour: (limits && limits.tokens_per_hour) || (usage && usage.tokens_per_hour) || 0,
+    });
+  }
+  if (!state.providersDirty) renderProvidersSettings();
+}
+
+function ensureProviderLimit(id) {
+  if (!state.limits) {
+    state.limits = { providers: {}, tokens_per_hour: 0, per_project_max_agents: 0 };
+  }
+  if (!state.limits.providers) state.limits.providers = {};
+  if (!state.limits.providers[id]) {
+    const info = providersLimitsUnion()[id] || {};
+    state.limits.providers[id] = {
+      enabled: Boolean(info.enabled),
+      max_agents: Number(info.max_agents) || 0,
+      allowed_models: Array.isArray(info.allowed_models) ? info.allowed_models.slice() : [],
+    };
+  }
+  const cfg = state.limits.providers[id];
+  if (!Array.isArray(cfg.allowed_models)) cfg.allowed_models = [];
+  return cfg;
+}
+
+function getSelectedModels(id) {
+  const cfg = ensureProviderLimit(id);
+  const seen = new Set();
+  const out = [];
+  for (const item of cfg.allowed_models || []) {
+    const value = String(item === undefined || item === null ? '' : item).trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+function setSelectedModels(id, models) {
+  const cfg = ensureProviderLimit(id);
+  const seen = new Set();
+  const out = [];
+  for (const item of models || []) {
+    const value = String(item === undefined || item === null ? '' : item).trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  cfg.allowed_models = out;
+}
+
+const MODEL_LABELS = { cursor: { default: 'Auto', auto: 'Auto' } };
+
+function modelDisplayName(providerId, modelId) {
+  const id = String(modelId || '').trim();
+  const known = MODEL_LABELS[providerId] && MODEL_LABELS[providerId][id.toLowerCase()];
+  if (known) return known;
+  const cache = state.providerModels && state.providerModels[providerId];
+  const hit = cache && cache.status === 'ok' ? cache.models.find((model) => model.id === id) : null;
+  return (hit && hit.display_name) || id;
+}
+
+function customModelsFor(id) {
+  if (!Array.isArray(state.providerModelCustom[id])) state.providerModelCustom[id] = [];
+  return state.providerModelCustom[id];
+}
+
+function modelOptionsFor(id, selected) {
+  const map = new Map();
+  const add = (modelId, displayName) => {
+    const key = String(modelId || '').trim();
+    if (!key) return;
+    const label = String(displayName || key).trim() || key;
+    if (!map.has(key)) map.set(key, { id: key, display_name: label });
+  };
+  if (selected.includes('*')) add('*', 'Any model (*)');
+  const cache = state.providerModels[id];
+  if (cache && cache.status === 'ok') {
+    for (const model of cache.models) add(model.id, model.display_name);
+  }
+  for (const modelId of customModelsFor(id)) add(modelId, modelId === '*' ? 'Any model (*)' : modelDisplayName(id, modelId));
+  for (const modelId of selected) add(modelId, modelId === '*' ? 'Any model (*)' : modelDisplayName(id, modelId));
+  return Array.from(map.values());
+}
+
+function modelLabelFor(id, modelId) {
+  if (modelId === '*') return 'Any model (*)';
+  const option = modelOptionsFor(id, []).find((item) => item.id === modelId);
+  return option ? option.display_name : modelId;
+}
+
+function modelSummaryText(id, selected) {
+  if (!selected.length) return 'Select allowed models…';
+  if (selected.length === 1) return modelLabelFor(id, selected[0]);
+  return `${selected.length} models selected`;
+}
+
+function findModelPicker(providerId) {
+  for (const picker of $$('.model-picker')) {
+    if (picker.dataset.provider === providerId) return picker;
+  }
+  return null;
+}
+
+function closeAllModelPickers(except = null) {
+  for (const picker of $$('.model-picker')) {
+    if (picker === except) continue;
+    picker.classList.remove('is-open');
+    const toggle = picker.querySelector('.model-picker-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
+    const menu = picker.querySelector('.model-picker-menu');
+    if (menu) menu.hidden = true;
+  }
+}
+
+function toggleModelPicker(picker, forceOpen) {
+  if (!picker) return;
+  const menu = picker.querySelector('.model-picker-menu');
+  const toggle = picker.querySelector('.model-picker-toggle');
+  if (!menu || !toggle) return;
+  const willOpen = typeof forceOpen === 'boolean' ? forceOpen : menu.hidden;
+  if (!willOpen) {
+    picker.classList.remove('is-open');
+    toggle.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    return;
+  }
+  closeAllModelPickers(picker);
+  closeAllCustomDropdowns();
+  picker.classList.add('is-open');
+  toggle.setAttribute('aria-expanded', 'true');
+  menu.hidden = false;
+}
+
+function updateModelPickerDom(picker, selected) {
+  const providerId = picker.dataset.provider;
+  const list = Array.isArray(selected) ? selected : getSelectedModels(providerId);
+  const cache = state.providerModels[providerId];
+  const summary = picker.querySelector('.model-picker-summary');
+  if (summary) summary.textContent = modelSummaryText(providerId, list);
+  const toggle = picker.querySelector('.model-picker-toggle');
+  if (toggle) toggle.classList.toggle('is-invalid', !list.length);
+  const chips = picker.querySelector('.model-chips');
+  if (chips) {
+    clear(chips);
+    for (const modelId of list) {
+      chips.appendChild(
+        el(
+          'span',
+          { class: 'model-chip', title: modelId },
+          el('span', { class: 'model-chip-text' }, modelLabelFor(providerId, modelId)),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'model-chip-remove',
+              'aria-label': `Remove ${modelId}`,
+              title: `Remove ${modelId}`,
+              dataset: { modelRemove: modelId },
+            },
+            icon('close', 'icon icon-sm')
+          )
+        )
+      );
+    }
+    if (!list.length) chips.appendChild(el('span', { class: 'model-chips-empty' }, 'No models selected'));
+  }
+  const optionsEl = picker.querySelector('.model-options');
+  if (optionsEl) {
+    const active = document.activeElement && document.activeElement.closest ? document.activeElement.closest('[data-model-option]') : null;
+    const activeId = active && picker.contains(active) ? active.dataset.modelOption : '';
+    clear(optionsEl);
+    const options = modelOptionsFor(providerId, list);
+    if (!options.length) {
+      optionsEl.appendChild(
+        el('div', { class: 'model-option-empty' }, cache && cache.status === 'loading' ? 'Loading models…' : 'No models listed. Add a custom model id below.')
+      );
+    }
+    for (const option of options) {
+      const isSelected = list.includes(option.id);
+      const display = option.display_name || option.id;
+      optionsEl.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `dropdown-option model-option${isSelected ? ' is-selected' : ''}`,
+            role: 'option',
+            'aria-selected': isSelected ? 'true' : 'false',
+            dataset: { modelOption: option.id },
+            title: option.id,
+          },
+          el(
+            'span',
+            { class: 'model-option-text' },
+            el('span', { class: 'dropdown-option-label' }, display),
+            display !== option.id ? el('span', { class: 'model-option-id' }, option.id) : null
+          ),
+          el(
+            'span',
+            { class: `model-option-check${isSelected ? ' is-on' : ''}`, 'aria-hidden': 'true' },
+            isSelected ? icon('check', 'icon icon-sm dropdown-check') : null
+          )
+        )
+      );
+    }
+    if (activeId) {
+      const next = Array.from(optionsEl.querySelectorAll('[data-model-option]')).find((node) => node.dataset.modelOption === activeId);
+      if (next) next.focus({ preventScroll: true });
+    }
+  }
+  const note = picker.querySelector('.model-picker-note');
+  if (note) {
+    let text = '';
+    if (cache && cache.status === 'loading') text = 'Loading provider models…';
+    else if (cache && cache.status === 'error') {
+      text = `Could not load provider models${cache.error ? ` (${cache.error})` : ''}. Showing current models.`;
+    }
+    note.textContent = text;
+    note.hidden = !text;
+  }
+}
+
+function refreshModelPicker(providerId, selected) {
+  const picker = findModelPicker(providerId);
+  if (!picker) return;
+  updateModelPickerDom(picker, selected);
+}
+
+function buildModelPicker(providerId, selectedModels) {
+  const selected = Array.isArray(selectedModels) ? selectedModels.slice() : [];
+  const menuId = `provider-${providerId}-model-menu`;
+  const summaryId = `provider-${providerId}-model-summary`;
+  const labelId = `provider-${providerId}-models-label`;
+  const toggle = el(
+    'button',
+    {
+      type: 'button',
+      id: `provider-${providerId}-models-toggle`,
+      class: 'dropdown-toggle model-picker-toggle',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': menuId,
+      'aria-labelledby': `${labelId} ${summaryId}`,
+    },
+    el('span', { class: 'dropdown-value model-picker-summary', id: summaryId }, modelSummaryText(providerId, selected)),
+    icon('chevron', 'icon icon-sm dropdown-chevron')
+  );
+  const chips = el('div', { class: 'model-chips' });
+  const options = el('div', { class: 'model-options' });
+  const input = el('input', {
+    type: 'text',
+    class: 'model-custom-input',
+    placeholder: 'Add custom model id',
+    'aria-label': `Add a custom model id for ${providerId}`,
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  const addBtn = el('button', { type: 'button', class: 'btn btn-secondary btn-small model-custom-add' }, 'Add');
+  const note = el('p', { class: 'hint model-picker-note', hidden: true });
+  const menu = el(
+    'div',
+    {
+      class: 'dropdown-menu model-picker-menu',
+      id: menuId,
+      role: 'listbox',
+      'aria-multiselectable': 'true',
+      'aria-label': `Allowed models for ${providerId}`,
+      hidden: true,
+    },
+    options,
+    el('div', { class: 'model-picker-custom' }, input, addBtn),
+    note
+  );
+  const picker = el('div', { class: 'model-picker dropdown', dataset: { provider: providerId } }, toggle, chips, menu);
+  updateModelPickerDom(picker, selected);
+  return picker;
+}
+
+function loadProviderModels(providerId) {
+  if (!providerId) return;
+  const existing = state.providerModels[providerId];
+  if (existing && (existing.status === 'loading' || existing.status === 'ok')) return;
+  state.providerModels[providerId] = { status: 'loading', models: [], error: '' };
+  refreshModelPicker(providerId);
+  ownedApi(`/api/providers/${encodeURIComponent(providerId)}/models`)
+    .then((res) => {
+      const raw = res && Array.isArray(res.models) ? res.models : [];
+      const seen = new Set();
+      const models = [];
+      for (const item of raw) {
+        const id = typeof item === 'string' ? item : item && (item.id || item.name);
+        const key = String(id || '').trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const displayRaw = typeof item === 'object' && item ? (item.display_name || item.displayName || item.label || item.name || '') : '';
+        models.push({ id: key, display_name: String(displayRaw || key).trim() || key });
+      }
+      state.providerModels[providerId] = { status: 'ok', models, error: '' };
+    })
+    .catch((err) => {
+      state.providerModels[providerId] = { status: 'error', models: [], error: (err && err.message) || 'Could not load models.' };
+    })
+    .then(() => {
+      if (state.providersOpen) refreshModelPicker(providerId);
+    });
+}
+
+function toggleModelOption(providerId, modelId) {
+  const current = getSelectedModels(providerId);
+  let next;
+  if (modelId === '*') {
+    next = current.includes('*') ? [] : ['*'];
+  } else {
+    const withoutAny = current.filter((item) => item !== '*');
+    if (withoutAny.includes(modelId)) next = withoutAny.filter((item) => item !== modelId);
+    else next = [...withoutAny, modelId];
+  }
+  setSelectedModels(providerId, next);
+  refreshModelPicker(providerId, next);
+  markProvidersDirty(250);
+}
+
+function removeModelChip(providerId, modelId) {
+  const next = getSelectedModels(providerId).filter((item) => item !== modelId);
+  setSelectedModels(providerId, next);
+  refreshModelPicker(providerId, next);
+  markProvidersDirty(250);
+}
+
+function addCustomModel(providerId) {
+  const picker = findModelPicker(providerId);
+  if (!picker) return;
+  const input = picker.querySelector('.model-custom-input');
+  const note = picker.querySelector('.model-picker-note');
+  const raw = input ? String(input.value || '').trim() : '';
+  if (!raw) {
+    if (input) input.focus();
+    return;
+  }
+  if (/\s/.test(raw) || raw.includes(',')) {
+    if (note) {
+      note.textContent = 'Model ids cannot contain spaces or commas.';
+      note.hidden = false;
+    }
+    if (input) input.focus();
+    return;
+  }
+  const custom = customModelsFor(providerId);
+  const cache = state.providerModels[providerId];
+  const known = raw === '*' || custom.includes(raw) || Boolean(cache && cache.status === 'ok' && cache.models.some((model) => model.id === raw));
+  if (!known) custom.push(raw);
+  const current = getSelectedModels(providerId);
+  const next = raw === '*' ? ['*'] : [...current.filter((item) => item !== '*'), raw];
+  setSelectedModels(providerId, next);
+  if (input) input.value = '';
+  refreshModelPicker(providerId, next);
+  toggleModelPicker(picker, true);
+  markProvidersDirty(250);
+  const option = Array.from(picker.querySelectorAll('[data-model-option]')).find((node) => node.dataset.modelOption === raw);
+  if (option) option.focus({ preventScroll: true });
+  else if (input) input.focus();
+}
+
+function renderProvidersSettings({ force = false } = {}) {
+  const list = $('#provider-settings-list');
+  if (!list) return;
+  const limits = state.limits;
+  const owned = state.owned;
+  const merged = providersLimitsUnion();
+  const entries = providerEntries(merged);
+  const signature = JSON.stringify([
+    limits ? [limits.tokens_per_hour, limits.per_project_max_agents, limits.providers] : null,
+    owned ? [owned.usage, owned.providers, owned.service] : null,
+    state.ownedError,
+  ]);
+  if (!force && signature === state.limitsSig) return;
+  if (!force && document.querySelector('.model-picker.is-open')) return;
+  if (!force && providersEditing()) return;
+  state.limitsSig = signature;
+  const wasDirty = Boolean(state.providersDirty);
+  const tokensInput = $('#limits-tokens-per-hour');
+  const projectInput = $('#limits-per-project');
+  const keptTokens = wasDirty && tokensInput && tokensInput.value.trim() ? tokensInput.value : null;
+  const keptProject = wasDirty && projectInput && projectInput.value.trim() ? projectInput.value : null;
+  const keptRows = {};
+  if (wasDirty) {
+    for (const row of $$('#provider-settings-list .provider-row')) {
+      const id = row.dataset.provider;
+      if (!id) continue;
+      const rowToggle = row.querySelector('.provider-toggle');
+      const rowMax = row.querySelector('[data-field="max_agents"]');
+      keptRows[id] = {
+        enabled: rowToggle ? rowToggle.getAttribute('aria-checked') === 'true' : true,
+        maxValue: rowMax ? rowMax.value : '0',
+      };
+    }
+  }
+
+  const usage = (owned && owned.usage) || { tokens_hour: 0, tokens_per_hour: limits ? limits.tokens_per_hour : 0 };
+  renderUsageMeter('#providers-usage', {
+    tokens_hour: usage.tokens_hour,
+    tokens_per_hour: (limits && limits.tokens_per_hour) || usage.tokens_per_hour,
+  });
+  if (tokensInput) {
+    tokensInput.value = keptTokens !== null ? keptTokens : limits ? formatTokens(limits.tokens_per_hour) : '';
+    if (!wasDirty) {
+      tokensInput.classList.remove('is-invalid');
+      tokensInput.removeAttribute('aria-invalid');
+    }
+  }
+  if (projectInput) {
+    projectInput.value = keptProject !== null ? keptProject : limits ? String(limits.per_project_max_agents) : '';
+    if (!wasDirty) projectInput.classList.remove('is-invalid');
+  }
+  if (!wasDirty) {
+    const tokensError = $('#limits-tokens-error');
+    if (tokensError) {
+      tokensError.textContent = '';
+      tokensError.hidden = true;
+    }
+    const limitsError = $('#limits-error');
+    if (limitsError) {
+      limitsError.textContent = '';
+      limitsError.hidden = true;
+    }
+  }
+
+  clear(list);
+  if (!entries.length) {
+    list.appendChild(
+      el('div', { class: 'rail-empty provider-empty' }, limits || owned
+        ? 'Waiting for providers… No providers are configured yet.'
+        : 'Loading providers…')
+    );
+  }
+  for (const [id, info] of entries) {
+    const cfg = limits && limits.providers && limits.providers[id];
+    if (cfg) {
+      if (!Array.isArray(cfg.allowed_models)) cfg.allowed_models = [];
+      if (typeof cfg.enabled !== 'boolean') cfg.enabled = Boolean(info.enabled);
+      if (cfg.max_agents === undefined) cfg.max_agents = Number(info.max_agents) || 0;
+    }
+    const kept = keptRows[id];
+    const enabled = kept ? kept.enabled : cfg ? Boolean(cfg.enabled) : Boolean(info.enabled);
+    const maxAgents = cfg ? Number(cfg.max_agents) || 0 : Number(info.max_agents) || 0;
+    const maxValue = kept ? kept.maxValue : String(maxAgents);
+    const allowed = cfg && Array.isArray(cfg.allowed_models)
+      ? cfg.allowed_models.slice()
+      : Array.isArray(info.allowed_models) ? info.allowed_models.slice() : ['*'];
+    const ready = typeof info.ready === 'boolean' ? info.ready : null;
+    const configLabel = ready === true ? 'Ready' : ready === false ? 'Not ready' : 'Status unknown';
+    const configClass = ready === true ? 'is-on' : ready === false ? 'is-off' : 'is-unknown';
+    const live = Number(info.live_agents) || 0;
+    const status = providerStatusInfo(id, info);
+    const statusRow = el(
+      'div',
+      { class: 'provider-status-row', dataset: { statusFor: id } },
+      ...installStatusNodes(id, status)
+    );
+    const credFields = Array.isArray(info.credential_fields) ? info.credential_fields : [];
+    const credSection = credFields.length
+      ? el('div', { class: 'provider-cred-list' }, ...credFields.map((field) => buildCredentialField(id, field)))
+      : info.has_credential_fields === false && (id === 'cursor' || id === 'opencode')
+        ? el('p', { class: 'hint provider-cred-unavailable' }, 'Credential fields are not reported by this server yet.')
+        : null;
+    const toggle = el(
+      'button',
+      {
+        type: 'button',
+        class: 'effect-toggle provider-toggle',
+        role: 'switch',
+        'aria-checked': enabled ? 'true' : 'false',
+        'aria-label': `Enable ${id}`,
+        title: enabled ? `Disable provider ${id}` : `Enable provider ${id}`,
+      },
+      el('span', { class: 'effect-toggle-title' }, enabled ? 'Enabled' : 'Disabled'),
+      el('span', { class: 'switch', 'aria-hidden': 'true' })
+    );
+    const modelPicker = buildModelPicker(id, allowed);
+    if (!state.providerModels[id]) loadProviderModels(id);
+    list.appendChild(
+      el(
+        'div',
+        { class: `provider-row${enabled ? '' : ' is-disabled'}`, dataset: { provider: id } },
+        el(
+          'div',
+          { class: 'provider-row-head' },
+          el(
+            'div',
+            { class: 'provider-title' },
+            el('span', { class: 'provider-name' }, id),
+            el('span', { class: `provider-config ${configClass}` }, configLabel),
+            el('span', { class: 'provider-live' }, `${live} / ${maxAgents} agents`)
+          ),
+          toggle
+        ),
+        statusRow,
+        credSection,
+        el(
+          'div',
+          { class: 'provider-row-fields' },
+          el(
+            'div',
+            { class: 'field field-compact provider-max-field' },
+            el('label', { for: `provider-${id}-max` }, 'Max agents'),
+            el('input', {
+              id: `provider-${id}-max`, type: 'text', inputmode: 'numeric', autocomplete: 'off',
+              value: maxValue, dataset: { field: 'max_agents' },
+            })
+          ),
+          el(
+            'div',
+            { class: 'field field-compact provider-models-field' },
+            el('label', { id: `provider-${id}-models-label`, for: `provider-${id}-models-toggle` }, 'Allowed models'),
+            modelPicker
+          )
+        )
+      )
+    );
+  }
+}
+
+const PROVIDERS_AUTOSAVE_MS = 700;
+const DEFAULT_MASTER_HANDLE = 'master-agent';
+
+function markProvidersDirty(delay = PROVIDERS_AUTOSAVE_MS) {
+  state.providersDirty = true;
+  const error = $('#providers-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  const status = $('#providers-status');
+  if (status) status.textContent = 'Saving…';
+  if (state.providersSaveTimer) window.clearTimeout(state.providersSaveTimer);
+  state.providersSaveTimer = window.setTimeout(() => {
+    state.providersSaveTimer = null;
+    handleSaveProviders();
+  }, delay);
+}
+
+function providersEditing() {
+  const active = document.activeElement;
+  if (!active || !active.matches || !active.matches('input, textarea')) return false;
+  return Boolean(active.closest('#provider-settings-list, .providers-limits-body'));
+}
+
+function showLimitsError(message) {
+  const el = $('#limits-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function validateTokensField({ format = false } = {}) {
+  const input = $('#limits-tokens-per-hour');
+  const errorEl = $('#limits-tokens-error');
+  if (!input) return null;
+  try {
+    const value = parseTokenLimit(input.value);
+    if (format) input.value = formatTokens(value);
+    if (errorEl) {
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+    }
+    input.classList.remove('is-invalid');
+    input.removeAttribute('aria-invalid');
+    return value;
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = (err && err.message) || 'Invalid tokens per hour.';
+      errorEl.hidden = false;
+    }
+    input.classList.add('is-invalid');
+    input.setAttribute('aria-invalid', 'true');
+    return null;
+  }
+}
+
+async function handleSaveProviders() {
+  if (state.savingLimits) {
+    state.providersResave = true;
+    return;
+  }
+  if (state.limitsLoading) {
+    markProvidersDirty();
+    return;
+  }
+  if (!state.limits) return;
+  const errorEl = $('#providers-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  showLimitsError('');
+  const tokensErrorEl = $('#limits-tokens-error');
+  if (tokensErrorEl) {
+    tokensErrorEl.textContent = '';
+    tokensErrorEl.hidden = true;
+  }
+  const status = $('#providers-status');
+  const tokensInput = $('#limits-tokens-per-hour');
+  const projectInput = $('#limits-per-project');
+  const parseWhole = (raw, label) => {
+    const text = String(raw || '').trim().replace(/,/g, '');
+    if (!/^\d+$/.test(text)) throw new Error(`${label} must be a whole number (0 or more).`);
+    return Number(text);
+  };
+  if (tokensInput) {
+    tokensInput.classList.remove('is-invalid');
+    tokensInput.removeAttribute('aria-invalid');
+  }
+  if (projectInput) projectInput.classList.remove('is-invalid');
+  $$('#provider-settings-list [data-field="max_agents"]').forEach((input) => input.classList.remove('is-invalid'));
+  $$('#provider-settings-list .model-picker-toggle').forEach((toggle) => toggle.classList.remove('is-invalid'));
+
+  const tokensPerHour = validateTokensField();
+  if (tokensPerHour === null) {
+    if (status) status.textContent = 'Not saved';
+    return;
+  }
+  let perProject;
+  try {
+    perProject = parseWhole(projectInput && projectInput.value, 'Max agents per project');
+  } catch (err) {
+    if (projectInput) projectInput.classList.add('is-invalid');
+    showLimitsError((err && err.message) || 'Invalid max agents per project.');
+    if (status) status.textContent = 'Not saved';
+    return;
+  }
+
+  const providersPayload = {};
+  try {
+    for (const row of $$('#provider-settings-list .provider-row')) {
+      const id = row.dataset.provider;
+      if (!id) continue;
+      const toggle = row.querySelector('.provider-toggle');
+      const maxInput = row.querySelector('[data-field="max_agents"]');
+      let maxAgents;
+      try {
+        maxAgents = parseWhole(maxInput ? maxInput.value : '0', `Max agents for ${id}`);
+      } catch (err) {
+        if (maxInput) maxInput.classList.add('is-invalid');
+        throw err;
+      }
+      const cfg = ensureProviderLimit(id);
+      let models = (cfg.allowed_models || []).map((item) => String(item).trim()).filter(Boolean);
+      models = Array.from(new Set(models));
+      if (!models.length) {
+        const pickerToggle = row.querySelector('.model-picker-toggle');
+        if (pickerToggle) pickerToggle.classList.add('is-invalid');
+        throw new Error(`Select at least one allowed model for ${id}.`);
+      }
+      if (models.includes('*')) models = ['*'];
+      providersPayload[id] = {
+        enabled: toggle ? toggle.getAttribute('aria-checked') === 'true' : true,
+        max_agents: maxAgents,
+        allowed_models: models,
+      };
+    }
+    const body = { providers: providersPayload, tokens_per_hour: tokensPerHour, per_project_max_agents: perProject };
+    state.savingLimits = true;
+    state.providersResave = false;
+    if (status) status.textContent = 'Saving…';
+    const result = await ownedApi('/api/settings/limits', { method: 'PATCH', body });
+    const saved = result && result.providers ? result : result && result.data && result.data.providers ? result.data : null;
+    if (saved) {
+      const normalized = normalizeLimitsResponse(saved);
+      state.limits = {
+        providers: Object.keys(normalized.providers).length ? normalized.providers : JSON.parse(JSON.stringify(providersPayload)),
+        tokens_per_hour: saved.tokens_per_hour !== undefined ? Math.max(0, Number(saved.tokens_per_hour) || 0) : tokensPerHour,
+        per_project_max_agents: saved.per_project_max_agents !== undefined ? Math.max(0, Number(saved.per_project_max_agents) || 0) : perProject,
+      };
+    } else if (state.limits) {
+      state.limits = {
+        providers: { ...(state.limits.providers || {}), ...JSON.parse(JSON.stringify(providersPayload)) },
+        tokens_per_hour: tokensPerHour,
+        per_project_max_agents: perProject,
+      };
+    } else {
+      state.limits = { providers: JSON.parse(JSON.stringify(providersPayload)), tokens_per_hour: tokensPerHour, per_project_max_agents: perProject };
+    }
+    if (!state.providersResave && !state.providersSaveTimer) state.providersDirty = false;
+    state.limitsSig = '';
+    if (status) status.textContent = 'All changes saved';
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    if (status) status.textContent = 'Not saved';
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not save provider settings.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.savingLimits = false;
+    if (state.providersResave) {
+      state.providersResave = false;
+      handleSaveProviders();
+    }
+  }
+}
+
+function setSecretVisible(cred, visible) {
+  const input = cred.querySelector('[data-cred-input]');
+  const button = cred.querySelector('[data-cred-action="reveal"]');
+  if (!input || !button) return;
+  input.type = visible ? 'text' : 'password';
+  const name = button.getAttribute('aria-label').replace(/^(Show|Hide) /, '');
+  button.setAttribute('aria-pressed', visible ? 'true' : 'false');
+  button.setAttribute('aria-label', `${visible ? 'Hide' : 'Show'} ${name}`);
+  button.title = button.getAttribute('aria-label');
+  clear(button);
+  button.appendChild(icon(visible ? 'eye-off' : 'eye'));
+}
+
+function setCredentialEditMode(cred, editing) {
+  setSecretVisible(cred, false);
+  const saved = cred.querySelector('.provider-cred-saved');
+  const edit = cred.querySelector('.provider-cred-edit');
+  const input = cred.querySelector('[data-cred-input]');
+  const cancel = cred.querySelector('[data-cred-action="cancel"]');
+  const isSet = cred.dataset.credSet === 'true';
+  if (saved) saved.hidden = editing || !isSet;
+  if (edit) edit.hidden = !editing && isSet;
+  if (cancel) cancel.hidden = !isSet || !editing;
+  const errorEl = cred.querySelector('.provider-cred-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  if (!editing && input) input.value = '';
+  if (editing && input) {
+    input.value = '';
+    input.focus();
+  }
+}
+
+async function handleCredentialSave(cred, button) {
+  if (state.credentialBusy) return;
+  const providerId = cred.dataset.provider;
+  const fieldName = cred.dataset.credField;
+  const input = cred.querySelector('[data-cred-input]');
+  const errorEl = cred.querySelector('.provider-cred-error');
+  const value = input ? String(input.value || '') : '';
+  const showError = (message) => {
+    if (!errorEl) return;
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  };
+  if (!value.trim()) {
+    showError('Enter a value first.');
+    if (input) input.focus();
+    return;
+  }
+  state.credentialBusy = true;
+  setButtonBusy(button, true, 'Saving…');
+  try {
+    await ownedApi(`/api/providers/${encodeURIComponent(providerId)}/credentials`, {
+      method: 'PUT',
+      body: { [fieldName]: value },
+    });
+    if (input) input.value = '';
+    setSecretVisible(cred, false);
+    showToast(`Saved ${fieldName} for ${providerId}`, 'success');
+    await refreshOwned();
+    renderProvidersSettings({ force: true });
+  } catch (err) {
+    showError(err.message || 'Could not save the credential.');
+    if (document.contains(button)) setButtonBusy(button, false);
+  } finally {
+    state.credentialBusy = false;
+  }
+}
+
+async function handleCredentialRemove(cred, button) {
+  if (state.credentialBusy) return;
+  const providerId = cred.dataset.provider;
+  const fieldName = cred.dataset.credField;
+  const errorEl = cred.querySelector('.provider-cred-error');
+  state.credentialBusy = true;
+  setButtonBusy(button, true, 'Removing…');
+  try {
+    await ownedApi(
+      `/api/providers/${encodeURIComponent(providerId)}/credentials/${encodeURIComponent(fieldName)}`,
+      { method: 'DELETE' }
+    );
+    showToast(`Removed ${fieldName} for ${providerId}`, 'success');
+    await refreshOwned();
+    renderProvidersSettings({ force: true });
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not remove the credential.';
+      errorEl.hidden = false;
+    }
+    if (document.contains(button)) setButtonBusy(button, false);
+  } finally {
+    state.credentialBusy = false;
+  }
+}
+
+function handleCredentialAction(button) {
+  const cred = button.closest ? button.closest('.provider-cred') : null;
+  if (!cred) return;
+  const action = button.dataset.credAction;
+  if (action === 'replace') {
+    setCredentialEditMode(cred, true);
+  } else if (action === 'cancel') {
+    setCredentialEditMode(cred, false);
+  } else if (action === 'save') {
+    handleCredentialSave(cred, button);
+  } else if (action === 'remove') {
+    handleCredentialRemove(cred, button);
+  } else if (action === 'reveal') {
+    const input = cred.querySelector('[data-cred-input]');
+    setSecretVisible(cred, input && input.type === 'password');
+    if (input) input.focus();
+  }
+}
+
+// --------------------------------------------------------------------------- OpenCode install
+
+function normalizeInstallJob(raw) {
+  const data = raw && typeof raw.job === 'object' && raw.job ? raw.job : raw && typeof raw === 'object' ? raw : {};
+  let log = '';
+  if (Array.isArray(data.log)) log = data.log.map((line) => String(line)).join('\n');
+  else if (typeof data.log === 'string') log = data.log;
+  const installed = typeof data.installed === 'boolean' ? data.installed : null;
+  const version = data.version ? String(data.version).replace(/^v/i, '') : '';
+  return {
+    running: Boolean(data.running),
+    log,
+    exit_code: data.exit_code === undefined ? null : data.exit_code,
+    installed,
+    version,
+    command: extractInstallCommand(data, raw),
+  };
+}
+
+function installLabel(id) {
+  return (PROVIDER_INSTALLERS[id] && PROVIDER_INSTALLERS[id].label) || id;
+}
+
+function installStatusNodes(id, status) {
+  const job = state.installJobs[id];
+  const label = installLabel(id);
+  if (job && job.running) {
+    return [
+      el(
+        'div',
+        { class: 'install-inline', role: 'status' },
+        el('span', { class: 'install-inline-text' }, `Installing ${label}…`),
+        el('span', { class: 'barber-pole', role: 'progressbar', 'aria-label': `Installing ${label}`, 'aria-busy': 'true' })
+      ),
+    ];
+  }
+  const nodes = [];
+  if (job && job.failed) {
+    nodes.push(el('span', { class: 'provider-status is-missing' }, job.message));
+  } else {
+    nodes.push(el('span', { class: `provider-status ${status.cls}` }, status.text));
+  }
+  if (status.install || (job && job.failed)) {
+    nodes.push(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary btn-small provider-install-btn',
+          dataset: { installProvider: id },
+          title: `Install ${label}`,
+        },
+        job && job.failed ? 'Retry' : 'Install'
+      )
+    );
+  }
+  if (job && job.failed && job.log) {
+    nodes.push(
+      el(
+        'details',
+        { class: 'install-inline-log' },
+        el('summary', {}, 'Show log'),
+        el('pre', {}, job.log.split('\n').slice(-30).join('\n'))
+      )
+    );
+  }
+  return nodes;
+}
+
+function paintInstallStatus(id) {
+  const row = document.querySelector(`.provider-status-row[data-status-for="${CSS.escape(id)}"]`);
+  if (!row) return;
+  const info = (state.owned && state.owned.providers && state.owned.providers[id]) || {};
+  clear(row);
+  for (const node of installStatusNodes(id, providerStatusInfo(id, info))) row.appendChild(node);
+}
+
+async function startInlineInstall(id) {
+  const current = state.installJobs[id];
+  if (current && current.running) return;
+  state.installJobs[id] = { running: true };
+  paintInstallStatus(id);
+  try {
+    await ownedApi(`/api/providers/${encodeURIComponent(id)}/install`, { method: 'POST', body: {} });
+  } catch (err) {
+    if (err.status !== 409) {
+      state.installJobs[id] = { failed: true, message: err.message || `Could not start the ${installLabel(id)} install.`, log: '' };
+      paintInstallStatus(id);
+      return;
+    }
+  }
+  pollInlineInstall(id);
+}
+
+function pollInlineInstall(id) {
+  window.setTimeout(async () => {
+    let job;
+    try {
+      job = normalizeInstallJob(await ownedApi(`/api/providers/${encodeURIComponent(id)}/install`));
+    } catch (err) {
+      state.installJobs[id] = { failed: true, message: err.message || 'Install status lost.', log: '' };
+      paintInstallStatus(id);
+      return;
+    }
+    if (job.running) {
+      pollInlineInstall(id);
+      return;
+    }
+    const hasExit = job.exit_code !== null && job.exit_code !== undefined;
+    const ok = hasExit ? Number(job.exit_code) === 0 : job.installed === true;
+    if (ok && job.installed !== false) {
+      delete state.installJobs[id];
+      showToast(`${installLabel(id)} installed${job.version ? ` (v${job.version})` : ''}`, 'success');
+    } else {
+      state.installJobs[id] = {
+        failed: true,
+        message: ok ? `Finished, but ${installLabel(id)} was not detected` : `Install failed${hasExit ? ` (exit ${job.exit_code})` : ''}`,
+        log: job.log || '',
+      };
+    }
+    delete state.providerModels[id];
+    await refreshOwned();
+    renderProvidersSettings({ force: true });
+    paintInstallStatus(id);
+    if (ok && state.providersOpen) loadProviderModels(id);
+  }, 800);
+}
+
+function bindSwarmEvents() {
+  const open = $('#swarm-open-btn');
+  if (open) {
+    open.addEventListener('click', () => {
+      const room = currentRoom();
+      const pid =
+        (room && room.project) ||
+        state.swarmProject ||
+        (projectList()[0] && projectList()[0].id) ||
+        'default';
+      openSwarm(pid);
+    });
+  }
+  const back = $('#swarm-back-btn');
+  if (back) back.addEventListener('click', () => closeSwarm());
+  const configureMaster = $('#master-configure-btn');
+  if (configureMaster) {
+    configureMaster.addEventListener('click', (event) =>
+      openSpawnDialog(state.swarmProject, event.currentTarget, { role: 'master' })
+    );
+  }
+  const masterForm = $('#master-form');
+  if (masterForm) masterForm.addEventListener('submit', handleMasterSend);
+  const masterInput = $('#master-input');
+  if (masterInput) {
+    masterInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        handleMasterSend();
+      }
+    });
+  }
+  const historyDialog = $('#history-dialog');
+  if (historyDialog) {
+    $('#history-close').addEventListener('click', closeHistoryDialog);
+    historyDialog.addEventListener('click', (event) => {
+      if (event.target === historyDialog) closeHistoryDialog();
+    });
+    historyDialog.addEventListener('close', () => {
+      if (state.historyTimer) window.clearInterval(state.historyTimer);
+      state.historyTimer = null;
+      state.historyHandle = null;
+      if (state.historyOpener && document.contains(state.historyOpener)) state.historyOpener.focus();
+      state.historyOpener = null;
+    });
+  }
+  const spawnOpen = $('#swarm-spawn-btn');
+  if (spawnOpen) spawnOpen.addEventListener('click', (event) => openSpawnDialog(state.swarmProject, event.currentTarget));
+  const manageProviders = $('#swarm-manage-providers-btn');
+  if (manageProviders) {
+    manageProviders.addEventListener('click', () => openProvidersView({ returnTo: 'swarm' }));
+  }
+  const refresh = $('#swarm-refresh-btn');
+  if (refresh) {
+    refresh.addEventListener('click', async () => {
+      await refreshOwned();
+      if (state.swarmOpen) showToast('Swarm refreshed', 'success');
+    });
+  }
+
+  const spawnDialog = $('#spawn-dialog');
+  if (spawnDialog) {
+    $('#spawn-close').addEventListener('click', closeSpawnDialog);
+    $('#spawn-cancel').addEventListener('click', closeSpawnDialog);
+    $('#spawn-form').addEventListener('submit', handleSpawnSubmit);
+    for (const id of ['#spawn-room', '#spawn-provider', '#spawn-model']) {
+      const node = $(id);
+      if (!node) continue;
+      node.addEventListener('change', () => {
+        if (id === '#spawn-provider') populateSpawnModels();
+        else updateSpawnAvailability();
+      });
+    }
+    const customModel = $('#spawn-model-custom');
+    if (customModel) customModel.addEventListener('input', updateSpawnAvailability);
+    const handleInput = $('#spawn-handle');
+    if (handleInput) {
+      handleInput.addEventListener('input', () => {
+        const error = $('#spawn-error');
+        if (error) {
+          error.hidden = true;
+          error.textContent = '';
+        }
+      });
+    }
+    spawnDialog.addEventListener('cancel', (event) => {
+      if (state.spawningOwned) event.preventDefault();
+    });
+    spawnDialog.addEventListener('click', (event) => {
+      if (event.target === spawnDialog && !state.spawningOwned) closeSpawnDialog();
+    });
+    spawnDialog.addEventListener('close', () => {
+      state.spawnProject = '';
+      if (state.spawnOpener && document.contains(state.spawnOpener)) state.spawnOpener.focus();
+      state.spawnOpener = null;
+    });
+  }
+
+  const promptDialog = $('#prompt-dialog');
+  if (promptDialog) {
+    $('#prompt-close').addEventListener('click', closePromptDialog);
+    $('#prompt-cancel').addEventListener('click', closePromptDialog);
+    $('#prompt-form').addEventListener('submit', handlePromptSubmit);
+    const input = $('#prompt-text');
+    if (input) {
+      input.addEventListener('input', () => {
+        const error = $('#prompt-error');
+        if (error) {
+          error.hidden = true;
+          error.textContent = '';
+        }
+      });
+    }
+    promptDialog.addEventListener('cancel', (event) => {
+      if (state.promptingOwned) event.preventDefault();
+    });
+    promptDialog.addEventListener('click', (event) => {
+      if (event.target === promptDialog && !state.promptingOwned) closePromptDialog();
+    });
+    promptDialog.addEventListener('close', () => {
+      state.promptHandle = '';
+      if (state.promptOpener && document.contains(state.promptOpener)) state.promptOpener.focus();
+      state.promptOpener = null;
+    });
+  }
+
+  const retireDialog = $('#owned-retire-dialog');
+  if (retireDialog) {
+    $('#owned-retire-close').addEventListener('click', closeRetireOwnedDialog);
+    $('#owned-retire-cancel').addEventListener('click', closeRetireOwnedDialog);
+    $('#owned-retire-confirm').addEventListener('click', confirmRetireOwned);
+    retireDialog.addEventListener('cancel', (event) => {
+      if (state.retiringOwned) event.preventDefault();
+    });
+    retireDialog.addEventListener('click', (event) => {
+      if (event.target === retireDialog && !state.retiringOwned) closeRetireOwnedDialog();
+    });
+    retireDialog.addEventListener('close', () => {
+      state.retireOwnedHandle = '';
+      if (state.retireOwnedOpener && document.contains(state.retireOwnedOpener)) state.retireOwnedOpener.focus();
+      state.retireOwnedOpener = null;
+    });
+  }
+
+  const providersBack = $('#providers-back-btn');
+  if (providersBack) providersBack.addEventListener('click', () => closeProvidersView());
+
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (!state.providersOpen) return;
+      if (event.target && event.target.closest && event.target.closest('.model-picker')) return;
+      closeAllModelPickers();
+    },
+    true
+  );
+
+  const providerList = $('#provider-settings-list');
+  if (providerList) {
+    providerList.addEventListener('click', (event) => {
+      const toggle = event.target.closest && event.target.closest('.provider-toggle');
+      if (toggle) {
+        const on = toggle.getAttribute('aria-checked') !== 'true';
+        toggle.setAttribute('aria-checked', on ? 'true' : 'false');
+        toggle.title = on ? 'Disable provider' : 'Enable provider';
+        const title = toggle.querySelector('.effect-toggle-title');
+        if (title) title.textContent = on ? 'Enabled' : 'Disabled';
+        const row = toggle.closest('.provider-row');
+        if (row) {
+          row.classList.toggle('is-disabled', !on);
+          ensureProviderLimit(row.dataset.provider).enabled = on;
+        }
+        markProvidersDirty(0);
+        return;
+      }
+      const installBtn = event.target.closest && event.target.closest('.provider-install-btn');
+      if (installBtn) {
+        startInlineInstall(installBtn.dataset.installProvider || 'opencode');
+        return;
+      }
+      const pickerToggle = event.target.closest && event.target.closest('.model-picker-toggle');
+      if (pickerToggle) {
+        toggleModelPicker(pickerToggle.closest('.model-picker'));
+        return;
+      }
+      const optionBtn = event.target.closest && event.target.closest('[data-model-option]');
+      if (optionBtn) {
+        const picker = optionBtn.closest('.model-picker');
+        if (picker) toggleModelOption(picker.dataset.provider, optionBtn.dataset.modelOption);
+        return;
+      }
+      const chipRemove = event.target.closest && event.target.closest('[data-model-remove]');
+      if (chipRemove) {
+        const picker = chipRemove.closest('.model-picker');
+        if (picker) removeModelChip(picker.dataset.provider, chipRemove.dataset.modelRemove);
+        return;
+      }
+      const customAdd = event.target.closest && event.target.closest('.model-custom-add');
+      if (customAdd) {
+        const picker = customAdd.closest('.model-picker');
+        if (picker) addCustomModel(picker.dataset.provider);
+        return;
+      }
+      const credBtn = event.target.closest && event.target.closest('[data-cred-action]');
+      if (credBtn) handleCredentialAction(credBtn);
+    });
+    providerList.addEventListener('input', (event) => {
+      const modelInput = event.target.closest && event.target.closest('.model-custom-input');
+      if (modelInput) {
+        const picker = modelInput.closest('.model-picker');
+        if (picker) {
+          const note = picker.querySelector('.model-picker-note');
+          if (note) {
+            note.hidden = true;
+            note.textContent = '';
+          }
+        }
+        return;
+      }
+      const cred = event.target.closest && event.target.closest('.provider-cred');
+      if (cred) {
+        const errorEl = cred.querySelector('.provider-cred-error');
+        if (errorEl) {
+          errorEl.hidden = true;
+          errorEl.textContent = '';
+        }
+        return;
+      }
+      markProvidersDirty();
+    });
+    providerList.addEventListener('keydown', (event) => {
+      const customInput = event.target.closest && event.target.closest('.model-custom-input');
+      if (customInput) {
+        const picker = customInput.closest('.model-picker');
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (picker) addCustomModel(picker.dataset.provider);
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeAllModelPickers();
+          if (picker) {
+            const toggle = picker.querySelector('.model-picker-toggle');
+            if (toggle) toggle.focus();
+          }
+        }
+        return;
+      }
+      if (event.key === 'Escape') {
+        const picker = document.querySelector('.model-picker.is-open');
+        if (!picker) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeAllModelPickers();
+        const toggle = picker.querySelector('.model-picker-toggle');
+        if (toggle) toggle.focus();
+        return;
+      }
+      if (event.key !== 'Enter') return;
+      const input = event.target.closest && event.target.closest('[data-cred-input]');
+      if (!input) return;
+      event.preventDefault();
+      const cred = input.closest('.provider-cred');
+      const save = cred && cred.querySelector('[data-cred-action="save"]');
+      if (cred && save) handleCredentialSave(cred, save);
+    });
+  }
+
+  const tokensInput = $('#limits-tokens-per-hour');
+  if (tokensInput) {
+    tokensInput.addEventListener('input', () => {
+      markProvidersDirty();
+      tokensInput.classList.remove('is-invalid');
+      tokensInput.removeAttribute('aria-invalid');
+      const tokensError = $('#limits-tokens-error');
+      if (tokensError) {
+        tokensError.hidden = true;
+        tokensError.textContent = '';
+      }
+      showLimitsError('');
+    });
+    tokensInput.addEventListener('blur', () => {
+      if (String(tokensInput.value || '').trim() || state.limits) validateTokensField({ format: true });
+    });
+    tokensInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      validateTokensField({ format: true });
+    });
+  }
+  const projectInput = $('#limits-per-project');
+  if (projectInput) {
+    projectInput.addEventListener('input', () => {
+      markProvidersDirty();
+      projectInput.classList.remove('is-invalid');
+      showLimitsError('');
+    });
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (document.querySelector('dialog[open]')) return;
+    const openPicker = document.querySelector('.model-picker.is-open');
+    if (openPicker) {
+      event.preventDefault();
+      closeAllModelPickers();
+      const toggle = openPicker.querySelector('.model-picker-toggle');
+      if (toggle) toggle.focus();
+      return;
+    }
+    if (state.providersOpen) {
+      const menu = $('#room-menu');
+      if (menu && !menu.hidden) return;
+      closeProvidersView();
+      return;
+    }
+    if (!state.swarmOpen) return;
+    const menu = $('#room-menu');
+    if (menu && !menu.hidden) return;
+    closeSwarm();
+  });
+}
+
 // --------------------------------------------------------------------------- events
 
 function bindEvents() {
@@ -4784,6 +7821,13 @@ function bindEvents() {
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   $('#settings-close').addEventListener('click', closeSettingsDialog);
   $('#settings-done').addEventListener('click', closeSettingsDialog);
+  const settingsOpenProviders = $('#settings-open-providers-btn');
+  if (settingsOpenProviders) {
+    settingsOpenProviders.addEventListener('click', () => {
+      closeSettingsDialog();
+      openProvidersView();
+    });
+  }
   $('#shutdown-btn').addEventListener('click', shutdownBoard);
   settingsDialog.addEventListener('click', (event) => {
     if (event.target === settingsDialog) closeSettingsDialog();
@@ -4794,20 +7838,6 @@ function bindEvents() {
     }
     state.settingsOpener = null;
   });
-
-  // topbar
-  $('#refresh-btn').addEventListener('click', async () => {
-    const ok = await refreshState({ silent: false });
-    if (ok) showToast('Board refreshed', 'success');
-  });
-  $('#copy-invite-btn').addEventListener('click', () => copyAgentPromptForRoom());
-  $('#connect-btn').addEventListener('click', (event) =>
-    openConnectDialog({
-      room: state.selectedRoom,
-      tab: 'agent',
-      opener: event.currentTarget,
-    })
-  );
 
   // onboarding
   $('#onboard-form').addEventListener('submit', (event) => {
@@ -4826,14 +7856,12 @@ function bindEvents() {
     updateOnboardPreview();
   });
   $('#onboard-copy-btn').addEventListener('click', () => copyAgentPromptForRoom());
-  $('#onboard-open-connect-btn').addEventListener('click', (event) => {
-    const room = $('#onboard-room').value.trim() || 'proj-alpha';
-    openConnectDialog({ room, tab: 'agent', opener: event.currentTarget });
-  });
-  $('#connect-btn-side').addEventListener('click', (event) => {
-    const opener = window.innerWidth <= 1020 ? $('#connect-btn') : event.currentTarget;
-    openConnectDialog({ room: state.selectedRoom, tab: 'agent', opener });
-  });
+  const providerManageSide = $('#provider-manage-btn-side');
+  if (providerManageSide) {
+    providerManageSide.addEventListener('click', () => {
+      openProvidersView({ returnTo: state.swarmOpen ? 'swarm' : 'room' });
+    });
+  }
 
   // room dialog
   $('#project-form').addEventListener('submit', handleProjectSubmit);
@@ -5033,7 +8061,7 @@ function bindEvents() {
   });
   connectDialog.addEventListener('close', () => {
     if (state.connectOpener && document.contains(state.connectOpener)) state.connectOpener.focus();
-    else $('#connect-btn').focus();
+    else $('#rail-connect-btn').focus();
     state.connectOpener = null;
   });
   $('#connect-author').addEventListener('input', updateConnectPrompt);
@@ -5215,6 +8243,44 @@ function bindEvents() {
     if (state.brandOpen) {
       state.brandOpen = false;
       applyBrandView();
+      if (state.data) render();
+    }
+    if (readHashProviders()) {
+      if (!state.providersOpen) {
+        state.providersReturn = state.swarmOpen ? 'swarm' : 'room';
+        state.providersOpen = true;
+        state.swarmOpen = false;
+        state.swarmSig = '';
+        applySwarmView();
+        applyProvidersView();
+        if (state.data) render();
+        loadProvidersSettings();
+      }
+      return;
+    }
+    if (state.providersOpen) {
+      state.providersOpen = false;
+      state.providersReturn = null;
+      closeAllModelPickers();
+      applyProvidersView();
+      if (state.data) render();
+    }
+    const swarmProject = readHashSwarm();
+    if (swarmProject) {
+      if (!state.swarmOpen || state.swarmProject !== swarmProject) {
+        state.swarmOpen = true;
+        state.swarmProject = swarmProject;
+        state.swarmSig = '';
+        applySwarmView();
+        if (state.data) render();
+        refreshOwned();
+      }
+      return;
+    }
+    if (state.swarmOpen) {
+      state.swarmOpen = false;
+      state.swarmSig = '';
+      applySwarmView();
       if (state.data) render();
     }
     const room = readHashRoom();
@@ -5615,11 +8681,25 @@ function init() {
     applyBrandView();
     document.title = 'agent-board · all your agents, one command deck';
   }
+  const initialProviders = readHashProviders();
+  if (initialProviders && !state.brandOpen) {
+    state.providersOpen = true;
+    state.providersReturn = 'room';
+    applyProvidersView();
+  }
+  const initialSwarm = readHashSwarm();
+  if (initialSwarm && !state.brandOpen && !state.providersOpen) {
+    state.swarmOpen = true;
+    state.swarmProject = initialSwarm;
+    applySwarmView();
+  }
   initCustomSelects();
   initCodeFx();
   bindEvents();
   bindBrandEvents();
+  bindSwarmEvents();
   updateOnboardPreview();
+  if (state.providersOpen) loadProvidersSettings();
   refreshState({ silent: false });
   window.setInterval(() => {
     if (!document.hidden) refreshState({ silent: true });

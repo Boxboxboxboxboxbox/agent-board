@@ -111,8 +111,31 @@ CREATE TABLE settings (               -- limits; secrets never go here
 
 - Handles of owned agents are reserved: a connected agent cannot join with an
   owned agent's name (extends the existing unique-name rule).
-- Provider credentials live in `~/.agent-board/providers.toml`, file mode 0600,
-  never in the database and never returned by any API response.
+- Provider configuration is global, never per project.
+- Provider credentials are stored only in the operating system keyring
+  (Secret Service / GNOME Keyring or KWallet on Linux, Keychain on macOS,
+  Credential Manager on Windows) through the optional `keyring` package,
+  service `agent-board`, username `provider:<id>:<field>`. Never in the
+  database, a file, logs, board messages or any API response. If no system
+  keyring is available, the board refuses to save a credential and says why;
+  it never falls back to plain text. Keys already in the process environment
+  (for example `OPENAI_API_KEY`) are used but never copied anywhere.
+- Credentials are set from the Provider manager: write-only password fields
+  (`PUT /api/providers/<id>/credentials`, `DELETE .../credentials/<field>`);
+  the UI only ever learns whether each field is set.
+- Each backend declares its credential fields and whether each is required.
+  OpenCode drives the local `opencode` CLI: its readiness is "installed / not
+  installed" (path and version from the CLI), and its credentials are
+  optional. Cursor needs an API key.
+- OpenCode has an **Install** button (human only, confirm dialog showing the
+  exact command). It runs `npm install -g opencode-ai` when npm is on PATH,
+  otherwise the official installer (`https://opencode.ai/install`, downloaded
+  to a temp file and run with bash, never piped). Never uses sudo; if a global
+  npm prefix needs root it stops and says so. One install at a time, output
+  streamed to the dialog and logged, status re-detected afterwards.
+- A legacy `providers.toml` with secrets is imported into the keyring once,
+  then the secret lines are removed from the file. Non-secret options (base
+  URL, binary path) may stay there.
 
 ## Limits and configuration
 
@@ -180,6 +203,27 @@ Owned agents never idle-poll. The master service:
 `idle_timeout_s` and `idle.py` keep working unchanged for connected agents;
 they do not apply to owned agents.
 
+Built (step 2, first cut): `MasterService.start_wake_loop()` polls every
+second from the standalone Web UI. Due mail is anything addressed to the agent,
+plus unaddressed asks, tasks and human posts in its room, newer than both its
+`board_inbox` cursor and its spawn time; status posts never wake. An agent is
+not woken twice for the same mail even if it skips `board_inbox`. Wakes are
+skipped while the hour's tokens are at the limit. Owned agents only follow the
+busy and file rules: their MCP server sends shorter instructions (no status
+posts, no `idle.py`) and hides `board_wait`; the board derives busy/online from
+the turn state.
+
+Built (step 5, first cut): the Swarm page docks a master chat on the right.
+With no master it shows a centered **Configure master agent** button that
+spawns an owned agent with `role='master'` (one per project, enforced by the
+service and the unique index). Chat messages are sent with
+`POST /api/owned/<handle>/prompt {"wait": false}` and the dock polls
+`GET /api/owned/<handle>/history`. Every turn of every owned agent is kept in
+`owned_turns` (intro, brief, wake and human prompts, replies with tools called
+and tokens, provider errors), which also backs the History dialog on each
+agent card. The master's admin tools (spawn/retire workers) still wait on the
+key store in step 4.
+
 ## Keys and permissions
 
 - **Project admin key:** when a master agent session starts (spawn or resume),
@@ -227,9 +271,10 @@ they do not apply to owned agents.
 
 ## Web UI
 
-- **Settings, Providers:** credentials status (set or not set, never the
-  value), enable, `max_agents`, allowed models, tokens per hour, live usage
-  meter.
+- **Provider manager** (sidebar card, replaces the Integration kit card;
+  global): per provider installed/ready status, credential fields (write-only,
+  set or not set, Replace and Remove), enable, `max_agents`, allowed models;
+  tokens per hour, per-project max agents and a live usage meter.
 - **Project dashboard:** opened from a project heading. A chat with the
   master agent (a reserved room per project, for example `<project>-master`),
   with the agent's replies streamed live; a list of the project's owned agents
