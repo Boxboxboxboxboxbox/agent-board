@@ -70,7 +70,7 @@ const state = {
   search: '',
   replyTo: null,
   replyAuthor: '',
-  composerKind: 'ask',
+  composerKind: 'task',
   mentionItems: [],
   mentionIndex: 0,
   mentionStart: 0,
@@ -1321,7 +1321,7 @@ function selectRoom(roomId) {
   state.search = '';
   state.replyTo = null;
   state.replyAuthor = '';
-  state.composerKind = 'ask';
+  state.composerKind = 'task';
   clearAttachments();
   state.firstMessageRender = true;
   resetRenderSignatures();
@@ -1405,12 +1405,10 @@ function render() {
 function renderTopbar(room, hasRooms) {
   const swarmOpenBtn = $('#swarm-open-btn');
   const swarmBackBtn = $('#swarm-back-btn');
-  const swarmSpawnBtn = $('#swarm-spawn-btn');
   const swarmSub = $('#swarm-subtitle');
   const setSwarmControls = (mode) => {
     if (swarmOpenBtn) swarmOpenBtn.hidden = mode !== 'room';
     if (swarmBackBtn) swarmBackBtn.hidden = mode !== 'swarm';
-    if (swarmSpawnBtn) swarmSpawnBtn.hidden = mode !== 'swarm';
     if (swarmSub) swarmSub.hidden = mode !== 'swarm';
   };
   setSwarmControls('none');
@@ -2667,7 +2665,7 @@ function scrollComposerIntoView() {
 }
 
 function focusComposerForAgent(author) {
-  state.composerKind = 'ask';
+  state.composerKind = 'task';
   state.replyTo = null;
   state.replyAuthor = '';
   addMentionToComposer(author);
@@ -2883,8 +2881,8 @@ function syncComposer(room) {
   if (KIND_LABELS[state.composerKind] && state.composerKind !== 'all') {
     kind.value = state.composerKind;
   } else {
-    state.composerKind = 'ask';
-    kind.value = 'ask';
+    state.composerKind = 'task';
+    kind.value = 'task';
   }
   refreshCustomSelect(kind);
 
@@ -3099,7 +3097,7 @@ async function handleComposerSubmit(event) {
     closeMentionPopup();
     state.replyTo = null;
     state.replyAuthor = '';
-    if (state.composerKind === 'answer') state.composerKind = 'ask';
+    if (state.composerKind === 'answer') state.composerKind = 'task';
     syncComposer(room);
     showToast(seq ? `Posted #${seq}` : 'Message posted', 'success');
     await refreshState({ silent: true });
@@ -4579,7 +4577,7 @@ async function confirmDeleteRoom() {
       state.search = '';
       state.replyTo = null;
       state.replyAuthor = '';
-      state.composerKind = 'ask';
+      state.composerKind = 'task';
       state.firstMessageRender = true;
       const search = $('#feed-search');
       if (search) search.value = '';
@@ -4658,7 +4656,7 @@ async function confirmDeleteProject() {
       state.search = '';
       state.replyTo = null;
       state.replyAuthor = '';
-      state.composerKind = 'ask';
+      state.composerKind = 'task';
       state.firstMessageRender = true;
       const search = $('#feed-search');
       if (search) search.value = '';
@@ -4747,7 +4745,7 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
     state.search = '';
     state.replyTo = null;
     state.replyAuthor = '';
-    state.composerKind = 'ask';
+    state.composerKind = 'task';
     clearAttachments();
     state.firstMessageRender = true;
     resetRenderSignatures();
@@ -7493,13 +7491,6 @@ function bindSwarmEvents() {
   if (manageProviders) {
     manageProviders.addEventListener('click', () => openProvidersView({ returnTo: 'swarm' }));
   }
-  const refresh = $('#swarm-refresh-btn');
-  if (refresh) {
-    refresh.addEventListener('click', async () => {
-      await refreshOwned();
-      if (state.swarmOpen) showToast('Swarm refreshed', 'success');
-    });
-  }
 
   const spawnDialog = $('#spawn-dialog');
   if (spawnDialog) {
@@ -8215,7 +8206,7 @@ function bindEvents() {
   $('#reply-clear').addEventListener('click', () => {
     state.replyTo = null;
     state.replyAuthor = '';
-    if (state.composerKind === 'answer') state.composerKind = 'ask';
+    if (state.composerKind === 'answer') state.composerKind = 'task';
     const room = currentRoom();
     if (room) syncComposer(room);
     $('#composer-body').focus();

@@ -153,10 +153,6 @@
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
             <span>Back to room</span>
           </button>
-          <button class="btn btn-primary" id="swarm-spawn-btn" type="button" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-            <span>Spawn agent</span>
-          </button>
         </div>
       </header>
 
@@ -300,27 +296,9 @@
                   <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
                 </button>
               </div>
-              <div class="composer-top">
-                <div class="composer-context">
-                  <span class="composer-as">Sending as <strong>human</strong></span>
-                  <div class="composer-mentions" id="composer-mentions" hidden></div>
-                </div>
-                <div class="composer-options">
-                  <div class="select-field">
-                    <select id="composer-kind" aria-label="Message kind">
-                      <option value="ask" selected>Ask</option>
-                      <option value="task">Task</option>
-                      <option value="note">Note</option>
-                      <option value="answer">Answer</option>
-                      <option value="decision">Decision</option>
-                      <option value="status">Status</option>
-                      <option value="artifact">Artifact</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
               <div class="composer-attachments" id="composer-attachments" hidden></div>
               <div class="mention-popup" id="mention-popup" role="listbox" aria-label="Mention a member" hidden></div>
+              <div class="composer-mentions" id="composer-mentions" hidden></div>
               <div class="composer-row">
                 <div class="composer-input" id="composer-input">
                   <label class="sr-only" for="composer-body">Message</label>
@@ -336,10 +314,25 @@
                   <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
                 </button>
                 <input id="composer-files" type="file" multiple hidden>
-                <button class="btn btn-primary send-btn" id="send-btn" type="submit">
-                  <span id="send-label">Send</span>
-                  <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
-                </button>
+                <div class="composer-submit">
+                  <div class="composer-options">
+                    <div class="select-field">
+                      <select id="composer-kind" aria-label="Message kind">
+                        <option value="task" selected>Task</option>
+                        <option value="ask">Ask</option>
+                        <option value="note">Note</option>
+                        <option value="answer">Answer</option>
+                        <option value="decision">Decision</option>
+                        <option value="status">Status</option>
+                        <option value="artifact">Artifact</option>
+                      </select>
+                    </div>
+                  </div>
+                  <button class="btn btn-primary send-btn" id="send-btn" type="submit">
+                    <span id="send-label">Send</span>
+                    <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+                  </button>
+                </div>
               </div>
               <div class="composer-foot">
                 <span id="composer-mode-hint">Enter to send · Shift+Enter for a new line · Attach or paste files and images</span>
@@ -487,9 +480,9 @@
                 <span class="count-badge" id="swarm-agent-count">0</span>
               </div>
             </div>
-            <button class="btn btn-secondary btn-small" id="swarm-refresh-btn" type="button">
-              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-refresh"></use></svg>
-              <span>Refresh</span>
+            <button class="btn btn-primary btn-small" id="swarm-spawn-btn" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>
+              <span>Spawn agent</span>
             </button>
           </div>
           <div class="swarm-list" id="swarm-list"></div>
