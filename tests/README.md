@@ -124,6 +124,14 @@ check in test 11; all behavioural assertions go through the tools.
 13. The compact text rendering stays parseable: `posted [N] ...`, the
     `[seq] HH:MM author kind: body` lines, and `next_since: N` all agree with the
     structured payload.
+14. A corrupt database file is moved aside as `board.db.corrupt-*`, a fresh board
+    is created, and initialize plus tool results report the recovery.
+15. An unopenable database path gives a clear tool error and the server stays up.
+16. A killed server process releases its author name without `takeover`; a live
+    session's author name is still refused.
+17. The Web UI rejects a foreign `Host` header (DNS rebinding) for reads and room
+    deletion.
+18. Uploaded HTML files are served with a sandboxing Content-Security-Policy.
 
 ## Interpretations worth knowing
 

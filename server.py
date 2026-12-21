@@ -62,6 +62,9 @@ LOG_PATH = HOME / "server.log"
 _SEND_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
+_STORAGE_ERROR: str | None = None
+_RECOVERY_NOTE: str | None = None
+_WIN_KERNEL32 = None
 
 CLAIMS_TABLE = """
 CREATE TABLE IF NOT EXISTS claims (
@@ -293,6 +296,8 @@ def log(message: str) -> None:
 # --------------------------------------------------------------------------- storage
 
 def _connect() -> sqlite3.Connection:
+    if _STORAGE_ERROR:
+        raise BoardError(_STORAGE_ERROR)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(DB_PATH), timeout=5.0, isolation_level=None)
     con.row_factory = sqlite3.Row
@@ -301,7 +306,7 @@ def _connect() -> sqlite3.Connection:
     return con
 
 
-def init_db() -> None:
+def _init_db_once() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = _connect()
     try:
@@ -347,6 +352,107 @@ def _is_busy(exc: Exception) -> bool:
     return "locked" in text or "busy" in text
 
 
+def _is_corrupt_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError) and _is_busy(exc):
+        return False
+    if type(exc) is sqlite3.DatabaseError:
+        return True
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("not a database", "malformed", "corrupt", "encrypted")
+    )
+
+
+def _quarantine_corrupt_db() -> str | None:
+    """Move a corrupt database (and its WAL sidecars) aside; never delete data."""
+    if not DB_PATH.exists() or not DB_PATH.is_file():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = DB_PATH.with_name(f"{DB_PATH.name}.corrupt-{stamp}")
+    counter = 1
+    while backup.exists():
+        backup = DB_PATH.with_name(f"{DB_PATH.name}.corrupt-{stamp}-{counter}")
+        counter += 1
+    try:
+        os.replace(DB_PATH, backup)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(DB_PATH) + suffix)
+            if sidecar.exists():
+                try:
+                    os.replace(sidecar, Path(str(backup) + suffix))
+                except OSError:
+                    pass
+    except OSError:
+        return None
+    return str(backup)
+
+
+def init_db() -> None:
+    """Open the board database; recover a corrupt file and stay alive on errors."""
+    global _STORAGE_ERROR, _RECOVERY_NOTE
+    _STORAGE_ERROR = None
+    if DB_PATH.exists() and DB_PATH.is_dir():
+        _STORAGE_ERROR = f"board database at {DB_PATH} cannot be opened: it is a directory"
+        log(_STORAGE_ERROR)
+        return
+    for attempt in range(2):
+        try:
+            _init_db_once()
+            return
+        except sqlite3.OperationalError as exc:
+            if _is_busy(exc):
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                _STORAGE_ERROR = (
+                    f"board database at {DB_PATH} is locked by another process: {exc}"
+                )
+                log(_STORAGE_ERROR)
+                return
+            if attempt == 0 and _is_corrupt_error(exc):
+                backup = _quarantine_corrupt_db()
+                if backup is not None:
+                    _RECOVERY_NOTE = (
+                        f"board database at {DB_PATH} was corrupt ({exc}); "
+                        f"moved to {backup} and started a fresh board"
+                    )
+                    log(_RECOVERY_NOTE)
+                    continue
+                _STORAGE_ERROR = (
+                    f"board database at {DB_PATH} is corrupt ({exc}) and could not be moved "
+                    "aside; fix or move the file and restart the server"
+                )
+            else:
+                _STORAGE_ERROR = f"board database at {DB_PATH} cannot be opened: {exc}"
+            log(_STORAGE_ERROR)
+            return
+        except sqlite3.DatabaseError as exc:
+            if attempt == 0:
+                backup = _quarantine_corrupt_db()
+                if backup is not None:
+                    _RECOVERY_NOTE = (
+                        f"board database at {DB_PATH} was corrupt ({exc}); "
+                        f"moved to {backup} and started a fresh board"
+                    )
+                    log(_RECOVERY_NOTE)
+                    continue
+                _STORAGE_ERROR = (
+                    f"board database at {DB_PATH} is corrupt ({exc}) and could not be moved "
+                    "aside; fix or move the file and restart the server"
+                )
+            else:
+                _STORAGE_ERROR = (
+                    f"board database at {DB_PATH} is still corrupt after recovery: {exc}"
+                )
+            log(_STORAGE_ERROR)
+            return
+        except OSError as exc:
+            _STORAGE_ERROR = f"board database at {DB_PATH} cannot be opened: {exc}"
+            log(_STORAGE_ERROR)
+            return
+
+
 def _write(work):
     """Run work(con) in one BEGIN IMMEDIATE transaction, retrying on contention.
 
@@ -378,8 +484,24 @@ def _write(work):
                     except sqlite3.Error:
                         pass
                 if not _is_busy(exc):
-                    raise
+                    if _is_corrupt_error(exc):
+                        raise BoardError(
+                            f"board database at {DB_PATH} is corrupt ({exc}); "
+                            "move it aside and restart the server to start a fresh board"
+                        ) from None
+                    raise BoardError(
+                        f"board database at {DB_PATH} could not be written: {exc}"
+                    ) from None
                 time.sleep(min(0.01 * (attempt + 1), 0.25))
+            except sqlite3.DatabaseError as exc:
+                if con is not None:
+                    try:
+                        con.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise BoardError(
+                    f"board database at {DB_PATH} is unreadable or corrupt: {exc}"
+                ) from None
             finally:
                 if con is not None:
                     con.close()
@@ -389,15 +511,32 @@ def _write(work):
 def _read(work):
     """Run a read in its own connection; never takes a write transaction."""
     for attempt in range(8):
-        con = _connect()
+        con = None
         try:
+            con = _connect()
             return work(con)
         except sqlite3.OperationalError as exc:
-            if not _is_busy(exc) or attempt == 7:
-                raise
+            if not _is_busy(exc):
+                if _is_corrupt_error(exc):
+                    raise BoardError(
+                        f"board database at {DB_PATH} is corrupt ({exc}); "
+                        "move it aside and restart the server to start a fresh board"
+                    ) from None
+                raise BoardError(
+                    f"board database at {DB_PATH} could not be read: {exc}"
+                ) from None
+            if attempt == 7:
+                raise BoardError(
+                    f"the board database stayed locked ({exc}); another writer is stuck"
+                ) from None
             time.sleep(0.01 * (attempt + 1))
+        except sqlite3.DatabaseError as exc:
+            raise BoardError(
+                f"board database at {DB_PATH} is unreadable or corrupt: {exc}"
+            ) from None
         finally:
-            con.close()
+            if con is not None:
+                con.close()
     return None
 
 
@@ -809,6 +948,50 @@ def _session_cutoff() -> str:
     return _now_iso(-SESSION_LEASE_S)
 
 
+def _windows_process_running(pid: int) -> bool | None:
+    """True if pid is alive, False if it is gone, None if Windows will not say."""
+    global _WIN_KERNEL32
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return None
+    if _WIN_KERNEL32 is None:
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.GetExitCodeProcess.argtypes = (
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            )
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            _WIN_KERNEL32 = kernel32
+        except Exception:
+            return None
+    try:
+        # PROCESS_QUERY_LIMITED_INFORMATION; works across users for exit status.
+        handle = _WIN_KERNEL32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 5:  # ERROR_ACCESS_DENIED: the process exists
+                return True
+            if error in (87, 1168):  # ERROR_INVALID_PARAMETER / ERROR_NOT_FOUND
+                return False
+            return None
+        try:
+            code = wintypes.DWORD()
+            if not _WIN_KERNEL32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            _WIN_KERNEL32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 def _dead_process_session(session: str | None) -> bool:
     """MCP and idle sessions embed the process pid so a killed process frees at once."""
     if not session or not (session.startswith("mcp-") or session.startswith("idle-")):
@@ -817,8 +1000,10 @@ def _dead_process_session(session: str | None) -> bool:
     if len(parts) < 3 or not parts[1].isdigit():
         return False
     pid = int(parts[1])
-    if pid == os.getpid() or os.name == "nt":
+    if pid <= 0 or pid == os.getpid():
         return False
+    if os.name == "nt":
+        return _windows_process_running(pid) is False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -3213,6 +3398,8 @@ def _run_tool_call(message: dict) -> None:
     started = time.monotonic()
     try:
         text, structured = call_tool(name, args)
+        if _RECOVERY_NOTE:
+            text = f"{text}\nNOTE: {_RECOVERY_NOTE}"
         result = {"content": [{"type": "text", "text": text}], "isError": False}
         if structured is not None:
             result["structuredContent"] = structured
@@ -3236,13 +3423,19 @@ def handle(message: dict) -> None:
     if method == "initialize":
         requested = (message.get("params") or {}).get("protocolVersion")
         version = requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
+        instructions = OWNED_INSTRUCTIONS if _is_owned_process() else INSTRUCTIONS
+        if _RECOVERY_NOTE:
+            instructions += (
+                "\n\nRECOVERY NOTICE: " + _RECOVERY_NOTE
+                + ". The old file is kept as a backup; tell the human."
+            )
         respond(
             mid,
             {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "agent-board", "version": VERSION},
-                "instructions": OWNED_INSTRUCTIONS if _is_owned_process() else INSTRUCTIONS,
+                "instructions": instructions,
             },
         )
         return

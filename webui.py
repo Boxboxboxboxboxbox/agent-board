@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import json
 import mimetypes
 import os
@@ -350,6 +351,40 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "JSON body must be an object")
         return data
 
+    def _check_host(self):
+        raw = self.headers.get("Host")
+        if not raw or not raw.strip():
+            raise ApiError(HTTPStatus.FORBIDDEN, "missing Host header")
+        host = raw.strip().lower()
+        if not re.fullmatch(r"[a-z0-9.\-:\[\]]+", host):
+            raise ApiError(HTTPStatus.FORBIDDEN, f"invalid Host header {raw!r}")
+        if host.startswith("["):
+            end = host.find("]")
+            hostname = host[1:end] if end != -1 else host
+        else:
+            hostname = host.rsplit(":", 1)[0] if ":" in host else host
+        hostname = hostname.rstrip(".")
+        bound = str(self.server.server_address[0] or "").strip("[]").lower()
+        allowed = {"localhost", "127.0.0.1", "::1"}
+        if bound and bound not in ("0.0.0.0", "::"):
+            allowed.add(bound)
+        configured = (os.environ.get("AGENT_BOARD_HOST") or "").strip().strip("[]").lower()
+        if configured and configured not in ("0.0.0.0", "::"):
+            allowed.add(configured)
+        if hostname in allowed:
+            return
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            address = None
+        if address is not None and (address.is_loopback or bound in ("0.0.0.0", "::")):
+            return
+        port = self.server.server_address[1]
+        raise ApiError(
+            HTTPStatus.FORBIDDEN,
+            f"Host {raw!r} is not this board; open the local UI at {board_url(port=port)}",
+        )
+
     def _check_origin(self):
         origin = self.headers.get("Origin")
         if not origin:
@@ -371,6 +406,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.NOT_FOUND, "file not found")
                 return
             content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name) or "file"
             self._send_bytes(
                 HTTPStatus.OK,
                 body,
@@ -378,7 +414,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 {
                     "Cache-Control": "public, max-age=3600",
                     "X-Frame-Options": "DENY",
-                    "Content-Disposition": f'inline; filename="{name}"',
+                    "Content-Disposition": f'inline; filename="{safe_name}"',
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
                 },
             )
             return
@@ -431,6 +468,7 @@ class BoardHandler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str):
         try:
+            self._check_host()
             parsed = urlparse(self.path)
             path = parsed.path or "/"
             if path.startswith("/api/"):

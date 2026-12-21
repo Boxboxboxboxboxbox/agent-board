@@ -18,8 +18,10 @@ Run with:
 """
 
 import collections
+import http.client
 import json
 import os
+import socket
 import sqlite3
 import sys
 import threading
@@ -123,6 +125,60 @@ class BoardTest(unittest.TestCase):
         self.post(client, "liveness", "still here", room=probe_room)
         page, _ = self.read_page(client, since=0, limit=10, room=probe_room)
         self.assertEqual(len(page), 1, "server stopped working after the previous call")
+
+    # -- web UI helpers --------------------------------------------------
+
+    def _http(self, port, method, path, body=None, headers=None):
+        hdrs = {"Host": "127.0.0.1:%d" % port}
+        hdrs.update(headers or {})
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=body, headers=hdrs)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, raw, dict(response.getheaders())
+        finally:
+            conn.close()
+
+    def webui_client(self):
+        """Start an isolated server process with its background Web UI enabled."""
+        if not H.isolated:
+            self.skipTest("web UI tests need an isolated test database")
+        argv = list(H.argv)
+        scripts = [
+            str(arg) for arg in argv if str(arg).replace("\\", "/").endswith("server.py")
+        ]
+        if not scripts:
+            self.skipTest("web UI test needs the Python server.py entrypoint")
+        if not os.path.isfile(os.path.join(os.path.dirname(scripts[0]), "webui.py")):
+            self.skipTest("webui.py is not next to server.py")
+        argv = [arg for arg in argv if arg != "--no-web"]
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        env = dict(H.env_override)
+        env.update({"AGENT_BOARD_PORT": str(port), "AGENT_BOARD_WEB": "1"})
+        client = bt.McpClient(argv, env=env, startup_timeout=25.0)
+        try:
+            client.initialize()
+        except Exception:
+            client.close()
+            raise
+        self.addCleanup(client.close)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                status, _, _ = self._http(port, "GET", "/api/health")
+                if status == 200:
+                    return client, port
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.fail("the web UI did not start on port %d" % port)
 
     # -- 1 ---------------------------------------------------------------
 
@@ -830,6 +886,150 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(rendered[0]["author"], bt.author_of(page[0]))
             self.assertEqual(rendered[0]["body"], bt.body_of(page[0]))
             self.assertEqual(bt.parse_text_next_since(result.text), bt.next_since(result))
+
+    # -- 14 --------------------------------------------------------------
+
+    def test_14_corrupt_database_is_moved_aside_and_board_recovers(self):
+        base = os.path.join(H.tmpdir, "corrupt-" + uuid.uuid4().hex[:8])
+        os.makedirs(base, exist_ok=True)
+        corrupt_path = os.path.join(base, "board.db")
+        original = b"this is not a sqlite database\n" * 32
+        with open(corrupt_path, "wb") as handle:
+            handle.write(original)
+
+        client = H.start(extra_env={"AGENT_BOARD_DB": corrupt_path})
+        joined = self.ok(
+            client.tool("board_join", {"room": self.room, "author": "recovered"}, timeout=20.0),
+            "board_join after corrupt-database recovery",
+        )
+        self.assertEqual(joined.room_id(), self.room)
+        seq = self.post(client, "recovered", "fresh board works").seq()
+        page, _ = self.read_page(client, since=0, limit=10)
+        self.assertEqual([bt.seq_of(m) for m in page], [seq])
+
+        files = os.listdir(base)
+        backups = [name for name in files if name.startswith("board.db.corrupt-")]
+        self.assertEqual(
+            len(backups), 1,
+            "the corrupt database was not kept as board.db.corrupt-*: %r" % (files,),
+        )
+        with open(os.path.join(base, backups[0]), "rb") as handle:
+            self.assertEqual(handle.read(), original, "the corrupt database backup was changed")
+        instructions = str(client.server_info.get("instructions") or "").lower()
+        self.assertIn(
+            "corrupt", instructions, "initialize did not mention the database recovery"
+        )
+        self.assertIn(
+            "corrupt", joined.text.lower(), "the tool result did not mention the database recovery"
+        )
+
+    # -- 15 --------------------------------------------------------------
+
+    def test_15_unopenable_database_reports_clear_error_and_keeps_server_up(self):
+        base = os.path.join(H.tmpdir, "unopenable-" + uuid.uuid4().hex[:8])
+        os.makedirs(base, exist_ok=True)
+        as_directory = os.path.join(base, "board.db")
+        os.makedirs(as_directory)
+        client = H.start(extra_env={"AGENT_BOARD_DB": as_directory})
+        result = client.tool(
+            "board_join", {"room": self.room, "author": "blocked"}, timeout=20.0
+        )
+        self.assertTrue(result.failed, "an unopenable database accepted a join")
+        text = result.error_text().lower()
+        self.assertIn(
+            "board database", text,
+            "the failure does not name the board database: %r" % result.error_text(),
+        )
+        self.assertIn(
+            "cannot be opened", text,
+            "the failure does not say the database cannot be opened: %r" % result.error_text(),
+        )
+        self.assertTrue(client.alive, "the server exited on an unopenable database")
+        self.assertIn(
+            "board_join", client.list_tools(),
+            "the server stopped answering after the unopenable-database failure",
+        )
+
+    # -- 16 --------------------------------------------------------------
+
+    def test_16_dead_process_session_releases_author_name(self):
+        first = self.client()
+        self.join(first, "reconnect")
+        self.post(first, "reconnect", "before kill")
+        first.kill()
+        self.assertFalse(first.alive, "the server process survived kill()")
+
+        restarted = self.client()
+        joined = restarted.tool(
+            "board_join", {"room": self.room, "author": "reconnect"}, timeout=20.0
+        )
+        self.assertFalse(
+            joined.failed,
+            "a killed MCP process kept the author name held: %s" % joined.error_text(),
+        )
+        self.post(restarted, "reconnect", "after kill")
+
+        other = self.client()
+        refused = other.tool(
+            "board_join", {"room": self.room, "author": "reconnect"}, timeout=20.0
+        )
+        self.assertTrue(
+            refused.failed, "a live session no longer owns its author name"
+        )
+        self.assertIn("in use", refused.error_text())
+
+    # -- 17 --------------------------------------------------------------
+
+    def test_17_webui_rejects_foreign_host_header(self):
+        client, port = self.webui_client()
+        status, raw, _ = self._http(port, "GET", "/api/health")
+        self.assertEqual(status, 200, "the local Web UI refused its own Host: %r" % raw[:200])
+
+        status, raw, _ = self._http(
+            port, "GET", "/api/state",
+            headers={"Host": "evil.example", "Origin": "http://evil.example"},
+        )
+        self.assertEqual(
+            status, 403,
+            "the Web UI accepted a foreign Host header (DNS rebinding): %r" % raw[:200],
+        )
+
+        self.join(client, "webguard")
+        status, raw, _ = self._http(
+            port, "DELETE", "/api/rooms/%s" % self.room,
+            headers={"Host": "evil.example", "Origin": "http://evil.example"},
+        )
+        self.assertEqual(
+            status, 403,
+            "a foreign Host deleted a room: %r" % raw[:200],
+        )
+        roster = self.ok(
+            client.tool("board_roster", {"room": self.room}, timeout=20.0),
+            "board_roster after rejected foreign delete",
+        )
+        self.assertIn(self.room, roster.text)
+
+    # -- 18 --------------------------------------------------------------
+
+    def test_18_webui_uploads_are_sandboxed(self):
+        client, port = self.webui_client()
+        self.join(client, "uploader")
+        status, raw, _ = self._http(
+            port, "POST", "/api/rooms/%s/upload?name=probe.html" % self.room,
+            body=b"<script>alert(document.domain)</script>",
+            headers={"Content-Type": "text/html"},
+        )
+        self.assertEqual(status, 201, "upload failed: %r" % raw[:200])
+        url = json.loads(raw.decode("utf-8"))["data"]["url"]
+        status, raw, headers = self._http(port, "GET", url)
+        self.assertEqual(status, 200, "uploaded file was not served: %r" % raw[:200])
+        lowered = {key.lower(): value for key, value in headers.items()}
+        csp = lowered.get("content-security-policy", "").lower()
+        self.assertIn(
+            "sandbox", csp,
+            "uploaded HTML is served as active same-origin content: %r" % (headers,),
+        )
+        self.assertIn("default-src 'none'", csp)
 
 
 if __name__ == "__main__":
