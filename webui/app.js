@@ -1896,14 +1896,53 @@ function renderStatusCard(msg) {
   );
 }
 
+function linkTokens(text) {
+  const tokens = [];
+  const pattern = /https?:\/\/[^\s<>"']+/gi;
+  let match;
+  while ((match = pattern.exec(text))) {
+    let raw = match[0];
+    let end = match.index + raw.length;
+    while (/[.,;:!?]/.test(raw.slice(-1))) {
+      raw = raw.slice(0, -1);
+      end -= 1;
+    }
+    while (raw.endsWith(')') && (raw.match(/\(/g) || []).length < (raw.match(/\)/g) || []).length) {
+      raw = raw.slice(0, -1);
+      end -= 1;
+    }
+    while (raw.endsWith(']') && (raw.match(/\[/g) || []).length < (raw.match(/\]/g) || []).length) {
+      raw = raw.slice(0, -1);
+      end -= 1;
+    }
+    if (raw) tokens.push({ type: 'url', start: match.index, end, url: raw });
+  }
+  return tokens;
+}
+
 function renderMessageBody(body) {
   const text = String(body || '');
-  const tokens = mentionTokens(text, mentionNames(currentRoom()));
+  const urls = linkTokens(text);
+  const mentions = mentionTokens(text, mentionNames(currentRoom()))
+    .filter((token) => !urls.some((url) => token.start < url.end && token.end > url.start))
+    .map((token) => ({ ...token, type: 'mention' }));
+  const tokens = [...urls, ...mentions].sort((a, b) => a.start - b.start);
   const node = el('p', { class: 'message-body' });
   let cursor = 0;
   for (const token of tokens) {
+    if (token.start < cursor) continue;
     if (token.start > cursor) node.appendChild(document.createTextNode(text.slice(cursor, token.start)));
-    node.appendChild(el('span', { class: 'message-mention' }, text.slice(token.start, token.end)));
+    if (token.type === 'url') {
+      node.appendChild(
+        el(
+          'a',
+          { class: 'message-link', href: token.url, target: '_blank', rel: 'noopener noreferrer', title: token.url },
+          text.slice(token.start, token.end)
+        )
+      );
+    } else {
+      node.appendChild(el('span', { class: 'message-mention' }, text.slice(token.start, token.end)));
+    }
     cursor = token.end;
   }
   if (cursor < text.length) node.appendChild(document.createTextNode(text.slice(cursor)));

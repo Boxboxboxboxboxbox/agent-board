@@ -2622,6 +2622,18 @@ body.is-middle-scrolling {
   color: var(--text);
 }
 
+.message-link {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.message-link:hover {
+  color: var(--accent-strong);
+}
+
 .message-mention {
   padding: 1px 6px;
   font-weight: 600;
