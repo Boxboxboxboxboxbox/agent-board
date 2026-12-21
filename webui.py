@@ -657,8 +657,15 @@ class BoardHandler(BaseHTTPRequestHandler):
                 agent = service.agent_view(service._get_agent(parts[2]))
             except master.MasterServiceError as exc:
                 raise ApiError(getattr(exc, "status", 400), str(exc)) from None
-            live = service.live_tools(agent["handle"]) if hasattr(service, "live_tools") else []
-            self._send_json(HTTPStatus.OK, {"ok": True, "turns": turns, "agent": agent, "live_tools": live})
+            live_tools = service.live_tools(agent["handle"]) if hasattr(service, "live_tools") else []
+            if hasattr(service, "live_state"):
+                live = service.live_state(agent["handle"])
+            else:
+                live = {"thinking": "", "exec": None, "tools": live_tools, "started_at": None}
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "turns": turns, "agent": agent, "live_tools": live_tools, "live": live},
+            )
             return
 
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "owned":

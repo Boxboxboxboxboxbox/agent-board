@@ -31,9 +31,11 @@ PYTHON = os.environ.get("AGENT_BOARD_PYTHON") or sys.executable
 class Client:
     """A tiny stdio MCP client: one outstanding request at a time."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, env_extra: dict | None = None):
         env = dict(os.environ)
         env["AGENT_BOARD_HOME"] = str(home)
+        if env_extra:
+            env.update(env_extra)
         self.proc = subprocess.Popen(
             [PYTHON, str(SERVER)],
             stdin=subprocess.PIPE,
@@ -395,6 +397,97 @@ def test_tasks(home: Path) -> None:
     finally:
         client.close()
     print(f"     task [{seq}] claimed by codex, refused to cursor, released (also by human), closed by an answer")
+
+
+def test_delete_message_permissions(home: Path) -> None:
+    """Human and the project's master agent delete any message/task; other authors and other projects are refused."""
+    room = "delete-room"
+    other_room = "other-delete-room"
+    agents = Client(home)
+    human = Client(home)
+    master = Client(home, env_extra={"AGENT_BOARD_HANDLE": "master-agent"})
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    con = _connect(home)
+    try:
+        con.execute(
+            "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+            "state, spawned_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("master-agent", "default", room, "master", "fake", "fake-model", "idle", "human", now),
+        )
+        con.execute(
+            "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+            "state, spawned_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("worker-1", "default", room, "worker", "fake", "fake-model", "idle", "human", now),
+        )
+        con.commit()
+    finally:
+        con.close()
+    worker = Client(home, env_extra={"AGENT_BOARD_HANDLE": "worker-1"})
+    try:
+        agents.tool("board_join", room=room, author="alice", purpose="delete permissions")
+        human.tool("board_join", room=room, author="human")
+        master.tool("board_join", room=room, author="master-agent")
+        worker.tool("board_join", room=room, author="worker-1")
+        agents.tool("board_join", room=other_room, author="zed", purpose="other project", project="other")
+
+        alice_note = _structured(agents, "board_post", room=room, author="alice", kind="note", body="alice note")
+        bob_task = _structured(agents, "board_post", room=room, author="bob", kind="task", body="bob task")
+        human_note = _structured(human, "board_post", room=room, author="human", kind="note", body="human note")
+        alice_note_2 = _structured(agents, "board_post", room=room, author="alice", kind="note", body="alice note 2")
+        bob_task_2 = _structured(agents, "board_post", room=room, author="bob", kind="task", body="bob task 2")
+        other_note = _structured(agents, "board_post", room=other_room, author="zed", kind="note", body="other project note")
+
+        # An ordinary agent cannot delete anything, even their own message.
+        failed, text = agents.tool_error("board_delete_message", room=room, seq=alice_note["seq"], author="alice")
+        assert failed and "master agent" in text, text
+        # A non-master owned handle is refused too.
+        failed, text = worker.tool_error("board_delete_message", room=room, seq=alice_note["seq"], author="worker-1")
+        assert failed and "master agent" in text, text
+
+        # The human can delete any message or task, including other authors' posts.
+        human_deleted = _structured(human, "board_delete_message", room=room, seq=alice_note["seq"], author="human")
+        assert human_deleted["seq"] == alice_note["seq"], human_deleted
+        human_deleted_task = _structured(human, "board_delete_message", room=room, seq=bob_task["seq"], author="human")
+        assert human_deleted_task["kind"] == "task", human_deleted_task
+
+        # The master agent can delete any message or task in its own project, including human and agent posts.
+        master_deleted = _structured(master, "board_delete_message", room=room, seq=alice_note_2["seq"], author="master-agent")
+        assert master_deleted["seq"] == alice_note_2["seq"], master_deleted
+        master_deleted_task = _structured(master, "board_delete_message", room=room, seq=bob_task_2["seq"], author="master-agent")
+        assert master_deleted_task["kind"] == "task", master_deleted_task
+        master_deleted_human = _structured(master, "board_delete_message", room=room, seq=human_note["seq"], author="master-agent")
+        assert master_deleted_human["seq"] == human_note["seq"], master_deleted_human
+
+        # A master agent cannot delete outside its project.
+        failed, text = master.tool_error("board_delete_message", room=other_room, seq=other_note["seq"], author="master-agent")
+        assert failed and "master agent" in text, text
+        still_there = _structured(agents, "board_read", room=other_room, seq=other_note["seq"])
+        assert [m["seq"] for m in still_there["messages"]] == [other_note["seq"]], still_there
+
+        # Deleted messages and tasks are gone.
+        left = _structured(agents, "board_read", room=room, limit=100)
+        assert left["messages"] == [], left
+        tasks = _structured(agents, "board_tasks", room=room)
+        assert tasks["total"] == 0, tasks
+
+        # A retired master loses the right; the active master still has it.
+        con = _connect(home)
+        try:
+            con.execute("UPDATE owned_agents SET state = 'retired' WHERE handle = 'master-agent'")
+            con.commit()
+        finally:
+            con.close()
+        later = _structured(agents, "board_post", room=room, author="alice", kind="note", body="after retirement")
+        failed, text = master.tool_error("board_delete_message", room=room, seq=later["seq"], author="master-agent")
+        assert failed and "master agent" in text, text
+        deleted = _structured(human, "board_delete_message", room=room, seq=later["seq"], author="human")
+        assert deleted["seq"] == later["seq"], deleted
+    finally:
+        worker.close()
+        master.close()
+        human.close()
+        agents.close()
+    print("     human and project master delete any message/task; ordinary agents, non-masters, other projects and retired masters refused")
 
 
 def test_two_process_roundtrip(home: Path) -> None:
@@ -1203,6 +1296,7 @@ def main() -> int:
         test_wait,
         test_asks,
         test_tasks,
+        test_delete_message_permissions,
         test_two_process_roundtrip,
         test_limits_and_full,
         test_clock_and_legacy_refs,

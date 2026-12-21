@@ -684,6 +684,12 @@ def cmd_post(args, conn):
             (" to:%s" % to) if to else "",
         )
     )
+    if author != "human" and not (os.environ.get("AGENT_BOARD_HANDLE") or "").strip():
+        print(
+            "Reminder: before you finish, check board_inbox and run "
+            "client/idle.py %s --as %s so you stay online for new mail."
+            % (room, author)
+        )
     return 0
 
 

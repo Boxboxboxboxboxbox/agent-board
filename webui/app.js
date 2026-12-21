@@ -78,6 +78,7 @@ const state = {
   mentionKey: '',
   sending: false,
   polling: false,
+  markingRead: false,
   loadToken: 0,
   offline: false,
   shutDown: false,
@@ -120,6 +121,7 @@ const state = {
   connectOpener: null,
   roomOpener: null,
   roomMenu: null,
+  messageMenu: null,
   collapsedProjects: new Set(),
   projectSelectsSig: '',
   projectOpener: null,
@@ -1402,6 +1404,7 @@ function render() {
   renderClaims(room);
   syncComposer(room);
   syncConnectAuthor(room);
+  maybeAutoMarkRoomRead(room);
 }
 
 function renderTopbar(room, hasRooms) {
@@ -1522,27 +1525,37 @@ function setFilter(kind) {
   if (room) renderMessages(room);
 }
 
-async function markRoomRead() {
-  const room = currentRoom();
-  if (!room) return;
-  const button = $('#mark-read-btn');
-  if (button) button.disabled = true;
+async function autoMarkRoomRead(room) {
+  if (!room || !room.id) return false;
+  state.markingRead = true;
+  let marked = false;
   try {
     for (let i = 0; i < 20; i += 1) {
       const result = await api(`/api/rooms/${encodeURIComponent(room.id)}/inbox`, {
         method: 'POST',
         body: { author: HUMAN, session: HUMAN_SESSION, limit: 200 },
       });
+      marked = true;
       const more = Boolean(result && result.data && result.data.more);
       if (!more) break;
     }
-    showToast('All messages marked read', 'success');
-    await refreshState({ silent: true });
   } catch (err) {
-    showToast(err.message || 'Could not mark messages read.', 'error');
+    marked = false;
   } finally {
-    if (button) button.disabled = false;
+    state.markingRead = false;
   }
+  return marked;
+}
+
+function maybeAutoMarkRoomRead(room) {
+  if (!room || !room.id || state.markingRead || document.hidden) return;
+  if (state.brandOpen || state.swarmOpen || state.providersOpen) return;
+  const cursor = Number(room.human_cursor || 0);
+  const unread = Number(room.unread || 0);
+  if (unread <= 0 && Number(room.last_seq || 0) <= cursor) return;
+  autoMarkRoomRead(room).then((marked) => {
+    if (marked) refreshState({ silent: true });
+  });
 }
 
 function filteredMessages(room) {
@@ -1576,6 +1589,54 @@ function messageDigest(messages) {
     parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}:${msg.claimed_by || ''}:${msg.claimed_at || ''}`);
   }
   return parts.join('|');
+}
+
+function updateJumpBottomButton(scroller) {
+  const button = $('#jump-bottom-btn');
+  if (!button || !scroller) return;
+  const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  button.hidden = gap <= 220;
+}
+
+function scrollFeedToBottom() {
+  const scroller = $('#message-scroll');
+  if (!scroller) return;
+  if (typeof scroller.scrollTo === 'function') {
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
+  } else {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+  updateJumpBottomButton(scroller);
+}
+
+function enableMiddleMouseScroll(container) {
+  if (!container || container.dataset.middleScrollBound === '1') return;
+  container.dataset.middleScrollBound = '1';
+  let drag = null;
+  container.addEventListener('mousedown', (event) => {
+    if (event.button !== 1) return;
+    if (event.target.closest && event.target.closest('button, a, input, textarea, select, summary, [contenteditable="true"]')) return;
+    event.preventDefault();
+    drag = { startY: event.clientY, startTop: container.scrollTop };
+    container.classList.add('is-middle-scrolling');
+    document.body.classList.add('is-middle-scrolling');
+  });
+  window.addEventListener('mousemove', (event) => {
+    if (!drag) return;
+    event.preventDefault();
+    container.scrollTop = drag.startTop - (event.clientY - drag.startY) * 1.5;
+  });
+  const stop = () => {
+    if (!drag) return;
+    drag = null;
+    container.classList.remove('is-middle-scrolling');
+    document.body.classList.remove('is-middle-scrolling');
+  };
+  window.addEventListener('mouseup', () => stop());
+  window.addEventListener('blur', stop);
+  container.addEventListener('auxclick', (event) => {
+    if (event.button === 1) event.preventDefault();
+  });
 }
 
 function renderMessages(room) {
@@ -1612,9 +1673,6 @@ function renderMessages(room) {
     unreadCountEl.textContent = `${unreadTotal} unread`;
     unreadCountEl.title = unreadTotal ? `${unreadTotal} unread message${unreadTotal === 1 ? '' : 's'} from agents` : '';
   }
-  const markReadBtn = $('#mark-read-btn');
-  if (markReadBtn) markReadBtn.hidden = unreadTotal === 0;
-
   const scroller = $('#message-scroll');
   const list = $('#message-list');
   const previousTop = scroller.scrollTop;
@@ -1705,6 +1763,7 @@ function renderMessages(room) {
     } else {
       scroller.scrollTop = previousTop;
     }
+    updateJumpBottomButton(scroller);
   });
 }
 
@@ -1917,12 +1976,25 @@ async function releaseTaskClaim(task, button) {
 function renderMessageCard(msg, position, total, isRecent, isUnread = false, isUnresolved = false, taskOpen = null) {
   if (msg.kind === 'status') return renderStatusCard(msg);
   const isHuman = msg.author === HUMAN;
+  const isUnclaimedTask = msg.kind === 'task' && taskOpen !== false && !msg.claimed_by;
   const card = el('article', {
-    class: `message-card kind-${msg.kind}${isHuman ? ' is-human' : ''}${isRecent ? ' is-recent' : ''}${isUnread ? ' is-unread' : ''}${isUnresolved ? ' is-unresolved' : ''}${msg.pinned ? ' is-pinned' : ''}`,
+    class: `message-card kind-${msg.kind}${isHuman ? ' is-human' : ''}${isRecent ? ' is-recent' : ''}${isUnread ? ' is-unread' : ''}${isUnresolved ? ' is-unresolved' : ''}${isUnclaimedTask ? ' is-unclaimed' : ''}${msg.pinned ? ' is-pinned' : ''}`,
     dataset: { seq: String(msg.seq) },
     tabindex: '-1',
     'aria-posinset': String(position),
     'aria-setsize': String(total),
+    oncontextmenu: (event) => {
+      event.preventDefault();
+      openMessageMenu(msg, event.clientX, event.clientY, card);
+    },
+    onkeydown: (event) => {
+      if (event.target !== card) return;
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+        event.preventDefault();
+        const rect = card.getBoundingClientRect();
+        openMessageMenu(msg, rect.left + 16, rect.top + 16, card);
+      }
+    },
   });
 
   const avatar = el(
@@ -1937,75 +2009,33 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
       'button',
       {
         type: 'button',
-        class: 'msg-btn',
-        'aria-label': `Copy message #${msg.seq}`,
-        title: 'Copy message',
-        onclick: () => copyText(msg.body || '', 'Message copied'),
+        class: 'msg-btn msg-menu-btn',
+        'aria-label': `Message actions for #${msg.seq}`,
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false',
+        title: 'Message actions',
+        onclick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const existing = state.messageMenu;
+          if (existing && existing.msg && existing.msg.seq === msg.seq && !$('#message-menu').hidden) {
+            closeMessageMenu({ restoreFocus: true });
+            return;
+          }
+          const rect = event.currentTarget.getBoundingClientRect();
+          openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect });
+        },
+        onkeydown: (event) => {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            const rect = event.currentTarget.getBoundingClientRect();
+            openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect });
+          }
+        },
       },
-      icon('copy'),
-      el('span', {}, 'Copy')
+      el('span', { class: 'msg-menu-dots', 'aria-hidden': 'true' }, '...')
     )
   );
-  actions.appendChild(
-    el(
-      'button',
-      {
-        type: 'button',
-        class: `msg-btn msg-pin-btn${msg.pinned ? ' is-pinned' : ''}`,
-        'aria-label': msg.pinned ? `Unpin message #${msg.seq}` : `Pin message #${msg.seq}`,
-        'aria-pressed': msg.pinned ? 'true' : 'false',
-        title: msg.pinned ? 'Unpin message' : 'Pin message',
-        onclick: () => togglePin(msg),
-      },
-      icon('pin'),
-      el('span', {}, msg.pinned ? 'Unpin' : 'Pin')
-    )
-  );
-  if (!isHuman) {
-    actions.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'msg-btn',
-          'aria-label': `Reply to ${msg.author}`,
-          title: `Reply to ${msg.author}`,
-          onclick: () => replyToMessage(msg),
-        },
-        icon('reply'),
-        el('span', {}, 'Reply')
-      )
-    );
-  } else {
-    actions.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'msg-btn',
-          'aria-label': `Edit message #${msg.seq}`,
-          title: 'Edit message',
-          onclick: () => openEditMessageDialog(msg),
-        },
-        icon('edit'),
-        el('span', {}, 'Edit')
-      )
-    );
-    actions.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'msg-btn is-danger',
-          'aria-label': `Delete message #${msg.seq}`,
-          title: 'Delete message',
-          onclick: () => openDeleteMessageDialog(msg),
-        },
-        icon('trash'),
-        el('span', {}, 'Delete')
-      )
-    );
-  }
 
   const head = el(
     'div',
@@ -2583,7 +2613,7 @@ function renderTasks(room) {
     list.appendChild(
       el(
         'div',
-        { class: `ask-item task-item${claimedBy ? ' is-claimed' : ''}`, dataset: { seq: String(task.seq) } },
+        { class: `ask-item task-item${claimedBy ? ' is-claimed' : ' is-unclaimed'}`, dataset: { seq: String(task.seq) } },
         el(
           'div',
           { class: 'ask-head' },
@@ -3995,14 +4025,14 @@ async function handleEditMessageSubmit(event) {
 }
 
 function openDeleteMessageDialog(msg) {
-  if (!msg || msg.author !== HUMAN) return;
+  if (!msg) return;
   const dialog = $('#delete-message-dialog');
   const room = currentRoom();
   state.deleteMessageSeq = msg.seq;
   state.deleteMessageRoom = (room && room.id) || msg.room || '';
   state.deleteMessageOpener = document.activeElement;
   state.deletingMessage = false;
-  $('#delete-message-name').textContent = `message #${msg.seq}`;
+  $('#delete-message-name').textContent = msg.author === HUMAN ? `message #${msg.seq}` : `message #${msg.seq} from @${msg.author}`;
   const error = $('#delete-message-error');
   error.hidden = true;
   error.textContent = '';
@@ -4696,9 +4726,56 @@ async function handleProjectSubmit(event) {
   }
 }
 
+// --------------------------------------------------------------------------- message context menu
+
+function closeMessageMenu({ restoreFocus = false } = {}) {
+  const menu = $('#message-menu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  const info = state.messageMenu;
+  state.messageMenu = null;
+  if (info && info.opener && info.opener.setAttribute) {
+    info.opener.setAttribute('aria-expanded', 'false');
+  }
+  if (restoreFocus && info && info.opener && document.contains(info.opener)) {
+    info.opener.focus({ preventScroll: true });
+  }
+}
+
+function openMessageMenu(msg, x, y, opener = null, { alignRight = false, anchor = null } = {}) {
+  if (!msg) return;
+  closeMessageMenu();
+  closeRoomMenu();
+  closeAllCustomDropdowns();
+  const menu = $('#message-menu');
+  if (!menu) return;
+  const isHuman = msg.author === HUMAN;
+  state.messageMenu = { msg, opener: opener || null };
+  if (opener && opener.setAttribute) opener.setAttribute('aria-expanded', 'true');
+  $('#message-menu-title').textContent = `Message #${msg.seq} · ${isHuman ? 'you' : msg.author}`;
+  $('#message-menu-pin-label').textContent = msg.pinned ? 'Unpin' : 'Pin';
+  $('#message-menu-reply').hidden = isHuman;
+  $('#message-menu-edit').hidden = !isHuman;
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  let left = alignRight ? x - rect.width : x;
+  left = Math.max(pad, Math.min(left, window.innerWidth - rect.width - pad));
+  let top = y;
+  if (anchor && top + rect.height > window.innerHeight - pad) {
+    top = anchor.top - rect.height - 4;
+  }
+  top = Math.max(pad, Math.min(top, window.innerHeight - rect.height - pad));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+  const first = $$('.context-menu-item', menu).find((item) => !item.hidden);
+  if (first) first.focus({ preventScroll: true });
+}
+
 // --------------------------------------------------------------------------- room context menu + delete
 
 function openRoomMenu(roomId, x, y, opener) {
+  closeMessageMenu();
   const menu = $('#room-menu');
   state.roomMenu = { roomId, opener: opener || null };
   $('#room-menu-title').textContent = `#${roomId}`;
@@ -5821,20 +5898,45 @@ function chatTurnNode(turn, handle) {
   );
 }
 
-function liveToolsSig(store) {
-  return (store.liveTools || []).map((tool) => `${tool.label}|${tool.status}`).join(';');
+function directChild(container, className) {
+  for (const child of Array.from(container.children)) {
+    if (child.classList && child.classList.contains(className)) return child;
+  }
+  return null;
 }
 
-function renderChatLog(container, turns, handle, options = {}) {
-  if (!container) return;
-  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-  clear(container);
-  if (!turns.length && !options.thinking) {
-    container.appendChild(el('div', { class: 'chat-empty' }, options.emptyText || 'No turns yet.'));
-  }
-  for (const turn of turns) container.appendChild(chatTurnNode(turn, handle));
-  if (options.thinking) {
-    container.appendChild(
+function livePaneNode(kind, title, command, text) {
+  const header = el(
+    'div',
+    { class: 'chat-live-header' },
+    el('span', { class: 'barber-pole chat-pane-barber', 'aria-hidden': 'true' }),
+    el(
+      'div',
+      { class: 'chat-live-head-row' },
+      el('span', { class: 'chat-live-title' }, title),
+      command ? el('code', { class: 'chat-live-command', title: command }, command) : null
+    )
+  );
+  return el(
+    'section',
+    { class: `chat-live-pane chat-live-${kind}`, 'aria-live': 'polite' },
+    header,
+    text ? el('pre', { class: 'chat-pane-body' }, text) : null
+  );
+}
+
+function chatLiveNode(handle, options) {
+  const live = options.live && typeof options.live === 'object' ? options.live : {};
+  const thinkingText = typeof live.thinking === 'string' ? live.thinking : '';
+  const exec = live.exec && typeof live.exec === 'object' ? live.exec : null;
+  const tools = toolEvents(live.tools || options.liveTools);
+  const hasThinking = Boolean(thinkingText);
+  if (!hasThinking && !options.thinking && !exec && !tools.length) return null;
+  const nodes = [];
+  if (hasThinking) {
+    nodes.push(livePaneNode('thinking', 'Thinking', null, thinkingText));
+  } else if (options.thinking && !exec) {
+    nodes.push(
       el(
         'div',
         { class: 'chat-thinking', role: 'status' },
@@ -5842,15 +5944,112 @@ function renderChatLog(container, turns, handle, options = {}) {
         el('span', {}, `@${handle} is working…`)
       )
     );
-    const live = toolEvents(options.liveTools);
-    if (live.length) container.appendChild(toolListNode(live));
+  }
+  if (exec && (exec.command || exec.output)) {
+    nodes.push(
+      livePaneNode(
+        'exec',
+        'Executing',
+        exec.command ? String(exec.command) : '',
+        exec.output ? String(exec.output) : ''
+      )
+    );
+  }
+  if (tools.length) nodes.push(toolListNode(tools));
+  return el('div', { class: 'chat-live' }, ...nodes);
+}
+
+function liveStateSig(live) {
+  const value = live && typeof live === 'object' ? live : {};
+  return JSON.stringify({
+    thinking: typeof value.thinking === 'string' ? value.thinking : '',
+    exec: value.exec && typeof value.exec === 'object' ? value.exec : null,
+    tools: toolEvents(value.tools),
+  });
+}
+
+function liveToolsSig(store) {
+  return `${Boolean(store.pending)}:${liveStateSig(store.live)}`;
+}
+
+function chatTurnSig(turn, handle) {
+  return JSON.stringify([
+    turn.id,
+    turn.role,
+    turn.source || '',
+    turn.text || '',
+    turn.at || '',
+    turn.tokens || null,
+    toolEvents(turn.tools),
+  ]);
+}
+
+function renderChatLog(container, turns, handle, options = {}) {
+  if (!container) return;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  const emptyText = options.emptyText || 'No turns yet.';
+  const liveNode = chatLiveNode(handle, options);
+  const wanted = new Set(turns.map((turn) => String(turn.id)));
+  const existing = new Map();
+  for (const child of Array.from(container.children)) {
+    if (child.classList && child.classList.contains('chat-turn')) {
+      const id = child.dataset ? child.dataset.turn : '';
+      if (id && wanted.has(id)) existing.set(id, child);
+      else child.remove();
+    }
+  }
+  let empty = directChild(container, 'chat-empty');
+  if (!turns.length && !liveNode) {
+    const oldLive = directChild(container, 'chat-live');
+    if (oldLive) oldLive.remove();
+    if (!empty) {
+      empty = el('div', { class: 'chat-empty' }, emptyText);
+      container.appendChild(empty);
+    } else if (empty.textContent !== emptyText) {
+      empty.textContent = emptyText;
+    }
+  } else if (empty) {
+    empty.remove();
+  }
+  let prev = null;
+  for (const turn of turns) {
+    const id = String(turn.id);
+    const sig = chatTurnSig(turn, handle);
+    let node = existing.get(id);
+    if (!node || node.dataset.sig !== sig) {
+      const fresh = chatTurnNode(turn, handle);
+      fresh.dataset.sig = sig;
+      if (node) node.replaceWith(fresh);
+      else if (prev && prev.nextSibling) container.insertBefore(fresh, prev.nextSibling);
+      else container.appendChild(fresh);
+      node = fresh;
+    }
+    const target = prev ? prev.nextSibling : container.firstChild;
+    if (node !== target) container.insertBefore(node, target);
+    prev = node;
+  }
+  if (liveNode) {
+    let liveEl = directChild(container, 'chat-live');
+    const lsig = `${options.thinking ? 1 : 0}:${liveStateSig(options.live || {})}`;
+    if (!liveEl || liveEl.dataset.sig !== lsig) {
+      liveNode.dataset.sig = lsig;
+      if (liveEl) liveEl.replaceWith(liveNode);
+      else container.appendChild(liveNode);
+      liveEl = liveNode;
+    }
+    if (liveEl !== container.lastChild) container.appendChild(liveEl);
+    const pre = liveEl.querySelector('.chat-pane-body');
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  } else {
+    const oldLive = directChild(container, 'chat-live');
+    if (oldLive) oldLive.remove();
   }
   if (nearBottom || options.forceScroll) container.scrollTop = container.scrollHeight;
 }
 
 function chatStore(handle) {
   if (!state.chatTurns) state.chatTurns = {};
-  if (!state.chatTurns[handle]) state.chatTurns[handle] = { turns: [], lastId: 0, loaded: false, agent: null, pending: false, pendingAfter: 0 };
+  if (!state.chatTurns[handle]) state.chatTurns[handle] = { turns: [], lastId: 0, loaded: false, agent: null, pending: false, pendingAfter: 0, live: { thinking: '', exec: null, tools: [], started_at: null } };
   return state.chatTurns[handle];
 }
 
@@ -5878,7 +6077,12 @@ async function fetchTurns(handle) {
     if (turns.some((turn) => turn.role === 'assistant')) store.turns = dropRecoveredErrors(store.turns);
   }
   store.loaded = true;
-  store.liveTools = Array.isArray(data && data.live_tools) ? data.live_tools : [];
+  if (data && data.live && typeof data.live === 'object') {
+    store.live = data.live;
+  } else {
+    store.live = { thinking: '', exec: null, tools: Array.isArray(data && data.live_tools) ? data.live_tools : [], started_at: null };
+  }
+  store.liveTools = Array.isArray(store.live.tools) ? store.live.tools : [];
   if (data && data.agent) store.agent = data.agent;
   if (store.pending) {
     const state = store.agent && store.agent.state;
@@ -6001,6 +6205,7 @@ function renderMasterLog(options = {}) {
   log.dataset.sig = sig;
   renderChatLog(log, store.turns, master.handle, {
     thinking,
+    live: store.live,
     liveTools: store.liveTools,
     emptyText: store.loaded ? 'No messages yet. Your first message also tells the master agent who it is.' : 'Loading chat…',
     forceScroll: firstPaint || options.forceScroll,
@@ -6169,6 +6374,7 @@ async function pollHistory() {
     log.dataset.sig = sig;
     renderChatLog(log, store.turns, handle, {
       thinking,
+      live: store.live,
       liveTools: store.liveTools,
       emptyText: 'This agent has not run a turn yet.',
       forceScroll: firstPaint,
@@ -8227,6 +8433,11 @@ function bindEvents() {
   $('#sidebar-scrim').addEventListener('click', () => closeSidebar());
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+      if (!$('#message-menu').hidden) {
+        event.preventDefault();
+        closeMessageMenu({ restoreFocus: true });
+        return;
+      }
       if (!$('#room-menu').hidden) {
         event.preventDefault();
         closeRoomMenu({ restoreFocus: true });
@@ -8236,6 +8447,7 @@ function bindEvents() {
     }
   });
   window.addEventListener('resize', () => {
+    closeMessageMenu();
     closeRoomMenu();
     if (window.innerWidth > 1020) closeSidebar({ restoreFocus: false });
   });
@@ -8375,6 +8587,62 @@ function bindEvents() {
       fromDialog: true,
     });
   });
+
+  // message context menu
+  const messageMenu = $('#message-menu');
+  messageMenu.addEventListener('contextmenu', (event) => event.preventDefault());
+  messageMenu.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMessageMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      closeMessageMenu();
+      return;
+    }
+    const items = $$('.context-menu-item', messageMenu).filter((item) => !item.hidden);
+    if (!items.length) return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement);
+    let next = 0;
+    if (event.key === 'ArrowDown') next = index < 0 ? 0 : (index + 1) % items.length;
+    else if (event.key === 'ArrowUp') next = index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length;
+    else if (event.key === 'End') next = items.length - 1;
+    items[next].focus({ preventScroll: true });
+  });
+  const runMessageMenuAction = (action) => {
+    const msg = state.messageMenu && state.messageMenu.msg;
+    closeMessageMenu({ restoreFocus: true });
+    if (msg) action(msg);
+  };
+  $('#message-menu-copy').addEventListener('click', () => {
+    runMessageMenuAction((msg) => copyText(msg.body || '', 'Message copied'));
+  });
+  $('#message-menu-pin').addEventListener('click', () => {
+    runMessageMenuAction((msg) => togglePin(msg));
+  });
+  $('#message-menu-reply').addEventListener('click', () => {
+    runMessageMenuAction((msg) => replyToMessage(msg));
+  });
+  $('#message-menu-edit').addEventListener('click', () => {
+    runMessageMenuAction((msg) => openEditMessageDialog(msg));
+  });
+  $('#message-menu-delete').addEventListener('click', () => {
+    runMessageMenuAction((msg) => openDeleteMessageDialog(msg));
+  });
+  document.addEventListener('pointerdown', (event) => {
+    const menu = $('#message-menu');
+    if (!menu || menu.hidden) return;
+    if (menu.contains(event.target)) return;
+    const info = state.messageMenu;
+    if (info && info.opener && info.opener.contains && info.opener.contains(event.target)) return;
+    closeMessageMenu();
+  });
+  document.addEventListener('scroll', () => closeMessageMenu(), true);
+  window.addEventListener('blur', () => closeMessageMenu());
 
   // room context menu + delete dialog
   $('#room-menu').addEventListener('contextmenu', (event) => event.preventDefault());
@@ -8599,7 +8867,14 @@ function bindEvents() {
   });
 
   // feed search + filters
-  $('#mark-read-btn').addEventListener('click', markRoomRead);
+  const feedScroller = $('#message-scroll');
+  if (feedScroller) {
+    feedScroller.addEventListener('scroll', () => updateJumpBottomButton(feedScroller), { passive: true });
+    enableMiddleMouseScroll(feedScroller);
+  }
+  const jumpBottom = $('#jump-bottom-btn');
+  if (jumpBottom) jumpBottom.addEventListener('click', scrollFeedToBottom);
+  $$('.chat-log').forEach(enableMiddleMouseScroll);
   $('#feed-search').addEventListener('input', (event) => {
     const value = event.target.value;
     window.clearTimeout(state.searchTimer);

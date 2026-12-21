@@ -1177,6 +1177,50 @@ class MasterChatHistoryTest(MasterServiceTestCase):
         self.assertEqual((tools[2]["kind"], tools[2]["label"]), ("command", "$ ls"))
         self.assertEqual((tools[3]["kind"], tools[3]["label"]), ("edit", "edit a.py"))
 
+    def test_consume_run_streams_live_thinking_and_shell_output(self):
+        self.enable_fake()
+        service = self.make_service()
+        snapshots = {}
+
+        def messages():
+            yield StreamMessage(type="thinking", text="Let me ")
+            snapshots["thinking1"] = service.live_state("live-test")
+            yield StreamMessage(type="thinking", text="think")
+            snapshots["thinking2"] = service.live_state("live-test")
+            yield StreamMessage(
+                type="tool_call", name="Shell", call_id="c1", status="running", args={"command": "echo hi"}
+            )
+            snapshots["exec1"] = service.live_state("live-test")
+            yield StreamMessage(type="exec_output", text="hi\n")
+            snapshots["exec2"] = service.live_state("live-test")
+            yield StreamMessage(
+                type="tool_call",
+                name="Shell",
+                call_id="c1",
+                status="completed",
+                args={"command": "echo hi"},
+                result={"content": "hi\n"},
+            )
+            snapshots["done"] = service.live_state("live-test")
+
+        run = types.SimpleNamespace(
+            messages=messages,
+            wait=lambda: RunResult(status="finished"),
+            text=lambda: "done",
+            total_tokens=0,
+        )
+        result = service._consume_run(run, "live-test")
+        self.assertEqual(snapshots["thinking1"]["thinking"], "Let me ")
+        self.assertEqual(snapshots["thinking2"]["thinking"], "Let me think")
+        self.assertEqual(snapshots["exec1"]["thinking"], "")
+        self.assertEqual(snapshots["exec1"]["exec"]["command"], "echo hi")
+        self.assertEqual(snapshots["exec1"]["exec"]["status"], "running")
+        self.assertEqual(snapshots["exec2"]["exec"]["output"], "hi\n")
+        self.assertIsNone(snapshots["done"]["exec"])
+        self.assertEqual(result["tools"][0]["status"], "completed")
+        service._live_state.pop("live-test", None)
+        service._live_tools.pop("live-test", None)
+
     def test_async_prompt_and_history_endpoints(self):
         self.write_providers('[providers.fake]\nreplies = ["async reply"]\n')
         self.enable_fake()
@@ -1201,6 +1245,10 @@ class MasterChatHistoryTest(MasterServiceTestCase):
             self.assertEqual([t["role"] for t in turns], ["user", "user", "assistant"])
             self.assertEqual(turns[2]["text"], "async reply")
             self.assertEqual(data["agent"]["role"], "master")
+            self.assertIn("live", data)
+            self.assertEqual(data["live"]["thinking"], "")
+            self.assertIsNone(data["live"]["exec"])
+            self.assertIsInstance(data["live"]["tools"], list)
             status, data = self.http_request(
                 base, "GET", f"/api/owned/{handle}/history?after={turns[1]['id']}"
             )
@@ -1648,6 +1696,57 @@ class OwnedFixesTest(MasterServiceTestCase):
         # Without the env, missing author/room still fails as before.
         with self.assertRaises(board.BoardError):
             board.call_tool("board_join", {})
+
+    def test_board_post_reminds_unowned_agents_to_idle(self):
+        expected = (
+            "Reminder: before you finish, check board_inbox and run "
+            "client/idle.py room1 --as builder-1 so you stay online for new mail."
+        )
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": ""}):
+            text, payload = board.board_post(
+                {"room": "room1", "author": "builder-1", "kind": "note", "body": "hi"}
+            )
+            self.assertEqual(payload["author"], "builder-1")
+            self.assertIn(expected, text)
+            human_text, _ = board.board_post(
+                {"room": "room1", "author": "human", "kind": "note", "body": "hello"}
+            )
+            self.assertNotIn("Reminder:", human_text)
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "client" / "board.py"),
+                    "post",
+                    "room1",
+                    "--as",
+                    "cli-agent",
+                    "--kind",
+                    "note",
+                    "--body",
+                    "from cli",
+                ],
+                env={
+                    **os.environ,
+                    "AGENT_BOARD_HANDLE": "",
+                    "AGENT_BOARD_DB": str(board.DB_PATH),
+                    "AGENT_BOARD_HOME": str(self.home),
+                },
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn("posted [", cli.stdout)
+        self.assertIn(
+            "Reminder: before you finish, check board_inbox and run "
+            "client/idle.py room1 --as cli-agent so you stay online for new mail.",
+            cli.stdout,
+        )
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": "builder-1"}):
+            text, _ = board.board_post(
+                {"room": "room1", "author": "builder-1", "kind": "note", "body": "owned"}
+            )
+        self.assertNotIn("Reminder:", text)
 
     def test_reserved_owned_handle_refused_without_env_then_allowed(self):
         self.enable_fake()

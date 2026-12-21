@@ -1154,6 +1154,57 @@ def _msg_field(message: Any, name: str, default: Any = None) -> Any:
     return getattr(message, name, default)
 
 
+def _command_from_args(args: Any) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in ("command", "cmd"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (list, tuple)) and value:
+            return " ".join(str(part) for part in value)
+    return ""
+
+
+def _thinking_chunk(message: Any) -> str:
+    text = _msg_field(message, "text")
+    if not isinstance(text, str) or not text:
+        payload = _msg_field(message, "message")
+        if isinstance(payload, dict):
+            text = payload.get("text")
+        elif payload is not None:
+            text = getattr(payload, "text", None)
+    return str(text) if text is not None else ""
+
+
+def _tool_output_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ("output", "stdout", "content", "text", "message"):
+            item = value.get(key)
+            if isinstance(item, str) and item:
+                return item
+        content = value.get("content")
+        if isinstance(content, (list, tuple)):
+            parts = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("text"):
+                        parts.append(str(block["text"]))
+                elif getattr(block, "text", None):
+                    parts.append(str(getattr(block, "text")))
+            return "".join(parts)
+    return ""
+
+
+def _stream_output_text(message: Any) -> str:
+    result = _msg_field(message, "result")
+    if result is None:
+        result = _msg_field(message, "text")
+    return _tool_output_text(result)
+
+
 def _assistant_text(message: Any) -> str:
     inner = _msg_field(message, "message")
     content = _msg_field(inner, "content") if inner is not None else None
@@ -1220,6 +1271,7 @@ class MasterService:
         self._backend_factory = backend_factory or self._default_backend_factory
         self._lock = threading.RLock()
         self._live_tools: dict[str, list[dict[str, Any]]] = {}
+        self._live_state: dict[str, dict[str, Any]] = {}
         self._backends: dict[str, Any] = {}
         # Highest seq each agent was already woken for, so an agent that skips
         # board_inbox is not woken again for the same mail.
@@ -1946,6 +1998,7 @@ class MasterService:
                             result = self._consume_run(run, handle)
                         finally:
                             self._live_tools.pop(handle, None)
+                            self._live_state.pop(handle, None)
                 except MasterServiceError as exc:
                     if active.get("cancel_requested"):
                         result = cancelled_result()
@@ -2195,6 +2248,19 @@ class MasterService:
         """Tool calls of the turn running right now, oldest first."""
         return [dict(event) for event in self._live_tools.get(handle, [])]
 
+    def live_state(self, handle: str) -> dict[str, Any]:
+        """Live thinking text, active shell command/output and tools."""
+        state = self._live_state.get(handle)
+        if state is None:
+            return {"thinking": "", "exec": None, "tools": [], "started_at": None}
+        exec_state = state.get("exec")
+        return {
+            "thinking": str(state.get("thinking") or ""),
+            "exec": copy.deepcopy(exec_state) if isinstance(exec_state, dict) else None,
+            "tools": [dict(event) for event in state.get("tools", [])],
+            "started_at": state.get("started_at"),
+        }
+
     def _consume_run(self, run: Any, handle: str = "") -> dict[str, Any]:
         reply_parts: list[str] = []
         usage_tokens: int | None = None
@@ -2202,11 +2268,108 @@ class MasterService:
         error_text = ""
         tools: list[dict[str, Any]] = []
         by_call: dict[str, dict[str, Any]] = {}
+        thinking_text = ""
+        exec_state: dict[str, Any] | None = None
+        live: dict[str, Any] = {
+            "thinking": "",
+            "exec": None,
+            "tools": tools,
+            "started_at": time.time(),
+        }
         if handle:
             self._live_tools[handle] = tools
+            self._live_state[handle] = live
+
+        def set_exec(
+            command: str,
+            *,
+            call_id: str = "",
+            name: str = "shell",
+            tool_status: str = "running",
+            output: str = "",
+        ) -> None:
+            nonlocal exec_state
+            if not command and exec_state is None:
+                return
+            if exec_state is None:
+                exec_state = {
+                    "command": command,
+                    "output": "",
+                    "name": name or "shell",
+                    "call_id": call_id,
+                    "status": "running",
+                    "started_at": time.time(),
+                }
+            else:
+                if command:
+                    exec_state["command"] = command
+                if call_id:
+                    exec_state["call_id"] = call_id
+                if name:
+                    exec_state["name"] = name
+            if output:
+                current = str(exec_state.get("output") or "")
+                if current and output.startswith(current):
+                    exec_state["output"] = output
+                else:
+                    combined = current + output
+                    exec_state["output"] = combined[-20000:]
+            terminal = tool_status in {
+                "completed",
+                "complete",
+                "finished",
+                "success",
+                "succeeded",
+                "failed",
+                "error",
+                "cancelled",
+                "canceled",
+            }
+            if terminal:
+                exec_state["status"] = tool_status
+                live["exec"] = dict(exec_state)
+                exec_state = None
+                live["exec"] = None
+            else:
+                exec_state["status"] = tool_status or "running"
+                live["exec"] = exec_state
+
         for message in run.messages() or ():
             message_type = _msg_field(message, "type")
-            if message_type == "tool_call":
+            if message_type == "thinking":
+                chunk = _thinking_chunk(message)
+                if chunk:
+                    if thinking_text and chunk.startswith(thinking_text):
+                        thinking_text = chunk
+                    else:
+                        thinking_text = (thinking_text + chunk)[-64000:]
+                    live["thinking"] = thinking_text
+            elif message_type in (
+                "exec",
+                "exec_output",
+                "shell",
+                "shell_output",
+                "command",
+                "output",
+                "tool_output",
+            ):
+                command = str(
+                    _msg_field(message, "command") or _msg_field(message, "cmd") or ""
+                ).strip()
+                name = str(_msg_field(message, "name") or "shell")
+                call_id = str(_msg_field(message, "call_id") or "")
+                output = _stream_output_text(message)
+                tool_status = str(
+                    _msg_field(message, "status") or ("running" if command else "")
+                ).lower()
+                set_exec(
+                    command,
+                    call_id=call_id,
+                    name=name,
+                    tool_status=tool_status or "running",
+                    output=output,
+                )
+            elif message_type == "tool_call":
                 name = str(_msg_field(message, "name") or "tool")
                 call_id = str(_msg_field(message, "call_id") or "")
                 args = _msg_field(message, "args")
@@ -2222,6 +2385,64 @@ class MasterService:
                 elif isinstance(args, dict) and args:
                     event.update(_tool_event(name, args))
                 event["status"] = tool_status
+                static_event = _tool_event(name, args)
+                command = _command_from_args(args)
+                if command and static_event.get("kind") == "command":
+                    output = _stream_output_text(message)
+                    if tool_status.rstrip() in {
+                        "completed",
+                        "complete",
+                        "finished",
+                        "success",
+                        "succeeded",
+                        "failed",
+                        "error",
+                        "cancelled",
+                        "canceled",
+                    }:
+                        set_exec(
+                            command,
+                            call_id=call_id,
+                            name=name,
+                            tool_status=tool_status,
+                            output=output,
+                        )
+                    else:
+                        thinking_text = ""
+                        live["thinking"] = ""
+                        set_exec(
+                            command,
+                            call_id=call_id,
+                            name=name,
+                            tool_status=tool_status,
+                            output=output,
+                        )
+                elif tool_status.rstrip() in {
+                    "completed",
+                    "complete",
+                    "finished",
+                    "success",
+                    "succeeded",
+                    "failed",
+                    "error",
+                    "cancelled",
+                    "canceled",
+                }:
+                    if exec_state and (not call_id or exec_state.get("call_id") == call_id):
+                        set_exec(
+                            exec_state.get("command", ""),
+                            call_id=call_id,
+                            name=name,
+                            tool_status=tool_status,
+                        )
+                elif exec_state is not None:
+                    # Any non-shell tool call closes the shell pane.
+                    set_exec(
+                        exec_state.get("command", ""),
+                        call_id=exec_state.get("call_id", ""),
+                        name=exec_state.get("name", "shell"),
+                        tool_status="completed",
+                    )
             elif message_type == "usage":
                 tokens = usage_total_tokens(_msg_field(message, "usage"))
                 if tokens:

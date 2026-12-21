@@ -262,6 +262,16 @@ def _is_owned_process() -> bool:
     return bool((os.environ.get("AGENT_BOARD_HANDLE") or "").strip())
 
 
+def _idle_reminder(room: str, author: str) -> str:
+    """Remind unowned agents to check inbox and idle before they finish."""
+    if author == "human" or _is_owned_process():
+        return ""
+    return (
+        f"Reminder: before you finish, check board_inbox and run "
+        f"client/idle.py {room} --as {author} so you stay online for new mail."
+    )
+
+
 class BoardError(Exception):
     """A caller mistake, reported back to the agent verbatim."""
 
@@ -1246,6 +1256,9 @@ def board_post(args: dict) -> str:
     text = f"posted [{seq}] {kind} in {room} as {author}" + (f" to {to}" if to else "")
     if facts["unread"]:
         text += f"\n{facts['unread']} unread for {author}: call board_inbox before you finish"
+    reminder = _idle_reminder(room, author)
+    if reminder:
+        text += "\n" + reminder
     payload = {
         "seq": seq,
         "room": room,
@@ -2365,23 +2378,35 @@ def board_edit_message(args: dict) -> tuple[str, dict]:
     return text, {"message": _message_payload(row), "seq": seq, "room": room, "kind": row["kind"]}
 
 
+def _can_delete_any_message(con: sqlite3.Connection, room: str, author: str) -> bool:
+    """The human and the project's active master agent can delete any message."""
+    if author == "human":
+        return True
+    row = con.execute(
+        "SELECT 1 FROM owned_agents o JOIN rooms r ON r.project = o.project "
+        "WHERE r.id = ? AND o.handle = ? AND o.role = 'master' AND o.state != 'retired'",
+        (room, author),
+    ).fetchone()
+    return row is not None
+
+
 def board_delete_message(args: dict) -> tuple[str, dict]:
-    """The human deletes one of their own messages."""
+    """The human or the project's master agent deletes any message or task in a room."""
     room = _normalise_room(args.get("room"))
     seq = _int_arg(args, "seq", minimum=1)
     author = _normalise_author(args.get("author"))
     session = _session_arg(args)
-    if author != "human":
-        raise BoardError("only the human can delete a message, and only their own")
 
     def work(con: sqlite3.Connection) -> dict:
+        if not _can_delete_any_message(con, room, author):
+            raise BoardError(
+                "only the human or the project's master agent can delete a message"
+            )
         row = con.execute(
             "SELECT * FROM messages WHERE room = ? AND seq = ?", (room, seq)
         ).fetchone()
         if row is None:
             raise BoardError(f"seq {seq}: no message {seq} in {room}")
-        if row["author"] != author:
-            raise BoardError(f"message #{seq} belongs to {row['author']}, not {author}")
         _touch_member(con, room, author, session)
         con.execute("DELETE FROM messages WHERE seq = ?", (seq,))
         return dict(row)
@@ -3117,13 +3142,17 @@ TOOLS = [
     },
     {
         "name": "board_delete_message",
-        "description": "The human deletes one of their own messages. Other authors are refused.",
+        "description": (
+            "The human or the project's master agent deletes any message or task in a room, "
+            "including posts by other authors. Other authors are refused; a master agent can "
+            "only delete inside its own project."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "room": {"type": "string"},
                 "seq": {"type": "integer"},
-                "author": {"type": "string", "description": "Must be human."},
+                "author": {"type": "string", "description": "human or the project's master agent handle."},
                 "session": {"type": "string", "description": "Session id holding the author name."},
             },
             "required": ["room", "seq", "author"],
