@@ -907,7 +907,11 @@ class BoardTest(unittest.TestCase):
 
         client = H.start(extra_env={"AGENT_BOARD_DB": corrupt_path})
         joined = self.ok(
-            client.tool("board_join", {"room": self.room, "author": "recovered"}, timeout=20.0),
+            client.tool(
+                "board_join",
+                {"room": self.room, "author": "recovered", "project": "conformance"},
+                timeout=20.0,
+            ),
             "board_join after corrupt-database recovery",
         )
         self.assertEqual(joined.room_id(), self.room)
@@ -1090,7 +1094,11 @@ class BoardTest(unittest.TestCase):
         # The process is still alive and answers a normal call.
         self.assertTrue(client.alive, "the server exited after malformed requests")
         joined = self.ok(
-            client.tool("board_join", {"room": self.room, "author": "afterbad"}, timeout=20.0),
+            client.tool(
+                "board_join",
+                {"room": self.room, "author": "afterbad", "project": "conformance"},
+                timeout=20.0,
+            ),
             "board_join after malformed JSON-RPC",
         )
         self.assertEqual(joined.room_id(), self.room)
@@ -1102,7 +1110,7 @@ class BoardTest(unittest.TestCase):
 
     def test_20_directive_updates_reject_agent_impersonation(self):
         agent = self.client()
-        self.join(agent, "agentx")
+        self.join(agent, "agentx", project="default")
 
         def purposes():
             result = self.ok(agent.tool("board_projects", {}, timeout=20.0), "board_projects")
@@ -1173,7 +1181,7 @@ class BoardTest(unittest.TestCase):
 
         # A live human session can still edit; another session cannot spoof it.
         human = self.client()
-        self.join(human, "human")
+        self.join(human, "human", project=None)
         allowed = self.ok(
             human.tool(
                 "board_update_room",
