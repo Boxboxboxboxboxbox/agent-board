@@ -171,6 +171,8 @@ const state = {
   promptHandle: '',
   promptOpener: null,
   promptingOwned: false,
+  promptStopping: false,
+  masterStopping: false,
   retireOwnedHandle: '',
   retireOwnedOpener: null,
   retiringOwned: false,
@@ -2991,6 +2993,27 @@ function clearAttachments() {
   renderAttachments();
 }
 
+async function uploadToRoom(roomId, file) {
+  const response = await fetch(
+    `/api/rooms/${encodeURIComponent(roomId)}/upload?name=${encodeURIComponent(file.name || 'file')}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    }
+  );
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch (err) {
+    payload = null;
+  }
+  if (!response.ok) {
+    throw new Error((payload && payload.error) || `Upload failed (${response.status})`);
+  }
+  return (payload && payload.data) || {};
+}
+
 async function uploadFiles(files) {
   const room = currentRoom();
   if (!room) return;
@@ -3002,24 +3025,7 @@ async function uploadFiles(files) {
     }
     state.uploading += 1;
     try {
-      const response = await fetch(
-        `/api/rooms/${encodeURIComponent(room.id)}/upload?name=${encodeURIComponent(file.name || 'file')}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': file.type || 'application/octet-stream' },
-          body: file,
-        }
-      );
-      let payload = null;
-      try {
-        payload = await response.json();
-      } catch (err) {
-        payload = null;
-      }
-      if (!response.ok) {
-        throw new Error((payload && payload.error) || `Upload failed (${response.status})`);
-      }
-      const data = (payload && payload.data) || {};
+      const data = await uploadToRoom(room.id, file);
       state.attachments.push({
         kind: data.kind || 'file',
         id: data.id,
@@ -3385,6 +3391,188 @@ function startVoiceTyping() {
     setVoiceUi(false);
     showToast('Could not start voice typing.', 'error');
   }
+}
+
+// --------------------------------------------------------------------------- owned-agent chat attachments and voice
+
+// Attach/paste files and voice typing for an owned-agent prompt box. Uploads land in
+// the agent's home room; the server turns them into file paths the agent can open.
+function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, onError }) {
+  const extras = { attachments: [], uploading: 0, recognition: null };
+
+  const render = () => {
+    if (!tray) return;
+    clear(tray);
+    tray.hidden = !extras.attachments.length;
+    extras.attachments.forEach((item, index) => {
+      tray.appendChild(
+        el(
+          'span',
+          { class: 'attachment-chip' },
+          icon(item.kind === 'image' ? 'file' : 'paperclip', 'icon icon-sm'),
+          el('span', { class: 'attachment-name', title: item.name }, item.name),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'attachment-remove',
+              'aria-label': `Remove ${item.name}`,
+              title: 'Remove attachment',
+              onclick: () => {
+                extras.attachments.splice(index, 1);
+                render();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    });
+  };
+
+  extras.upload = async (files) => {
+    const room = roomId();
+    if (!room) {
+      onError('This agent has no home room to upload into.');
+      return;
+    }
+    for (const file of Array.from(files || [])) {
+      if (!file) continue;
+      if (file.size > 8 * 1024 * 1024) {
+        onError(`${file.name || 'File'} is over the 8 MB upload limit.`);
+        continue;
+      }
+      extras.uploading += 1;
+      try {
+        const data = await uploadToRoom(room, file);
+        extras.attachments.push({ kind: data.kind || 'file', id: data.id, name: data.name || file.name || 'file' });
+        render();
+      } catch (err) {
+        onError(err.message || 'Could not upload the file.');
+      } finally {
+        extras.uploading = Math.max(0, extras.uploading - 1);
+      }
+    }
+  };
+
+  const setListening = (listening) => {
+    if (!voiceBtn) return;
+    voiceBtn.classList.toggle('is-listening', listening);
+    voiceBtn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+    voiceBtn.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
+    voiceBtn.title = listening ? 'Stop voice typing' : 'Voice typing';
+  };
+
+  extras.stopVoice = () => {
+    const recognition = extras.recognition;
+    extras.recognition = null;
+    setListening(false);
+    if (recognition) {
+      try {
+        recognition.abort();
+      } catch (err) {
+        /* already stopped */
+      }
+    }
+  };
+
+  const toggleVoice = () => {
+    if (extras.recognition) {
+      try {
+        extras.recognition.stop();
+      } catch (err) {
+        extras.stopVoice();
+      }
+      return;
+    }
+    const Ctor = voiceRecognitionCtor();
+    if (!Ctor) {
+      showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
+      return;
+    }
+    const recognition = new Ctor();
+    recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    const base = input.value;
+    const finals = [];
+    recognition.onresult = (event) => {
+      if (extras.recognition !== recognition) return;
+      let interim = '';
+      const results = (event && event.results) || [];
+      for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
+        const result = results[i];
+        const text = result && result[0] ? result[0].transcript || '' : '';
+        if (!text.trim()) continue;
+        if (result.isFinal) finals.push(text.trim());
+        else interim += `${text.trim()} `;
+      }
+      input.value = joinVoiceText(base, finals.join(' '), interim.trim());
+      input.scrollTop = input.scrollHeight;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    recognition.onerror = (event) => {
+      if (extras.recognition !== recognition) return;
+      const code = (event && event.error) || '';
+      if (code !== 'aborted') showToast(voiceErrorMessage(code), 'error');
+    };
+    recognition.onend = () => {
+      if (extras.recognition !== recognition) return;
+      extras.recognition = null;
+      setListening(false);
+      input.focus();
+    };
+    extras.recognition = recognition;
+    try {
+      recognition.start();
+      setListening(true);
+      input.focus();
+    } catch (err) {
+      extras.recognition = null;
+      setListening(false);
+      showToast('Could not start voice typing.', 'error');
+    }
+  };
+
+  extras.refs = () => extras.attachments.map(({ kind, id, name }) => ({ kind, id, name }));
+
+  extras.reset = () => {
+    extras.stopVoice();
+    extras.attachments = [];
+    render();
+  };
+
+  if (attachBtn && fileInput) {
+    attachBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async (event) => {
+      const files = Array.from(event.target.files || []);
+      event.target.value = '';
+      if (files.length) await extras.upload(files);
+    });
+  }
+  if (input) {
+    input.addEventListener('paste', (event) => {
+      const files = Array.from((event.clipboardData && event.clipboardData.files) || []).filter((file) => file && file.size);
+      if (!files.length) return;
+      event.preventDefault();
+      extras.upload(files);
+    });
+    input.addEventListener('dragover', (event) => {
+      if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('Files')) event.preventDefault();
+    });
+    input.addEventListener('drop', (event) => {
+      const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+      if (!files.length) return;
+      event.preventDefault();
+      extras.upload(files);
+    });
+  }
+  if (voiceBtn && voiceSupported()) {
+    voiceBtn.hidden = false;
+    voiceBtn.addEventListener('click', toggleVoice);
+  }
+  return extras;
 }
 
 // --------------------------------------------------------------------------- pinned messages
@@ -5561,10 +5749,50 @@ function projectMaster(projectId) {
   return list.find((agent) => agent && agent.project === projectId && agent.role === 'master' && agent.state !== 'retired') || null;
 }
 
-function toolSummary(tools) {
-  const counts = new Map();
-  for (const name of tools || []) counts.set(name, (counts.get(name) || 0) + 1);
-  return Array.from(counts, ([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(', ');
+const TOOL_KIND_WORDS = {
+  command: ['ran', 'command', 'commands'],
+  edit: ['edited', 'file', 'files'],
+  read: ['read', 'file', 'files'],
+  search: ['ran', 'search', 'searches'],
+  web: ['fetched', 'page', 'pages'],
+  tool: ['used', 'tool', 'tools'],
+};
+
+function toolEvents(tools) {
+  return (tools || [])
+    .map((tool) => (typeof tool === 'string' ? { name: tool, kind: 'tool', label: tool } : tool))
+    .filter((tool) => tool && tool.name);
+}
+
+function toolSummary(events) {
+  const counts = {};
+  for (const event of events) {
+    const kind = TOOL_KIND_WORDS[event.kind] ? event.kind : 'tool';
+    counts[kind] = (counts[kind] || 0) + 1;
+  }
+  return Object.keys(TOOL_KIND_WORDS)
+    .filter((kind) => counts[kind])
+    .map((kind) => {
+      const [verb, one, many] = TOOL_KIND_WORDS[kind];
+      return `${verb} ${counts[kind]} ${counts[kind] === 1 ? one : many}`;
+    })
+    .join(', ');
+}
+
+function toolListNode(events) {
+  return el(
+    'ul',
+    { class: 'tool-list' },
+    ...events.map((event) => {
+      const status = String(event.status || 'completed').toLowerCase();
+      const phase = /run|progress|start|pending/.test(status) ? 'is-running' : /err|fail|cancel/.test(status) ? 'is-failed' : 'is-done';
+      return el(
+        'li',
+        { class: `tool-item is-${event.kind || 'tool'} ${phase}`, title: `${event.name} · ${status}` },
+        el('code', {}, event.label || event.name)
+      );
+    })
+  );
 }
 
 function chatTurnNode(turn, handle) {
@@ -5575,7 +5803,7 @@ function chatTurnNode(turn, handle) {
   const who = role === 'user'
     ? (TURN_SOURCE_LABELS[turn.source] || 'Prompt')
     : role === 'error' ? 'Provider error' : `@${handle}`;
-  const tools = toolSummary(turn.tools);
+  const events = toolEvents(turn.tools);
   return el(
     'article',
     { class: `chat-turn ${cls}`, dataset: { turn: String(turn.id) } },
@@ -5587,8 +5815,14 @@ function chatTurnNode(turn, handle) {
       turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
     ),
     el('p', { class: 'chat-turn-body' }, turn.text || (role === 'assistant' ? '(no text reply)' : '')),
-    tools ? el('p', { class: 'chat-turn-tools', title: 'Tools called during this turn' }, `Tools: ${tools}`) : null
+    events.length
+      ? el('details', { class: 'chat-turn-tools' }, el('summary', {}, toolSummary(events)), toolListNode(events))
+      : null
   );
+}
+
+function liveToolsSig(store) {
+  return (store.liveTools || []).map((tool) => `${tool.label}|${tool.status}`).join(';');
 }
 
 function renderChatLog(container, turns, handle, options = {}) {
@@ -5608,6 +5842,8 @@ function renderChatLog(container, turns, handle, options = {}) {
         el('span', {}, `@${handle} is working…`)
       )
     );
+    const live = toolEvents(options.liveTools);
+    if (live.length) container.appendChild(toolListNode(live));
   }
   if (nearBottom || options.forceScroll) container.scrollTop = container.scrollHeight;
 }
@@ -5642,11 +5878,17 @@ async function fetchTurns(handle) {
     if (turns.some((turn) => turn.role === 'assistant')) store.turns = dropRecoveredErrors(store.turns);
   }
   store.loaded = true;
+  store.liveTools = Array.isArray(data && data.live_tools) ? data.live_tools : [];
   if (data && data.agent) store.agent = data.agent;
   if (store.pending) {
+    const state = store.agent && store.agent.state;
     const answered = turns.some((turn) => turn.role !== 'user' && turn.id > store.pendingAfter);
-    const stopped = store.agent && store.agent.state !== 'running' && store.agent.state !== 'idle';
-    if (answered || stopped) store.pending = false;
+    const stopped = Boolean(state && state !== 'running' && state !== 'idle');
+    // A turn can end (cancelled, or an older backend turn) without a new
+    // assistant turn being recorded; once the agent is idle again, stop
+    // waiting for a turn id that may never arrive.
+    const idle = state === 'idle';
+    if (answered || stopped || idle) store.pending = false;
   }
   return { store, changed: turns.length > 0 || firstLoad };
 }
@@ -5667,6 +5909,26 @@ function masterPromptBlock(master) {
 
 const RETRYABLE_STOP_REASONS = new Set(['error', 'service-down']);
 
+function masterTurnBusy(master) {
+  if (!master) return false;
+  const store = chatStore(master.handle);
+  return Boolean(
+    chatThinking(store, master) ||
+      (store.agent && store.agent.state === 'running') ||
+      master.state === 'running'
+  );
+}
+
+function syncMasterStop(master) {
+  const stop = $('#master-stop');
+  if (!stop) return;
+  const busy = Boolean(master && masterTurnBusy(master));
+  stop.hidden = !busy && !state.masterStopping;
+  stop.disabled = !busy || state.masterStopping || !ownedServiceRunning();
+  const span = stop.querySelector('span');
+  if (span) span.textContent = state.masterStopping ? 'Stopping…' : 'Stop';
+}
+
 function renderMasterDock(projectId) {
   const master = projectMaster(projectId);
   const empty = $('#master-empty');
@@ -5677,6 +5939,8 @@ function renderMasterDock(projectId) {
   if (chat) chat.hidden = !master;
   if (stateSlot) clear(stateSlot);
   if (!master) {
+    const stop = $('#master-stop');
+    if (stop) stop.hidden = true;
     const reason = spawnBlockReason(projectId);
     const button = $('#master-configure-btn');
     if (button) {
@@ -5709,7 +5973,13 @@ function renderMasterDock(projectId) {
     input.placeholder = block || `Message @${master.handle}…`;
   }
   if (send && !state.masterSending) send.disabled = Boolean(block);
+  syncMasterStop(master);
+  for (const id of ['#master-attach', '#master-voice']) {
+    const tool = $(id);
+    if (tool) tool.disabled = Boolean(block);
+  }
   if (state.masterHandle !== master.handle) {
+    if (state.masterExtras) state.masterExtras.reset();
     state.masterHandle = master.handle;
     const log = $('#master-log');
     if (log) delete log.dataset.sig;
@@ -5722,14 +5992,16 @@ function renderMasterLog(options = {}) {
   const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
   const log = $('#master-log');
   if (!master || !log) return;
+  syncMasterStop(master);
   const store = chatStore(master.handle);
   const thinking = chatThinking(store, master);
-  const sig = `${master.handle}:${store.lastId}:${thinking}:${store.loaded}`;
+  const sig = `${master.handle}:${store.lastId}:${thinking}:${store.loaded}:${liveToolsSig(store)}`;
   if (log.dataset.sig === sig) return;
   const firstPaint = !log.dataset.sig;
   log.dataset.sig = sig;
   renderChatLog(log, store.turns, master.handle, {
     thinking,
+    liveTools: store.liveTools,
     emptyText: store.loaded ? 'No messages yet. Your first message also tells the master agent who it is.' : 'Loading chat…',
     forceScroll: firstPaint || options.forceScroll,
   });
@@ -5745,6 +6017,7 @@ async function pollMaster() {
     const before = chatStore(master.handle).agent;
     const { store } = await fetchTurns(master.handle);
     renderMasterLog();
+    syncMasterStop(master);
     const was = before ? before.state : master.state;
     if (store.agent && store.agent.state !== was) refreshOwned();
   } catch (err) {
@@ -5767,6 +6040,8 @@ async function handleMasterSend(event) {
   if (event) event.preventDefault();
   const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
   if (!master || state.masterSending) return;
+  const extras = state.masterExtras;
+  if (extras) extras.stopVoice();
   const input = $('#master-input');
   const text = ((input && input.value) || '').trim();
   const errorEl = $('#master-error');
@@ -5774,17 +6049,31 @@ async function handleMasterSend(event) {
     errorEl.hidden = true;
     errorEl.textContent = '';
   }
-  if (!text) return;
+  const attachments = extras ? extras.refs() : [];
+  if (!text && !attachments.length) return;
+  if (extras && extras.uploading > 0) {
+    if (errorEl) {
+      errorEl.textContent = 'Wait for the upload to finish, then send.';
+      errorEl.hidden = false;
+    }
+    return;
+  }
   const button = $('#master-send');
   const store = chatStore(master.handle);
   state.masterSending = true;
   setButtonBusy(button, true, 'Sending…');
   try {
-    await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/prompt`, { method: 'POST', body: { text, wait: false } });
+    const result = await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/prompt`, {
+      method: 'POST',
+      body: { text, wait: false, attachments },
+    });
     if (input) input.value = '';
+    if (extras) extras.reset();
+    if (result && result.agent) store.agent = result.agent;
     store.pending = true;
     store.pendingAfter = store.lastId;
     renderMasterLog({ forceScroll: true });
+    syncMasterStop(master);
     pollMaster();
   } catch (err) {
     if (errorEl) {
@@ -5794,7 +6083,44 @@ async function handleMasterSend(event) {
   } finally {
     state.masterSending = false;
     setButtonBusy(button, false);
+    syncMasterStop(master);
     if (input) input.focus();
+  }
+}
+
+async function stopMaster() {
+  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  if (!master || state.masterStopping) return;
+  const errorEl = $('#master-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  state.masterStopping = true;
+  syncMasterStop(master);
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/cancel`, {
+      method: 'POST',
+      body: {},
+    });
+    const store = chatStore(master.handle);
+    store.pending = false;
+    try {
+      await fetchTurns(master.handle);
+    } catch (err) {
+      // The next poll retries.
+    }
+    renderMasterLog();
+    await refreshOwned();
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not stop the master agent.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.masterStopping = false;
+    renderMasterLog();
+    syncMasterStop(master);
   }
 }
 
@@ -5836,17 +6162,50 @@ async function pollHistory() {
     const log = $('#history-log');
     if (!log || state.historyHandle !== handle) return;
     const thinking = chatThinking(store, state.ownedMap[handle]);
-    const sig = `${store.lastId}:${thinking}`;
+    syncHistoryStop(thinking);
+    const sig = `${store.lastId}:${thinking}:${liveToolsSig(store)}`;
     if (log.dataset.sig === sig) return;
     const firstPaint = !log.dataset.sig;
     log.dataset.sig = sig;
-    renderChatLog(log, store.turns, handle, { thinking, emptyText: 'This agent has not run a turn yet.', forceScroll: firstPaint });
+    renderChatLog(log, store.turns, handle, {
+      thinking,
+      liveTools: store.liveTools,
+      emptyText: 'This agent has not run a turn yet.',
+      forceScroll: firstPaint,
+    });
   } catch (err) {
     const log = $('#history-log');
     if (log && !log.dataset.sig) {
       clear(log);
       log.appendChild(el('div', { class: 'chat-empty' }, err.message || 'Could not load the history.'));
     }
+  }
+}
+
+function syncHistoryStop(busy) {
+  const stop = $('#history-stop');
+  if (!stop) return;
+  stop.hidden = !busy && !state.historyStopping;
+  stop.disabled = !busy || Boolean(state.historyStopping) || !ownedServiceRunning();
+  const span = stop.querySelector('span');
+  if (span) span.textContent = state.historyStopping ? 'Stopping…' : 'Stop';
+}
+
+async function stopHistoryAgent() {
+  const handle = state.historyHandle;
+  if (!handle || state.historyStopping) return;
+  state.historyStopping = true;
+  syncHistoryStop(true);
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/cancel`, { method: 'POST', body: {} });
+    chatStore(handle).pending = false;
+    showToast(`Stopped @${handle}`, 'success');
+    await refreshOwned();
+  } catch (err) {
+    showToast(err.message || `Could not stop @${handle}.`, 'error');
+  } finally {
+    state.historyStopping = false;
+    pollHistory();
   }
 }
 
@@ -6079,7 +6438,7 @@ async function handleSpawnSubmit(event) {
     return;
   }
   const brief = ($('#spawn-brief') && $('#spawn-brief').value) || '';
-  const body = { project: state.spawnProject, provider, model, brief: brief.trim() };
+  const body = { project: state.spawnProject, provider, model, brief: brief.trim(), wait: false };
   if (room) body.room = room;
   if (handle && !(isMaster && handle === DEFAULT_MASTER_HANDLE)) body.handle = handle;
   if (state.spawnRole === 'master') body.role = 'master';
@@ -6107,6 +6466,21 @@ async function handleSpawnSubmit(event) {
   }
 }
 
+function promptTurnBusy(handle) {
+  const agent = handle ? state.ownedMap[handle] : null;
+  return Boolean(state.promptingOwned || (agent && agent.state === 'running'));
+}
+
+function syncPromptStop() {
+  const stop = $('#prompt-stop');
+  if (!stop) return;
+  const busy = promptTurnBusy(state.promptHandle);
+  stop.hidden = !busy && !state.promptStopping;
+  stop.disabled = !busy || state.promptStopping;
+  const span = stop.querySelector('span');
+  if (span) span.textContent = state.promptStopping ? 'Stopping…' : 'Stop';
+}
+
 function openPromptDialog(handle, opener) {
   const dialog = $('#prompt-dialog');
   if (!dialog || !handle) return;
@@ -6114,8 +6488,10 @@ function openPromptDialog(handle, opener) {
   state.promptHandle = handle;
   state.promptOpener = opener || document.activeElement;
   state.promptingOwned = false;
+  state.promptStopping = false;
   const form = $('#prompt-form');
   if (form) form.reset();
+  if (state.promptExtras) state.promptExtras.reset();
   const error = $('#prompt-error');
   if (error) {
     error.hidden = true;
@@ -6131,6 +6507,7 @@ function openPromptDialog(handle, opener) {
   }
   const submit = $('#prompt-submit');
   if (submit) submit.disabled = false;
+  syncPromptStop();
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => {
     const input = $('#prompt-text');
@@ -6147,6 +6524,8 @@ async function handlePromptSubmit(event) {
   event.preventDefault();
   if (state.promptingOwned) return;
   const handle = state.promptHandle;
+  const extras = state.promptExtras;
+  if (extras) extras.stopVoice();
   const input = $('#prompt-text');
   const text = ((input && input.value) || '').trim();
   const errorEl = $('#prompt-error');
@@ -6155,7 +6534,8 @@ async function handlePromptSubmit(event) {
     errorEl.textContent = '';
   }
   if (!handle) return;
-  if (!text) {
+  const attachments = extras ? extras.refs() : [];
+  if (!text && !attachments.length) {
     if (errorEl) {
       errorEl.textContent = 'Write a prompt first.';
       errorEl.hidden = false;
@@ -6163,13 +6543,25 @@ async function handlePromptSubmit(event) {
     if (input) input.focus();
     return;
   }
+  if (extras && extras.uploading > 0) {
+    if (errorEl) {
+      errorEl.textContent = 'Wait for the upload to finish, then send.';
+      errorEl.hidden = false;
+    }
+    return;
+  }
   const button = $('#prompt-submit');
   state.promptingOwned = true;
   setButtonBusy(button, true, 'Sending…');
+  syncPromptStop();
   try {
-    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/prompt`, { method: 'POST', body: { text } });
+    const result = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/prompt`, { method: 'POST', body: { text, attachments } });
+    if (extras) extras.reset();
     closePromptDialog();
-    showToast(`Prompt sent to @${handle}`, 'success');
+    showToast(
+      result && result.status === 'cancelled' ? `Stopped @${handle}` : `Prompt sent to @${handle}`,
+      'success'
+    );
     await refreshOwned();
     await refreshState({ silent: true });
   } catch (err) {
@@ -6180,6 +6572,33 @@ async function handlePromptSubmit(event) {
   } finally {
     state.promptingOwned = false;
     setButtonBusy(button, false);
+    syncPromptStop();
+  }
+}
+
+async function stopPrompt() {
+  const handle = state.promptHandle;
+  if (!handle || state.promptStopping) return;
+  const errorEl = $('#prompt-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  state.promptStopping = true;
+  syncPromptStop();
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/cancel`, {
+      method: 'POST',
+      body: {},
+    });
+  } catch (err) {
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not stop the agent.';
+      errorEl.hidden = false;
+    }
+  } finally {
+    state.promptStopping = false;
+    syncPromptStop();
   }
 }
 
@@ -7462,8 +7881,27 @@ function bindSwarmEvents() {
   }
   const masterForm = $('#master-form');
   if (masterForm) masterForm.addEventListener('submit', handleMasterSend);
+  const masterStop = $('#master-stop');
+  if (masterStop) masterStop.addEventListener('click', stopMaster);
   const masterInput = $('#master-input');
   if (masterInput) {
+    state.masterExtras = createChatExtras({
+      input: masterInput,
+      tray: $('#master-attachments'),
+      attachBtn: $('#master-attach'),
+      fileInput: $('#master-files'),
+      voiceBtn: $('#master-voice'),
+      roomId: () => {
+        const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+        return (master && master.room) || '';
+      },
+      onError: (message) => {
+        const error = $('#master-error');
+        if (!error) return;
+        error.textContent = message;
+        error.hidden = false;
+      },
+    });
     masterInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -7474,6 +7912,8 @@ function bindSwarmEvents() {
   const historyDialog = $('#history-dialog');
   if (historyDialog) {
     $('#history-close').addEventListener('click', closeHistoryDialog);
+    const historyStop = $('#history-stop');
+    if (historyStop) historyStop.addEventListener('click', stopHistoryAgent);
     historyDialog.addEventListener('click', (event) => {
       if (event.target === historyDialog) closeHistoryDialog();
     });
@@ -7534,6 +7974,8 @@ function bindSwarmEvents() {
   if (promptDialog) {
     $('#prompt-close').addEventListener('click', closePromptDialog);
     $('#prompt-cancel').addEventListener('click', closePromptDialog);
+    const promptStop = $('#prompt-stop');
+    if (promptStop) promptStop.addEventListener('click', stopPrompt);
     $('#prompt-form').addEventListener('submit', handlePromptSubmit);
     const input = $('#prompt-text');
     if (input) {
@@ -7551,8 +7993,29 @@ function bindSwarmEvents() {
     promptDialog.addEventListener('click', (event) => {
       if (event.target === promptDialog && !state.promptingOwned) closePromptDialog();
     });
+    state.promptExtras = createChatExtras({
+      input: $('#prompt-text'),
+      tray: $('#prompt-attachments'),
+      attachBtn: $('#prompt-attach'),
+      fileInput: $('#prompt-files'),
+      voiceBtn: $('#prompt-voice'),
+      roomId: () => {
+        const agent = state.ownedMap[state.promptHandle];
+        return (agent && agent.room) || '';
+      },
+      onError: (message) => {
+        const error = $('#prompt-error');
+        if (!error) return;
+        error.textContent = message;
+        error.hidden = false;
+      },
+    });
     promptDialog.addEventListener('close', () => {
+      if (state.promptExtras) state.promptExtras.reset();
       state.promptHandle = '';
+      state.promptStopping = false;
+      const stop = $('#prompt-stop');
+      if (stop) stop.hidden = true;
       if (state.promptOpener && document.contains(state.promptOpener)) state.promptOpener.focus();
       state.promptOpener = null;
     });

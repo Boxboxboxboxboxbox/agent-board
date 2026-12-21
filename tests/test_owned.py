@@ -1164,12 +1164,18 @@ class MasterChatHistoryTest(MasterServiceTestCase):
                 StreamMessage(type="tool_call", name="board_inbox", call_id="a", status="running"),
                 StreamMessage(type="tool_call", name="board_inbox", call_id="a", status="completed"),
                 StreamMessage(type="tool_call", name="board_post", call_id="b"),
+                StreamMessage(type="tool_call", name="Shell", call_id="c", args={"command": "ls"}),
+                StreamMessage(type="tool_call", name="StrReplace", call_id="d", args={"path": "a.py"}),
             ],
             wait=lambda: RunResult(status="finished"),
             text=lambda: "ok",
             total_tokens=0,
         )
-        self.assertEqual(service._consume_run(run)["tools"], ["board_inbox", "board_post"])
+        tools = service._consume_run(run)["tools"]
+        self.assertEqual([t["name"] for t in tools], ["board_inbox", "board_post", "Shell", "StrReplace"])
+        self.assertEqual(tools[0]["status"], "completed")
+        self.assertEqual((tools[2]["kind"], tools[2]["label"]), ("command", "$ ls"))
+        self.assertEqual((tools[3]["kind"], tools[3]["label"]), ("edit", "edit a.py"))
 
     def test_async_prompt_and_history_endpoints(self):
         self.write_providers('[providers.fake]\nreplies = ["async reply"]\n')
@@ -1265,6 +1271,36 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(data["providers"]["fake"]["live_agents"], 0)
             status, data = self.http_request(base, "GET", "/api/owned?include_retired=1")
             self.assertEqual([a["handle"] for a in data["owned"]], [handle])
+
+    def test_owned_prompt_attachments_become_file_paths(self):
+        self.enable_fake(max_agents=3, per_project=2)
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/owned", {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model"}
+            )
+            self.assertEqual(status, 201, data)
+            handle = data["agent"]["handle"]
+            uploads = board.HOME / "uploads"
+            uploads.mkdir(parents=True, exist_ok=True)
+            (uploads / "abc123-shot.png").write_bytes(b"\x89PNG")
+
+            status, data = self.http_request(
+                base,
+                "POST",
+                f"/api/owned/{handle}/prompt",
+                {"text": "look", "attachments": [{"kind": "image", "id": "abc123-shot.png", "name": "shot.png"}]},
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", f"/api/owned/{handle}/history")
+            user_turn = [t for t in data["turns"] if t["role"] == "user"][-1]
+            self.assertTrue(user_turn["text"].startswith("look\n\nAttached files"))
+            self.assertIn(str((uploads / "abc123-shot.png").resolve()), user_turn["text"])
+
+            for bad in ("../secret", "missing.png"):
+                status, data = self.http_request(
+                    base, "POST", f"/api/owned/{handle}/prompt", {"text": "x", "attachments": [{"id": bad}]}
+                )
+                self.assertEqual(status, 400, data)
 
     def test_owned_endpoint_errors(self):
         self.enable_fake(allowed_models=["fake-model"])
@@ -1455,6 +1491,36 @@ class OwnedFixesTest(MasterServiceTestCase):
         row = service.list(include_retired=True)[0]
         self.assertEqual(row["state"], "stopped")
         self.assertEqual(row["stop_reason"], "service-down")
+
+    def test_cursor_hook_uses_owned_handle_and_room_for_owned_chat(self):
+        now = board._now_iso()
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                "provider_chat, state, spawned_by, created_at) "
+                "VALUES ('master-agent', 'proj', 'room1', 'master', 'cursor', 'default', "
+                "'agent-abc123-xyz', 'idle', 'human', ?)",
+                (now,),
+            )
+        )
+        from client import hook
+
+        event = {"conversation_id": "agent-abc123-xyz"}
+        args = types.SimpleNamespace(
+            room=None, project=None, author=None, client="cursor"
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            room, author, config, project = hook.resolve(args, event)
+            self.assertEqual(author, "master-agent")
+            self.assertEqual(room, "room1")
+            self.assertEqual(project, "proj")
+            self.assertEqual(os.environ.get("AGENT_BOARD_HANDLE"), "master-agent")
+            text, payload = board.board_post(
+                {"room": room, "author": author, "kind": "note", "body": "hello from master"}
+            )
+        self.assertIn("as master-agent", text)
+        self.assertEqual(payload["author"], "master-agent")
+        self.assertEqual(payload["room"], "room1")
 
     def test_prompt_does_not_hold_lock_during_turn(self):
         self.enable_fake()
@@ -2009,6 +2075,366 @@ class ProviderWiringTest(MasterServiceTestCase):
             status, data = self.http_request(base, "POST", "/api/providers/nope/install", {})
             self.assertEqual(status, 404, data)
 
+
+class PromptInterruptBudgetTest(MasterServiceTestCase):
+    def test_master_role_prompt_forbids_implementing_and_requires_task_delegation(self):
+        text = ms.agent_first_prompt(
+            "master-agent", "room1", role="master", project="proj"
+        ).lower()
+        self.assertIn("the master never implements changes itself", text)
+        self.assertIn("kind=task", text)
+        self.assertIn("dev room", text)
+        self.assertIn("end your turn", text)
+        self.assertIn("coordinate", text)
+
+    def test_every_prompt_and_wake_prompt_includes_budget_and_warnings(self):
+        self.write_providers('[providers.fake]\nreplies = ["one", "two", "three"]\ntotal_tokens = 0\n')
+        self.enable_fake()
+        self.write_setting("tokens_per_hour", 1000)
+        prompts = []
+
+        class RecordingAgent:
+            def __init__(self, inner):
+                self._inner = inner
+                self.agent_id = inner.agent_id
+
+            def send(self, prompt, **kwargs):
+                prompts.append(prompt)
+                return self._inner.send(prompt, **kwargs)
+
+            def list_messages(self):
+                return self._inner.list_messages()
+
+            def close(self):
+                self._inner.close()
+
+        class RecordingBackend(FakeBackend):
+            def create(self, cwd, **kwargs):
+                return RecordingAgent(super().create(cwd, **kwargs))
+
+            def resume(self, cwd, agent_id, **kwargs):
+                return RecordingAgent(super().resume(cwd, agent_id, **kwargs))
+
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (board._now_iso(), "other", "proj", "fake", "fake-model", 550),
+            )
+        )
+        def factory(provider, settings):
+            backend = RecordingBackend()
+            backend.configure(settings)
+            return backend
+
+        service = self.make_service(backend_factory=factory)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        service.prompt(agent["handle"], "hello")
+        self.assertTrue(prompts)
+        self.assertIn("550 / 1000", prompts[0])
+        self.assertIn("above 50%", prompts[0])
+        self.assertIn("stop and delegate", prompts[0])
+        self.assertIn("550 / 1000", prompts[-1])
+        self.assertNotIn("above 80%", prompts[-1])
+
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (board._now_iso(), "other", "proj", "fake", "fake-model", 300),
+            )
+        )
+        service.prompt(agent["handle"], "hello again")
+        self.assertIn("850 / 1000", prompts[-1])
+        self.assertIn("above 80%", prompts[-1])
+        self.assertIn("stop and delegate", prompts[-1])
+
+        board.board_post(
+            {"room": "room1", "author": "human", "kind": "note", "body": "ping", "to": agent["handle"]}
+        )
+        service.wake_tick(background=False)
+        self.assertIn("850 / 1000", prompts[-1])
+        self.assertIn("above 80%", prompts[-1])
+
+        wake = ms.wake_prompt(agent["handle"], "room1", [{"seq": 1, "kind": "note", "author": "human", "body": "hi"}])
+        self.assertIn("850 / 1000", wake)
+
+    def _blocking_backend(self, entered, first_run):
+        outer = self
+
+        class BlockingRun:
+            id = "run-slow"
+            total_tokens = 0
+
+            def __init__(self):
+                self.cancelled = False
+                self._unblock = threading.Event()
+                self._status = "running"
+                first_run.append(self)
+
+            @property
+            def status(self):
+                return self._status
+
+            def messages(self):
+                self._unblock.wait(5)
+                if self._status == "cancelled" or self.cancelled:
+                    yield StreamMessage(type="status", status="cancelled")
+                    return
+                yield StreamMessage(type="assistant", text="slow reply")
+                yield StreamMessage(type="status", status="finished")
+
+            def wait(self):
+                if self._status == "cancelled" or self.cancelled:
+                    return RunResult(status="cancelled", usage=None)
+                return RunResult(status="finished", usage=None)
+
+            def cancel(self):
+                self.cancelled = True
+                self._status = "cancelled"
+                self._unblock.set()
+
+            def text(self):
+                return "slow reply"
+
+        class QuickRun:
+            id = "run-quick"
+            status = "finished"
+            total_tokens = 0
+
+            def messages(self):
+                yield StreamMessage(type="assistant", text="second reply")
+                yield StreamMessage(type="status", status="finished")
+
+            def wait(self):
+                return RunResult(status="finished", usage=None)
+
+            def cancel(self):
+                return None
+
+            def text(self):
+                return "second reply"
+
+        class BlockingAgent:
+            agent_id = "fake-chat"
+
+            def __init__(self):
+                self.calls = 0
+
+            def send(self, prompt, *, model=None, on_delta=None):
+                self.calls += 1
+                if self.calls == 1:
+                    entered.set()
+                    return BlockingRun()
+                return QuickRun()
+
+            def list_messages(self):
+                return []
+
+            def close(self):
+                return
+
+        agent = BlockingAgent()
+
+        class BlockingBackend(FakeBackend):
+            def __init__(self):
+                super().__init__()
+                self.cancel_calls = 0
+
+            def create(self, cwd, **kwargs):
+                return agent
+
+            def resume(self, cwd, agent_id, **kwargs):
+                return agent
+
+            def cancel_runs(self, cwd, agent_id):
+                self.cancel_calls += 1
+                return 1
+
+        backend = BlockingBackend()
+        return backend
+
+    def test_new_human_prompt_auto_interrupts_running_turn(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake()
+        entered = threading.Event()
+        first_runs = []
+        backend = self._blocking_backend(entered, first_runs)
+        service = self.make_service(backend_factory=lambda provider, settings: backend)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+        service.prompt_async(handle, "first")
+        self.assertTrue(entered.wait(5))
+        service.prompt_async(handle, "second")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            turns = service.history(handle)
+            if any(t["role"] == "assistant" and t["text"] == "second reply" for t in turns):
+                break
+            time.sleep(0.02)
+        turns = service.history(handle)
+        self.assertTrue(any(t["role"] == "assistant" and t["text"] == "second reply" for t in turns), turns)
+        self.assertTrue(first_runs and first_runs[0].cancelled)
+        self.assertGreaterEqual(backend.cancel_calls, 1)
+        self.assertEqual([t["role"] for t in turns if t["role"] == "error"], [])
+        self.assertEqual(service._get_agent(handle)["state"], "idle")
+
+    def test_prompt_async_reserves_running_and_records_turns(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake()
+        entered = threading.Event()
+        first_runs = []
+        backend = self._blocking_backend(entered, first_runs)
+        service = self.make_service(backend_factory=lambda provider, settings: backend)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+
+        started = service.prompt_async(handle, "slow prompt")
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(service.list()[0]["state"], "running")
+        self.assertEqual(service.snapshot()["owned"][0]["state"], "running")
+
+        self.assertTrue(entered.wait(5))
+        while True:
+            turns = service.history(handle)
+            if any(t["role"] == "user" and t["text"] == "slow prompt" for t in turns):
+                break
+            time.sleep(0.01)
+        self.assertEqual(service._get_agent(handle)["state"], "running")
+
+        first_runs[0]._unblock.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            turns = service.history(handle)
+            if any(t["role"] == "assistant" and t["text"] == "slow reply" for t in turns):
+                break
+            time.sleep(0.02)
+        turns = service.history(handle)
+        self.assertEqual(
+            [(t["role"], t["source"]) for t in turns],
+            [("user", "intro"), ("user", "human"), ("assistant", None)],
+        )
+        self.assertEqual(turns[1]["text"], "slow prompt")
+        self.assertEqual(turns[2]["text"], "slow reply")
+        self.assertEqual(service._get_agent(handle)["state"], "idle")
+        self.assertEqual(service._waking, set())
+
+    def test_http_async_prompt_shows_running_for_whole_turn(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake()
+        entered = threading.Event()
+        first_runs = []
+        backend = self._blocking_backend(entered, first_runs)
+        service = self.make_service(backend_factory=lambda provider, settings: backend)
+        agent = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        handle = agent["handle"]
+        with self.running_server(service=service) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{handle}/prompt", {"text": "slow", "wait": False}
+            )
+            self.assertEqual(status, 202, data)
+            self.assertEqual(data["agent"]["state"], "running")
+
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["owned"][0]["state"], "running")
+
+            self.assertTrue(entered.wait(5))
+            status, data = self.http_request(base, "GET", "/api/owned")
+            self.assertEqual(data["owned"][0]["state"], "running")
+            status, history = self.http_request(base, "GET", f"/api/owned/{handle}/history")
+            self.assertEqual(status, 200, history)
+            self.assertTrue(any(t["role"] == "user" and t["text"] == "slow" for t in history["turns"]))
+
+            first_runs[0]._unblock.set()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                status, history = self.http_request(base, "GET", f"/api/owned/{handle}/history")
+                if any(t["role"] == "assistant" and t["text"] == "slow reply" for t in history["turns"]):
+                    break
+                time.sleep(0.02)
+            self.assertTrue(any(t["role"] == "assistant" and t["text"] == "slow reply" for t in history["turns"]))
+            self.assertEqual(service._get_agent(handle)["state"], "idle")
+
+    def test_async_prompt_and_background_wake_record_every_turn(self):
+        self.write_providers('[providers.fake]\nreplies = ["one", "two", "woken"]\n')
+        self.enable_fake()
+        service = self.make_service()
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+
+        def wait_for(predicate, timeout=5):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                turns = service.history(handle)
+                if predicate(turns):
+                    return turns
+                time.sleep(0.02)
+            return service.history(handle)
+
+        service.prompt_async(handle, "async one")
+        turns = wait_for(lambda items: any(t["role"] == "assistant" and t["text"] == "one" for t in items))
+        self.assertEqual([t["role"] for t in turns], ["user", "user", "assistant"])
+        self.assertEqual(turns[1]["text"], "async one")
+
+        service.prompt_async(handle, "async two")
+        turns = wait_for(lambda items: any(t["role"] == "assistant" and t["text"] == "two" for t in items))
+        self.assertEqual(
+            [(t["role"], t["source"]) for t in turns],
+            [
+                ("user", "intro"),
+                ("user", "human"),
+                ("assistant", None),
+                ("user", "human"),
+                ("assistant", None),
+            ],
+        )
+        self.assertEqual(turns[3]["text"], "async two")
+
+        board.board_post(
+            {"room": "room1", "author": "human", "kind": "note", "body": "background ping", "to": handle}
+        )
+        self.assertEqual(service.wake_tick(background=True), [handle])
+        turns = wait_for(lambda items: any(t["role"] == "assistant" and t["text"] == "woken" for t in items))
+        self.assertEqual(
+            [(t["role"], t["source"]) for t in turns[-2:]],
+            [("user", "wake"), ("assistant", None)],
+        )
+        self.assertIn("background ping", turns[-2]["text"])
+        deadline = time.time() + 5
+        while time.time() < deadline and (service._waking or service._get_agent(handle)["state"] != "idle"):
+            time.sleep(0.02)
+        self.assertEqual(service._get_agent(handle)["state"], "idle")
+        self.assertEqual(service._waking, set())
+
+    def test_cancel_endpoint_stops_running_turn(self):
+        self.write_providers('[providers.fake]\n')
+        self.enable_fake()
+        entered = threading.Event()
+        first_runs = []
+        backend = self._blocking_backend(entered, first_runs)
+        service = self.make_service(backend_factory=lambda provider, settings: backend)
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+        with self.running_server(service=service) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{handle}/prompt", {"text": "slow", "wait": False}
+            )
+            self.assertEqual(status, 202, data)
+            self.assertTrue(entered.wait(5))
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/cancel", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertNotEqual(data["agent"]["state"], "running")
+            self.assertTrue(first_runs[0].cancelled)
+            status, history = self.http_request(base, "GET", f"/api/owned/{handle}/history")
+            self.assertEqual(status, 200, history)
+            self.assertTrue(any(t["role"] == "user" and t["text"] == "slow" for t in history["turns"]))
+            # The /stop alias behaves the same way.
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/stop", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+        self.assertEqual(service._get_agent(handle)["state"], "idle")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

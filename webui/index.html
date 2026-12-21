@@ -432,7 +432,19 @@
           <div class="master-chat" id="master-chat" hidden>
             <div class="chat-log" id="master-log" role="log" aria-live="polite" aria-label="Master agent chat" tabindex="0"></div>
             <form class="master-composer" id="master-form" novalidate>
+              <div class="composer-attachments chat-attachments" id="master-attachments" hidden></div>
               <textarea id="master-input" rows="2" maxlength="32000" placeholder="Message the master agent…" aria-label="Message the master agent"></textarea>
+              <button class="icon-btn chat-tool-btn" id="master-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+              </button>
+              <button class="icon-btn chat-tool-btn" id="master-attach" type="button" aria-label="Attach files or images" title="Attach files or images (or paste them)">
+                <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
+              </button>
+              <input id="master-files" type="file" multiple hidden>
+              <button class="btn btn-secondary" id="master-stop" type="button" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+                <span>Stop</span>
+              </button>
               <button class="btn btn-primary" id="master-send" type="submit">
                 <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
                 <span>Send</span>
@@ -1346,6 +1358,10 @@
           <h2 id="history-title">Chat history</h2>
           <p id="history-subtitle">Every prompt this agent got and every reply it gave.</p>
         </div>
+        <button class="btn btn-secondary btn-small history-stop" id="history-stop" type="button" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+          <span>Stop</span>
+        </button>
         <button class="icon-btn" id="history-close" type="button" aria-label="Close chat history">
           <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
         </button>
@@ -1372,9 +1388,23 @@
         <div class="field">
           <label for="prompt-text">Prompt</label>
           <textarea id="prompt-text" rows="4" maxlength="4000" placeholder="What should the agent do next?" required></textarea>
+          <div class="composer-attachments chat-attachments" id="prompt-attachments" hidden></div>
+          <div class="chat-tools">
+            <button class="icon-btn chat-tool-btn" id="prompt-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+            </button>
+            <button class="icon-btn chat-tool-btn" id="prompt-attach" type="button" aria-label="Attach files or images" title="Attach files or images (or paste them)">
+              <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
+            </button>
+            <input id="prompt-files" type="file" multiple hidden>
+          </div>
         </div>
         <p class="form-error" id="prompt-error" role="alert" hidden></p>
         <div class="modal-actions">
+          <button class="btn btn-secondary" id="prompt-stop" type="button" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+            <span>Stop</span>
+          </button>
           <button class="btn btn-ghost" id="prompt-cancel" type="button">Cancel</button>
           <button class="btn btn-primary" id="prompt-submit" type="submit">
             <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>

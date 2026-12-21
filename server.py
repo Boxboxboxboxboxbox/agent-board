@@ -447,6 +447,9 @@ def _refs_text(value) -> str:
         if isinstance(item, dict):
             kind = str(item.get("kind") or "").strip()
             ident = str(item.get("id") or "").strip()
+            url = str(item.get("url") or "")
+            if url == f"/uploads/{ident}" and "/" not in ident and not ident.startswith("."):
+                ident = str(HOME / "uploads" / ident)
             if kind and ident:
                 out.append(f"{kind}:{ident}")
         elif isinstance(item, str) and item.strip():

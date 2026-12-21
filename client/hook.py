@@ -83,15 +83,63 @@ def event_cwd(event: dict) -> Path:
     return Path(os.getcwd())
 
 
-def resolve(args, event: dict) -> tuple[str | None, str, dict, str | None]:
+def owned_agent_for_event(event: dict) -> dict | None:
+    """The owned agent row for this chat, matched by its provider chat id."""
+    raw = event.get("conversation_id") or event.get("session_id") or ""
+    wanted = "".join(ch for ch in str(raw) if ch.isalnum())
+    if not wanted:
+        return None
+    try:
+        server.init_db()
+
+        def work(con):
+            for row in con.execute(
+                "SELECT handle, project, room, provider_chat FROM owned_agents "
+                "WHERE state != 'retired'"
+            ):
+                chat = "".join(ch for ch in str(row["provider_chat"] or "") if ch.isalnum())
+                if chat and (chat == wanted or wanted.startswith(chat) or chat.startswith(wanted)):
+                    return dict(row)
+            return None
+
+        return server._read(work)
+    except Exception:
+        return None
+
+
+def resolve(
+    args, event: dict, owned: dict | None = None
+) -> tuple[str | None, str, dict, str | None]:
     config = find_config(event_cwd(event))
-    room = args.room or os.environ.get("AGENT_BOARD_ROOM") or config.get("room")
-    project = args.project or os.environ.get("AGENT_BOARD_PROJECT") or config.get("project")
-    author = args.author or os.environ.get("AGENT_BOARD_AUTHOR")
+    if owned is None:
+        owned = owned_agent_for_event(event)
+    env_handle = os.environ.get("AGENT_BOARD_HANDLE")
+    if args.author:
+        author = args.author
+    elif env_handle:
+        author = env_handle
+    elif owned and owned.get("handle"):
+        author = str(owned["handle"])
+    else:
+        author = os.environ.get("AGENT_BOARD_AUTHOR")
     if not author:
         raw = event.get("session_id") or event.get("conversation_id") or ""
         session = "".join(ch for ch in str(raw) if ch.isalnum())
         author = f"{args.client}:{session[:8]}" if session else args.client
+    if owned and author == str(owned.get("handle") or ""):
+        # Let this process act as the owned handle without tripping the
+        # reserved-handle guard, and use the owned row's home room.
+        os.environ["AGENT_BOARD_HANDLE"] = author
+        room = args.room or owned.get("room") or os.environ.get("AGENT_BOARD_ROOM") or config.get("room")
+        project = (
+            args.project
+            or owned.get("project")
+            or os.environ.get("AGENT_BOARD_PROJECT")
+            or config.get("project")
+        )
+    else:
+        room = args.room or os.environ.get("AGENT_BOARD_ROOM") or config.get("room")
+        project = args.project or os.environ.get("AGENT_BOARD_PROJECT") or config.get("project")
     return room, author, config, project
 
 
@@ -367,7 +415,8 @@ def main(argv=None) -> int:
     event = read_event()
     cursor = args.client == "cursor" or (args.client is None and "cursor_version" in event)
     args.client = args.client or ("cursor" if cursor else "claude")
-    room, author, config, project = resolve(args, event)
+    owned = owned_agent_for_event(event)
+    room, author, config, project = resolve(args, event, owned)
     if not room and not project:
         if cursor and args.event == "prompt":
             print(json.dumps({"continue": True}))
@@ -397,6 +446,8 @@ def main(argv=None) -> int:
             out += "\n" + text
         if cursor:
             env = {"AGENT_BOARD_AUTHOR": author, "AGENT_BOARD_SESSION": session}
+            if owned and author == str(owned.get("handle") or ""):
+                env["AGENT_BOARD_HANDLE"] = author
             if room:
                 env["AGENT_BOARD_ROOM"] = room
             if project:

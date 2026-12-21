@@ -572,6 +572,33 @@ def _tokens_last_hour(board_module) -> tuple[dict[str, int], int]:
     return board_module._read(work)
 
 
+def budget_prompt_text(board_module=None) -> str:
+    """Current hourly token usage plus a warning past 50% and 80%."""
+    board_module = board_module or board
+    try:
+        limits = board_module._read(load_limits)
+        limit = int(limits.get("tokens_per_hour") or 0)
+        _, used = _tokens_last_hour(board_module)
+    except Exception:
+        return ""
+    if limit <= 0:
+        return f"Token budget: {used} / no hourly limit tokens used this hour."
+    pct = used * 100.0 / limit
+    pct_text = f"{pct:.0f}"
+    lines = [f"Token budget: {used} / {limit} tokens used this hour ({pct_text}%)."]
+    if pct >= 80:
+        lines.append(
+            f"Critical warning: token usage is above 80% of the hourly budget ({pct_text}%); "
+            "stop and delegate remaining work to other agents."
+        )
+    elif pct >= 50:
+        lines.append(
+            f"Warning: token usage is above 50% of the hourly budget ({pct_text}%); "
+            "stop and delegate remaining work to other agents."
+        )
+    return "\n".join(lines)
+
+
 def owned_public_view(row: dict[str, Any], tokens_hour: int = 0) -> dict[str, Any]:
     view = {key: row.get(key) for key in OWNED_PUBLIC_FIELDS}
     view["tokens_hour"] = int(tokens_hour)
@@ -996,9 +1023,13 @@ def agent_first_prompt(
     if role == "master":
         intro = (
             f"you are {handle}, the master agent of project {project or 'this project'}, with "
-            f"home room #{room}. The human talks to you directly from the board's Swarm page: "
-            "answer them in your reply. Use board_inbox, board_read and board_post to follow "
-            f"and coordinate the project's rooms. {OWNED_TURN_RULES}"
+            f"home room #{room}. The master never implements changes itself: it answers questions "
+            "and coordinates only, and never edits files, runs commands or builds features itself. "
+            "The human talks to you directly from the board's Swarm page: answer them in your "
+            "reply and use board_inbox, board_read and board_post to follow and coordinate the "
+            "project's rooms. When the human asks for work, post a kind=task to the project's "
+            f"dev room (#{room} unless there is a dedicated dev room) with a clear spec and end "
+            f"your turn so an agent can pick it up. {OWNED_TURN_RULES}"
         )
     else:
         intro = f"you are {handle} in #{room}, use board_inbox to read your messages. {OWNED_TURN_RULES}"
@@ -1022,7 +1053,9 @@ def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def wake_prompt(handle: str, room: str, due: list[dict[str, Any]]) -> str:
+def wake_prompt(
+    handle: str, room: str, due: list[dict[str, Any]], budget: str | None = None
+) -> str:
     """The prompt that wakes an idle owned agent: who it is plus a preview of its mail."""
     lines = [f"agent-board: new mail for {handle} in #{room}."]
     for row in due[:WAKE_PREVIEW_LIMIT]:
@@ -1034,6 +1067,9 @@ def wake_prompt(handle: str, room: str, due: list[dict[str, Any]]) -> str:
     if len(due) > WAKE_PREVIEW_LIMIT:
         lines.append(f"  (+{len(due) - WAKE_PREVIEW_LIMIT} more)")
     lines.append(f"Call board_inbox to read it in full and handle it. {OWNED_TURN_RULES}")
+    budget_text = budget_prompt_text() if budget is None else str(budget).strip()
+    if budget_text:
+        lines.append(budget_text)
     return "\n".join(lines)
 
 
@@ -1076,6 +1112,40 @@ def owned_agent_settings(board_module=None, handle: str = "", room: str = "") ->
 
 
 # --------------------------------------------------------------------------- service
+
+
+_PATH_KEYS = ("path", "filePath", "file_path", "target_file", "targetFile", "target_directory", "targetDirectory")
+_EDIT_TOOLS = {"write", "writefile", "strreplace", "searchreplace", "editnotebook", "delete", "deletefile", "edit", "applypatch", "patch", "multiedit"}
+
+
+def _tool_event(name: str, args: Any) -> dict[str, Any]:
+    """One-line label and kind for a tool call (ported from LarpIDE's display._tool_label)."""
+    low = name.lower().replace("_", "")
+    args = args if isinstance(args, dict) else {}
+    path = next((args[k] for k in _PATH_KEYS if isinstance(args.get(k), str) and args.get(k)), None)
+    command = args.get("command") if isinstance(args.get("command"), str) else None
+    pattern = args.get("pattern") or args.get("globPattern") or args.get("query") or args.get("searchTerm")
+    url = args.get("url")
+    if low in _EDIT_TOOLS or low.endswith("edittoolcall"):
+        kind = "edit"
+        verb = "rm" if "delete" in low else ("write" if low.startswith("write") else "edit")
+        label = f"{verb} {path}" if path else name
+    elif command and "edit" not in low and "read" not in low:
+        kind, label = "command", f"$ {command}"
+    elif low in {"read", "readfile"} or low.endswith("readtoolcall"):
+        kind, label = "read", f"read {path}" if path else name
+    elif "grep" in low or low == "rg":
+        kind, label = "search", f"rg {pattern!r} {path or '.'}" if pattern else name
+    elif "glob" in low:
+        kind, label = "search", f"find {pattern}" if pattern else name
+    elif "web" in low and (url or pattern):
+        kind, label = "web", f"fetch {url or pattern}"
+    else:
+        kind = "tool"
+        label = f"{name} {path}" if path else name
+    if len(label) > 300:
+        label = label[:299] + "…"
+    return {"name": name, "kind": kind, "label": label}
 
 
 def _msg_field(message: Any, name: str, default: Any = None) -> Any:
@@ -1149,14 +1219,19 @@ class MasterService:
         )
         self._backend_factory = backend_factory or self._default_backend_factory
         self._lock = threading.RLock()
+        self._live_tools: dict[str, list[dict[str, Any]]] = {}
         self._backends: dict[str, Any] = {}
         # Highest seq each agent was already woken for, so an agent that skips
         # board_inbox is not woken again for the same mail.
         self._wake_seen: dict[str, int] = {}
         self._waking: set[str] = set()
+        # Handles whose queued (not yet active) prompt was cancelled.
+        self._waking_cancel: set[str] = set()
         self._wake_stop = threading.Event()
         self._wake_thread: threading.Thread | None = None
         self._budget_blocked = False
+        # Turns currently running: handle -> {run, cancel_requested, done, ...}
+        self._active: dict[str, dict[str, Any]] = {}
 
         def recover(con):
             con.execute(
@@ -1285,6 +1360,7 @@ class MasterService:
         spawned_by: Any = "human",
         handle: Any = None,
         role: Any = "worker",
+        wait_brief: bool = True,
     ) -> dict[str, Any]:
         role = str(role or "worker").strip().lower()
         if role not in ("worker", "master"):
@@ -1445,7 +1521,10 @@ class MasterService:
                 raise MasterServiceError(f"could not save owned agent {handle}: {exc}") from None
             self._backends[handle] = backend
             if brief_text.strip():
-                self.prompt(handle, brief_text, source="brief")
+                if wait_brief:
+                    self.prompt(handle, brief_text, source="brief")
+                else:
+                    self.prompt_async(handle, brief_text, source="brief")
                 row = self._get_agent(handle)
             return row
 
@@ -1455,29 +1534,181 @@ class MasterService:
         if len(text.encode("utf-8")) > MAX_PROMPT_BYTES:
             raise MasterServiceError("prompt is too large (32 KB max)")
 
+    @staticmethod
+    def _append_budget(text: str, budget: str) -> str:
+        if not budget or "Token budget:" in text:
+            return text
+        return f"{text.rstrip()}\n\n{budget}"
+
+    @staticmethod
+    def _cancel_active(backend: Any, run: Any, cwd: str, provider_chat: str) -> None:
+        """Ask the provider backend and the active run to stop the current turn."""
+        if run is not None:
+            cancel = getattr(run, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
+        if backend is not None:
+            cancel_runs = getattr(backend, "cancel_runs", None)
+            if callable(cancel_runs):
+                try:
+                    cancel_runs(cwd, provider_chat)
+                except Exception:
+                    pass
+
+    def _interrupt_turn(
+        self,
+        handle: str,
+        *,
+        wait: bool = True,
+        wait_waking: bool = False,
+        timeout: float = 10.0,
+    ) -> bool:
+        """Cancel the handle's running turn; optionally wait for it to clean up."""
+        deadline = time.time() + max(0.0, timeout)
+        cancelled_any = False
+        while True:
+            with self._lock:
+                try:
+                    row = self._get_agent(handle)
+                except MasterServiceError:
+                    return cancelled_any
+                active = self._active.get(handle)
+                active_busy = active is not None and not active["done"].is_set()
+                waking_busy = handle in self._waking
+                state_busy = row.get("state") == "running"
+                if active_busy:
+                    active["cancel_requested"] = True
+                    done = active["done"]
+                    run = active.get("run")
+                    backend = active.get("backend") or self._backends.get(handle)
+                    cwd = active.get("cwd") or str(HERE)
+                    chat = active.get("provider_chat") or row.get("provider_chat") or ""
+                    stale = False
+                elif waking_busy:
+                    # A prompt/wake thread has reserved the turn but not yet
+                    # registered its active run. Mark the reservation cancelled
+                    # and either wait for that thread or leave it alone.
+                    if not wait_waking:
+                        return cancelled_any
+                    self._waking_cancel.add(handle)
+                    done = None
+                    run = None
+                    backend = None
+                    cwd = ""
+                    chat = ""
+                    stale = False
+                elif state_busy:
+                    done = None
+                    run = None
+                    backend = self._backends.get(handle)
+                    cwd = str(HERE)
+                    try:
+                        proj = self._project_and_room(row["project"], row["room"])
+                        cwd = proj.get("root_path") or cwd
+                    except Exception:
+                        pass
+                    chat = row.get("provider_chat") or ""
+                    stale = True
+                else:
+                    return cancelled_any
+
+            if active_busy:
+                self._cancel_active(backend, run, cwd, chat)
+                cancelled_any = True
+            elif stale:
+                # No local turn can finish this stale running row; clear it.
+                with self._lock:
+                    def clear_stale(con):
+                        con.execute(
+                            "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                            "last_error = NULL WHERE handle = ? AND state = 'running'",
+                            (handle,),
+                        )
+                    self.board._write(clear_stale)
+                return cancelled_any
+            if not wait:
+                return cancelled_any
+            if done is not None:
+                remaining = max(0.0, deadline - time.time())
+                if not done.wait(remaining):
+                    return cancelled_any
+            else:
+                time.sleep(0.01)
+            if time.time() >= deadline:
+                return cancelled_any
+
+    def cancel(self, handle: Any) -> dict[str, Any]:
+        """Cancel the agent's current turn (used by the Stop buttons)."""
+        handle = self._norm(self.board._normalise_author, handle)
+        with self._lock:
+            self._get_agent(handle)
+        self._interrupt_turn(handle, wait=True, wait_waking=True)
+        with self._lock:
+            return self._get_agent(handle)
+
+    def _release_reservation(self, handle: str) -> None:
+        """Clear the running state of a queued prompt that never started a turn."""
+        with self._lock:
+            active = self._active.get(handle)
+            if active is not None and not active["done"].is_set():
+                return
+
+            def clear(con):
+                con.execute(
+                    "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                    "last_error = NULL WHERE handle = ? AND state = 'running'",
+                    (handle,),
+                )
+
+            self.board._write(clear)
+
     def prompt_async(self, handle: Any, text: Any, source: str = "human") -> dict[str, Any]:
         """Start a prompt turn in the background; poll history() for the reply."""
         handle = self._norm(self.board._normalise_author, handle)
         self._check_prompt_text(text)
+        if source == "human":
+            # A new human prompt interrupts any turn already running or queued.
+            self._interrupt_turn(handle, wait=True, wait_waking=True)
         with self._lock:
             row = self._get_agent(handle)
             if row["state"] == "retired":
                 raise MasterServiceError(f"owned agent {handle} is retired", 404)
-            if row["state"] == "running" or handle in self._waking:
+            active = self._active.get(handle)
+            active_busy = active is not None and not active["done"].is_set()
+            if active_busy or row["state"] == "running" or handle in self._waking:
                 raise MasterServiceError(f"owned agent {handle} is already running", 409)
             if row["state"] == "stopped" and not _human_can_retry(row, source):
                 reason = row.get("stop_reason") or "stopped"
                 raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+
+            # Reserve the turn synchronously so /api/owned reports running for
+            # the whole turn, including before the prompt thread starts.
+            def reserve(con):
+                con.execute(
+                    "UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,)
+                )
+                reserved = con.execute(
+                    "SELECT * FROM owned_agents WHERE handle = ?", (handle,)
+                ).fetchone()
+                return dict(reserved)
+
+            row = self.board._write(reserve)
             self._waking.add(handle)
+            self._waking_cancel.discard(handle)
 
         def run():
             try:
-                self.prompt(handle, text, source=source)
+                self.prompt(handle, text, source=source, _reserved=True)
             except Exception as exc:  # noqa: BLE001 - recorded as an error turn
                 self.board.log(f"master service: prompt to {handle} failed: {exc}")
+                self._release_reservation(handle)
             finally:
                 with self._lock:
                     self._waking.discard(handle)
+                    self._waking_cancel.discard(handle)
 
         threading.Thread(target=run, name=f"prompt-{handle}", daemon=True).start()
         return row
@@ -1529,19 +1760,87 @@ class MasterService:
             ),
         )
 
-    def prompt(self, handle: Any, text: Any, source: str = "human") -> dict[str, Any]:
+    def prompt(
+        self, handle: Any, text: Any, source: str = "human", *, _reserved: bool = False
+    ) -> dict[str, Any]:
         handle = self._norm(self.board._normalise_author, handle)
         self._check_prompt_text(text)
+
+        if source == "human" and not _reserved:
+            # A new human prompt pre-empts a running turn: cancel it and wait
+            # for its thread to finish cleaning up before starting this one.
+            deadline = time.time() + 10.0
+            while True:
+                with self._lock:
+                    row = self._get_agent(handle)
+                    if row["state"] == "retired":
+                        raise MasterServiceError(f"owned agent {handle} is retired", 404)
+                    active = self._active.get(handle)
+                    busy = (
+                        (active is not None and not active["done"].is_set())
+                        or row["state"] == "running"
+                        or handle in self._waking
+                    )
+                if not busy:
+                    break
+                self._interrupt_turn(
+                    handle,
+                    wait=True,
+                    wait_waking=True,
+                    timeout=max(0.0, deadline - time.time()),
+                )
+                with self._lock:
+                    row = self._get_agent(handle)
+                    active = self._active.get(handle)
+                    busy = (
+                        (active is not None and not active["done"].is_set())
+                        or row["state"] == "running"
+                        or handle in self._waking
+                    )
+                if not busy:
+                    break
+                if time.time() >= deadline:
+                    raise MasterServiceError(f"owned agent {handle} is still stopping", 409)
 
         with self._lock:
             row = self._get_agent(handle)
             if row["state"] == "retired":
                 raise MasterServiceError(f"owned agent {handle} is retired", 404)
-            if row["state"] == "running":
-                raise MasterServiceError(f"owned agent {handle} is already running")
-            if row["state"] == "stopped" and not _human_can_retry(row, source):
-                reason = row.get("stop_reason") or "stopped"
-                raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+            current = self._active.get(handle)
+            active_busy = current is not None and not current["done"].is_set()
+            if _reserved:
+                if active_busy:
+                    raise MasterServiceError(f"owned agent {handle} is already running")
+                if handle in self._waking_cancel:
+                    # The queued prompt was stopped before its turn started.
+                    def abort_reserved(con):
+                        con.execute(
+                            "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                            "last_error = NULL WHERE handle = ? AND state = 'running'",
+                            (handle,),
+                        )
+
+                    self.board._write(abort_reserved)
+                    agent_row = self._get_agent(handle)
+                    return {
+                        "handle": handle,
+                        "reply": "",
+                        "status": "cancelled",
+                        "tokens": None,
+                        "usage": None,
+                        "last_run_at": agent_row.get("last_run_at"),
+                        "agent": agent_row,
+                    }
+            else:
+                if (
+                    row["state"] == "running"
+                    or active_busy
+                    or handle in self._waking
+                ):
+                    raise MasterServiceError(f"owned agent {handle} is already running")
+                if row["state"] == "stopped" and not _human_can_retry(row, source):
+                    reason = row.get("stop_reason") or "stopped"
+                    raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
 
             proj = self._project_and_room(row["project"], row["room"])
             cwd = proj.get("root_path") or str(HERE)
@@ -1574,6 +1873,8 @@ class MasterService:
             if not provider_chat:
                 raise MasterServiceError(f"owned agent {handle} has no provider chat; spawn it again")
 
+            budget_notice = budget_prompt_text(self.board)
+
             def start(con):
                 first = con.execute(
                     "SELECT 1 FROM owned_turns WHERE handle = ? LIMIT 1", (handle,)
@@ -1581,7 +1882,7 @@ class MasterService:
                 con.execute("UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,))
                 if not first:
                     self._record_turn(con, handle, "user", text, source=source)
-                    return text
+                    return self._append_budget(text, budget_notice)
                 # The first turn carries the agent's identity; it is recorded as
                 # its own intro turn so the transcript shows the human's words alone.
                 intro = agent_first_prompt(
@@ -1589,9 +1890,19 @@ class MasterService:
                 )
                 self._record_turn(con, handle, "user", intro, source="intro")
                 self._record_turn(con, handle, "user", text, source=source)
-                return f"{text.strip()}\n\n{intro}"
+                return self._append_budget(f"{text.strip()}\n\n{intro}", budget_notice)
 
-            text = self.board._write(start)
+            sent_text = self.board._write(start)
+            active = {
+                "run": None,
+                "cancel_requested": False,
+                "done": threading.Event(),
+                "backend": backend,
+                "cwd": cwd,
+                "provider_chat": provider_chat,
+            }
+            self._active[handle] = active
+            self._waking_cancel.discard(handle)
             model = row["model"]
             project = row["project"]
             provider_id = row["provider"]
@@ -1599,70 +1910,138 @@ class MasterService:
 
         # Provider turns can take minutes: never hold self._lock across them.
         try:
-            agent = _invoke_backend(
-                backend.resume,
-                cwd,
-                provider_chat,
-                model=model,
-                mcp_servers=agent_mcp_servers(self.board, handle, room),
-                credentials=provider_creds,
-            )
-            run = agent.send(text, model=model)
-            result = self._consume_run(run)
-        except MasterServiceError as exc:
-            with self._lock:
-                self._mark_error(handle, str(exc))
-            raise
-        except Exception as exc:
-            message = f"provider error: {exc}"
-            with self._lock:
-                self._mark_error(handle, message)
-            raise MasterServiceError(message) from None
+            def cancelled_result() -> dict[str, Any]:
+                return {
+                    "status": "cancelled",
+                    "reply": "",
+                    "tokens": None,
+                    "error": "",
+                    "tools": [],
+                }
 
-        status = result["status"]
-        reply = result["reply"]
-        tokens = result["tokens"]
-        now = self.board._now_iso()
-        if status in ("error", "failed"):
-            message = result.get("error") or "provider turn failed"
-            with self._lock:
-                self._mark_error(handle, message, now=now)
-            raise MasterServiceError(f"provider error from {handle}: {message}")
+            result: dict[str, Any] | None = None
+            error_to_raise: MasterServiceError | None = None
+            if active.get("cancel_requested"):
+                result = cancelled_result()
+            else:
+                try:
+                    agent = _invoke_backend(
+                        backend.resume,
+                        cwd,
+                        provider_chat,
+                        model=model,
+                        mcp_servers=agent_mcp_servers(self.board, handle, room),
+                        credentials=provider_creds,
+                    )
+                    if active.get("cancel_requested"):
+                        result = cancelled_result()
+                    else:
+                        run = agent.send(sent_text, model=model)
+                        with self._lock:
+                            active["run"] = run
+                            cancel_now = bool(active.get("cancel_requested"))
+                        if cancel_now:
+                            self._cancel_active(backend, run, cwd, provider_chat)
+                        try:
+                            result = self._consume_run(run, handle)
+                        finally:
+                            self._live_tools.pop(handle, None)
+                except MasterServiceError as exc:
+                    if active.get("cancel_requested"):
+                        result = cancelled_result()
+                    else:
+                        with self._lock:
+                            self._mark_error(handle, str(exc))
+                        error_to_raise = exc
+                except Exception as exc:
+                    if active.get("cancel_requested"):
+                        result = cancelled_result()
+                    else:
+                        message = f"provider error: {exc}"
+                        with self._lock:
+                            self._mark_error(handle, message)
+                        error_to_raise = MasterServiceError(message)
 
-        def finish(con):
-            con.execute(
-                "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
-                "last_error = NULL, last_run_at = ? WHERE handle = ? AND state = 'running'",
-                (now, handle),
-            )
-            if tokens is not None:
+            if error_to_raise is not None:
+                raise error_to_raise
+            assert result is not None
+            status = result["status"]
+            reply = result["reply"]
+            tokens = result["tokens"]
+            now = self.board._now_iso()
+
+            if status == "cancelled":
+                def finish_cancelled(con):
+                    con.execute(
+                        "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                        "last_error = NULL, last_run_at = ? WHERE handle = ? AND state = 'running'",
+                        (now, handle),
+                    )
+                    if tokens is not None:
+                        con.execute(
+                            "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (now, handle, project, provider_id, model, int(tokens)),
+                        )
+
+                with self._lock:
+                    self.board._write(finish_cancelled)
+                    agent_row = self._get_agent(handle)
+                return {
+                    "handle": handle,
+                    "reply": "",
+                    "status": "cancelled",
+                    "tokens": tokens,
+                    "usage": {"total_tokens": int(tokens)} if tokens is not None else None,
+                    "last_run_at": now,
+                    "agent": agent_row,
+                }
+
+            if status in ("error", "failed"):
+                message = result.get("error") or "provider turn failed"
+                with self._lock:
+                    self._mark_error(handle, message, now=now)
+                raise MasterServiceError(f"provider error from {handle}: {message}")
+
+            def finish(con):
                 con.execute(
-                    "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (now, handle, project, provider_id, model, int(tokens)),
+                    "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                    "last_error = NULL, last_run_at = ? WHERE handle = ? AND state = 'running'",
+                    (now, handle),
                 )
-            # Errors since the last reply are resolved by this one; drop them like the card does.
-            con.execute(
-                "DELETE FROM owned_turns WHERE handle = ? AND role = 'error' AND id > "
-                "COALESCE((SELECT MAX(id) FROM owned_turns WHERE handle = ? AND role = 'assistant'), 0)",
-                (handle, handle),
-            )
-            self._record_turn(
-                con, handle, "assistant", reply, tools=result.get("tools"), tokens=tokens, at=now
-            )
+                if tokens is not None:
+                    con.execute(
+                        "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (now, handle, project, provider_id, model, int(tokens)),
+                    )
+                # Errors since the last reply are resolved by this one; drop them like the card does.
+                con.execute(
+                    "DELETE FROM owned_turns WHERE handle = ? AND role = 'error' AND id > "
+                    "COALESCE((SELECT MAX(id) FROM owned_turns WHERE handle = ? AND role = 'assistant'), 0)",
+                    (handle, handle),
+                )
+                self._record_turn(
+                    con, handle, "assistant", reply, tools=result.get("tools"), tokens=tokens, at=now
+                )
 
-        with self._lock:
-            self.board._write(finish)
-            agent_row = self._get_agent(handle)
-        return {
-            "handle": handle,
-            "reply": reply,
-            "status": status,
-            "tokens": tokens,
-            "usage": {"total_tokens": int(tokens)} if tokens is not None else None,
-            "last_run_at": now,
-            "agent": agent_row,
-        }
+            with self._lock:
+                self.board._write(finish)
+                agent_row = self._get_agent(handle)
+            return {
+                "handle": handle,
+                "reply": reply,
+                "status": status,
+                "tokens": tokens,
+                "usage": {"total_tokens": int(tokens)} if tokens is not None else None,
+                "last_run_at": now,
+                "agent": agent_row,
+            }
+        finally:
+            with self._lock:
+                if self._active.get(handle) is active:
+                    self._active.pop(handle, None)
+                active["done"].set()
 
     def retire(self, handle: Any, by: str = "human") -> dict[str, Any]:
         handle = self._norm(self.board._normalise_author, handle)
@@ -1758,11 +2137,31 @@ class MasterService:
                 return []
             self._budget_blocked = False
             woken = []
+            handles = []
             for agent, due in due_agents:
                 handle = agent["handle"]
                 self._wake_seen[handle] = max(row["seq"] for row in due)
                 self._waking.add(handle)
-                woken.append((handle, wake_prompt(handle, agent["room"], due)))
+                self._waking_cancel.discard(handle)
+                handles.append(handle)
+                woken.append((
+                    handle,
+                    wake_prompt(
+                        handle, agent["room"], due, budget=budget_prompt_text(self.board)
+                    ),
+                ))
+            if handles:
+                # Reserve running synchronously so /api/owned never shows a
+                # queued wake turn as idle while it is starting.
+                def reserve_wakes(con):
+                    for wake_handle in handles:
+                        con.execute(
+                            "UPDATE owned_agents SET state = 'running' "
+                            "WHERE handle = ? AND state = 'idle'",
+                            (wake_handle,),
+                        )
+
+                self.board._write(reserve_wakes)
 
         for handle, text in woken:
             if background:
@@ -1775,12 +2174,14 @@ class MasterService:
 
     def _run_wake(self, handle: str, text: str) -> None:
         try:
-            self.prompt(handle, text, source="wake")
+            self.prompt(handle, text, source="wake", _reserved=True)
         except Exception as exc:  # noqa: BLE001 - prompt already marks the agent stopped
             self.board.log(f"master service: waking {handle} failed: {exc}")
+            self._release_reservation(handle)
         finally:
             with self._lock:
                 self._waking.discard(handle)
+                self._waking_cancel.discard(handle)
 
     def close(self) -> None:
         self.stop_wake_loop()
@@ -1790,22 +2191,37 @@ class MasterService:
 
     # -- internals -------------------------------------------------------
 
-    def _consume_run(self, run: Any) -> dict[str, Any]:
+    def live_tools(self, handle: str) -> list[dict[str, Any]]:
+        """Tool calls of the turn running right now, oldest first."""
+        return [dict(event) for event in self._live_tools.get(handle, [])]
+
+    def _consume_run(self, run: Any, handle: str = "") -> dict[str, Any]:
         reply_parts: list[str] = []
         usage_tokens: int | None = None
         status = ""
         error_text = ""
-        tools: list[str] = []
-        seen_calls: set[str] = set()
+        tools: list[dict[str, Any]] = []
+        by_call: dict[str, dict[str, Any]] = {}
+        if handle:
+            self._live_tools[handle] = tools
         for message in run.messages() or ():
             message_type = _msg_field(message, "type")
             if message_type == "tool_call":
                 name = str(_msg_field(message, "name") or "tool")
                 call_id = str(_msg_field(message, "call_id") or "")
-                if (not call_id or call_id not in seen_calls) and len(tools) < 200:
-                    tools.append(name)
-                if call_id:
-                    seen_calls.add(call_id)
+                args = _msg_field(message, "args")
+                tool_status = str(_msg_field(message, "status") or "running").lower()
+                event = by_call.get(call_id) if call_id else None
+                if event is None:
+                    if len(tools) >= 200:
+                        continue
+                    event = _tool_event(name, args)
+                    tools.append(event)
+                    if call_id:
+                        by_call[call_id] = event
+                elif isinstance(args, dict) and args:
+                    event.update(_tool_event(name, args))
+                event["status"] = tool_status
             elif message_type == "usage":
                 tokens = usage_total_tokens(_msg_field(message, "usage"))
                 if tokens:

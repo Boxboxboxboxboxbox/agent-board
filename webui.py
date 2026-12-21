@@ -395,6 +395,27 @@ class BoardHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _with_attachments(self, text, attachments):
+        """Append uploaded files to an owned-agent prompt as absolute paths it can open."""
+        if not attachments:
+            return text
+        if not isinstance(attachments, list):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "attachments must be an array")
+        lines = []
+        for item in attachments[:20]:
+            stored = item.get("id") if isinstance(item, dict) else item
+            if not isinstance(stored, str) or not stored or "/" in stored or "\\" in stored or stored.startswith("."):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "attachments: each entry needs an uploaded file id")
+            path = (self.board.HOME / UPLOAD_DIRNAME / stored).resolve()
+            if not path.is_file():
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"attachment {stored} was not found; upload it again")
+            kind = "image" if (mimetypes.guess_type(stored)[0] or "").startswith("image/") else "file"
+            name = item.get("name") if isinstance(item, dict) and isinstance(item.get("name"), str) else stored
+            lines.append(f"- {path} ({kind}: {name[:200]})")
+        block = "Attached files (open each path with your file-reading tool to see it):\n" + "\n".join(lines)
+        base = text.strip() if isinstance(text, str) else ""
+        return f"{base}\n\n{block}" if base else block
+
     def _remove_agent(self, raw_room: str, raw_author: str) -> dict:
         board = self.board
         try:
@@ -615,6 +636,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         HUMAN_AUTHOR,
                         handle=body.get("handle"),
                         role=body.get("role") or "worker",
+                        wait_brief=body.get("wait") is not False,
                     )
                     view = service.agent_view(agent)
                 except master.MasterServiceError as exc:
@@ -635,25 +657,34 @@ class BoardHandler(BaseHTTPRequestHandler):
                 agent = service.agent_view(service._get_agent(parts[2]))
             except master.MasterServiceError as exc:
                 raise ApiError(getattr(exc, "status", 400), str(exc)) from None
-            self._send_json(HTTPStatus.OK, {"ok": True, "turns": turns, "agent": agent})
+            live = service.live_tools(agent["handle"]) if hasattr(service, "live_tools") else []
+            self._send_json(HTTPStatus.OK, {"ok": True, "turns": turns, "agent": agent, "live_tools": live})
             return
 
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "owned":
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             handle, action = parts[2], parts[3]
-            if action not in ("prompt", "retire"):
+            if action not in ("prompt", "retire", "cancel", "stop"):
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
             body = self._read_json()
             service = self._owned()
             master = load_master_service()
             try:
+                if action in ("cancel", "stop"):
+                    agent = service.cancel(handle)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "cancelled": True, "agent": service.agent_view(agent)},
+                    )
+                    return
                 if action == "prompt":
                     text = body.get("text")
                     if text is None:
                         text = body.get("prompt")
                     if text is None:
                         text = body.get("body")
+                    text = self._with_attachments(text, body.get("attachments"))
                     if body.get("wait") is False:
                         agent = service.prompt_async(handle, text)
                         self._send_json(
