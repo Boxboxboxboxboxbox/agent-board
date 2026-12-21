@@ -7,7 +7,7 @@ posts are plain INSERTs: no server-side heuristics are reimplemented here.
 
 Commands
   projects list projects with their rooms, members, opens asks and claims
-  join   register a room and its purpose (optionally inside --project)
+  join   register a room and its purpose (--project is required for a new room)
   post   append a message (note|ask|task|answer|artifact|decision|status)
   read   show messages, cursor-friendly
   wait   block until a message newer than --since arrives
@@ -95,7 +95,7 @@ sessions
 
 examples
   board.py projects
-  board.py join proj-alpha --as codex --purpose "shared findings on the schema"
+  board.py join proj-alpha --as codex --project agent-board --purpose "shared findings on the schema"
   board.py join proj-ui --as codex --project agent-board --purpose "ui work"
   board.py inbox --as codex --project agent-board
   board.py post proj-alpha --as codex --kind note --body "projection returns 51 rows"
@@ -542,7 +542,7 @@ def cmd_join(args, conn):
             _, payload = srv.board_join(join_args)
         except srv.BoardError as exc:
             fail(str(exc))
-        project = payload.get("project") or "default"
+        project = payload.get("project") or ""
         if payload.get("created"):
             detail = "new room: %s" % (purpose or payload.get("purpose") or "(no purpose)")
         elif payload.get("purpose"):
@@ -903,7 +903,7 @@ def build_parser():
     join.add_argument("room")
     join.add_argument("--as", dest="author", required=True, help="your author name")
     join.add_argument("--purpose", default=None, help="one line: what this room is for")
-    join.add_argument("--project", default=None, help="project slug to create the room in")
+    join.add_argument("--project", default=None, help="project slug (required when creating a new room)")
     join.add_argument("--session", default=None, help="session id holding your author name (default AGENT_BOARD_SESSION)")
     join.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     join.set_defaults(func=cmd_join)

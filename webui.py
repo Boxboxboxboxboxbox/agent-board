@@ -680,12 +680,6 @@ class BoardHandler(BaseHTTPRequestHandler):
             project = board._normalise_project(raw_project)
         except board.BoardError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
-        if project == "default":
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST,
-                "the default project cannot be deleted; delete its rooms instead",
-            )
-
         def work(con):
             row = con.execute("SELECT id FROM projects WHERE id = ?", (project,)).fetchone()
             if row is None:
@@ -844,12 +838,19 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             handle, action = parts[2], parts[3]
-            if action not in ("prompt", "retire", "cancel", "stop"):
+            if action not in ("prompt", "retire", "cancel", "stop", "question"):
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
             body = self._read_json()
             service = self._owned()
             master = load_master_service()
             try:
+                if action == "question":
+                    form_id = body.get("form_id")
+                    if form_id is None:
+                        form_id = body.get("id")
+                    result = service.answer_question(handle, form_id, body.get("answers"))
+                    self._send_json(HTTPStatus.OK, {"ok": True, **result})
+                    return
                 if action in ("cancel", "stop"):
                     agent = service.cancel(handle)
                     self._send_json(
@@ -1443,7 +1444,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             rooms = []
             for row in room_rows:
                 item = dict(row)
-                item["project"] = item.get("project") or "default"
+                item["project"] = item.get("project")
                 item["open_asks"] = open_counts.get(item["id"], 0)
                 item["open_tasks"] = open_task_counts.get(item["id"], 0)
                 item["claims"] = claim_counts.get(item["project"], 0)

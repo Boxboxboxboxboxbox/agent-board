@@ -159,6 +159,7 @@ const state = {
   sidebarOpener: null,
   onboardPreview: '',
   promptCache: '',
+  connectCopyTimer: null,
   searchTimer: null,
   swarmOpen: false,
   swarmProject: '',
@@ -184,6 +185,11 @@ const state = {
   savingLimits: false,
   credentialBusy: false,
   installJobs: {},
+  tutorialOpen: false,
+  tutorialStep: 0,
+  tutorialOpener: null,
+  tutorialResume: null,
+  tutorialRestoreFocus: true,
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -656,9 +662,13 @@ function renderBrand(data) {
 }
 
 function bindBrandEvents() {
-  for (const id of ['#brand-open-btn', '#brand-open-btn-2', '#brand-start-btn', '#brand-start-btn-2']) {
+  for (const id of ['#brand-open-btn', '#brand-open-btn-2']) {
     const button = $(id);
     if (button) button.addEventListener('click', () => enterBoardFromBrand());
+  }
+  for (const id of ['#brand-start-btn', '#brand-start-btn-2']) {
+    const button = $(id);
+    if (button) button.addEventListener('click', () => startBoardTutorial());
   }
   const see = $('#brand-see-btn');
   if (see) see.addEventListener('click', scrollBrandToShowcase);
@@ -976,6 +986,7 @@ function applyState(data) {
 
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
+  if (state.tutorialOpen) renderTutorial();
   if (state.swarmOpen || state.providersOpen || !state.owned) refreshOwned();
 }
 
@@ -1010,6 +1021,14 @@ function renderOnboarding(data) {
   const url = (data && data.url) || metaInfo().board_url;
   const boardUrlEl = $('#board-url');
   if (boardUrlEl) boardUrlEl.textContent = url.replace(/^https?:\/\//, '');
+  const projects = (data && Array.isArray(data.projects) && data.projects) || [];
+  const emptyProjects = projects.length === 0;
+  const emptyEl = $('#onboard-empty-projects');
+  if (emptyEl) emptyEl.hidden = !emptyProjects;
+  const form = $('#onboard-form');
+  if (form) form.hidden = emptyProjects;
+  const stepTitle = $('#onboard-step1');
+  if (stepTitle) stepTitle.textContent = emptyProjects ? 'Create your first project' : 'Open your first room';
 }
 
 function applyProjectCollapsed(projectId, collapsed) {
@@ -1045,17 +1064,21 @@ function populateProjectSelect(select, projects) {
   if (!select) return;
   const current = select.value;
   clear(select);
-  const options = projects.length ? projects : [{ id: 'default', name: 'Default' }];
-  for (const project of options) {
+  for (const project of projects) {
     select.appendChild(el('option', { value: project.id }, project.name || project.id));
   }
-  const fallback = options.some((project) => project.id === 'default') ? 'default' : options[0].id;
-  select.value = current && options.some((project) => project.id === current) ? current : fallback;
+  select.disabled = projects.length === 0;
+  select.value =
+    current && projects.some((project) => project.id === current)
+      ? current
+      : projects.length
+        ? projects[0].id
+        : '';
   refreshCustomSelect(select);
 }
 
 function syncProjectSelects(projects) {
-  const options = projects.length ? projects : [{ id: 'default', name: 'Default' }];
+  const options = Array.isArray(projects) ? projects : [];
   const signature = JSON.stringify(options.map((project) => [project.id, project.name || project.id]));
   if (signature === state.projectSelectsSig) return;
   state.projectSelectsSig = signature;
@@ -1145,17 +1168,17 @@ function renderRooms(rooms, projects = []) {
     ...project,
     rooms: Array.isArray(project.rooms)
       ? project.rooms
-      : rooms.filter((room) => (room.project || 'default') === project.id),
+      : rooms.filter((room) => room.project === project.id),
   }));
   const grouped = new Set(projectGroups.map((project) => project.id));
   for (const room of rooms) {
-    const pid = room.project || 'default';
+    const pid = room.project || 'unknown';
     if (grouped.has(pid)) continue;
     grouped.add(pid);
     projectGroups.push({
       id: pid,
       name: pid,
-      rooms: rooms.filter((item) => (item.project || 'default') === pid),
+      rooms: rooms.filter((item) => (item.project || 'unknown') === pid),
     });
   }
 
@@ -1313,20 +1336,17 @@ function renderRooms(rooms, projects = []) {
       },
       icon('edit', 'icon icon-sm')
     );
-    const deleteBtn =
-      project.id === 'default'
-        ? null
-        : el(
-            'button',
-            {
-              type: 'button',
-              class: 'project-delete',
-              'aria-label': `Delete project ${label}`,
-              title: `Delete project ${label}`,
-              onclick: (event) => openDeleteProjectDialog(project.id, event.currentTarget),
-            },
-            icon('trash', 'icon icon-sm')
-          );
+    const deleteBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'project-delete',
+        'aria-label': `Delete project ${label}`,
+        title: `Delete project ${label}`,
+        onclick: (event) => openDeleteProjectDialog(project.id, event.currentTarget),
+      },
+      icon('trash', 'icon icon-sm')
+    );
     const metaRow = meta
       ? el(
           'div',
@@ -1488,12 +1508,17 @@ function renderTopbar(room, hasRooms) {
   }
 
   if (state.swarmOpen) {
-    const project = projectList().find((item) => item.id === state.swarmProject);
+    const projects = projectList();
+    const project = projects.find((item) => item.id === state.swarmProject) || projects[0] || null;
     const label = (project && (project.name || project.id)) || state.swarmProject || 'Swarm';
     eyebrow.textContent = 'Swarm manager';
     title.textContent = label;
     const parts = [project && project.root_path, project && project.purpose].filter(Boolean);
-    purpose.textContent = parts.length ? parts.join(' · ') : 'Owned agents for this project.';
+    purpose.textContent = !projects.length
+      ? 'Create a project first to add owned agents.'
+      : parts.length
+        ? parts.join(' · ')
+        : 'Owned agents for this project.';
     purpose.title = purpose.textContent;
     if (editPurpose) editPurpose.hidden = true;
     setSwarmControls('swarm');
@@ -1515,9 +1540,9 @@ function renderTopbar(room, hasRooms) {
     purpose.title = room.purpose || '';
     if (editPurpose) editPurpose.hidden = false;
     if (hasRooms) {
-      const projectId = room.project || 'default';
+      const projectId = room.project || '';
       const project = projectList().find((item) => item.id === projectId);
-      const projectLabel = (project && (project.name || project.id)) || projectId;
+      const projectLabel = (project && (project.name || project.id)) || projectId || 'Project';
       const openLabel = $('#swarm-open-label');
       if (openLabel) openLabel.textContent = `Swarm: ${projectLabel}`;
       if (swarmOpenBtn) swarmOpenBtn.title = `Open swarm manager for ${projectLabel}`;
@@ -1527,7 +1552,9 @@ function renderTopbar(room, hasRooms) {
   } else if (!hasRooms) {
     eyebrow.textContent = 'Setup';
     title.textContent = 'Set up your board';
-    purpose.textContent = 'Open a room, then hand the prompt to your first agent.';
+    purpose.textContent = projectList().length
+      ? 'Open a room, then hand the prompt to your first agent.'
+      : 'Create a project to group rooms, file claims and swarm agents.';
     purpose.title = '';
     if (editPurpose) editPurpose.hidden = true;
     document.title = 'agent-board · command deck';
@@ -4341,7 +4368,7 @@ function promptProject(room) {
   const current = currentRoom();
   if (current && current.id === room && current.project) return current.project;
   const match = ((state.data && state.data.rooms) || []).find((item) => item.id === room);
-  return (match && match.project) || 'default';
+  return (match && match.project) || '';
 }
 
 function idleCommand(meta, room, author) {
@@ -4464,7 +4491,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
   ].join('\n');
 }
 
-function buildClientSetup(client, author, room, meta, purpose, project = 'default', instructions = '') {
+function buildClientSetup(client, author, room, meta, purpose, project = '', instructions = '') {
   const isCursor = client === 'cursor';
   const commands = isCursor
     ? [
@@ -4568,6 +4595,12 @@ function updateConnectPrompt() {
   $('#connect-prompt').textContent = text;
   $('#connect-tab-label').textContent = copy.label;
   $('#connect-tab-note').textContent = copy.note;
+  if (state.connectCopyTimer) {
+    window.clearTimeout(state.connectCopyTimer);
+    state.connectCopyTimer = null;
+    const copyLabel = $('#connect-copy-label');
+    if (copyLabel) copyLabel.textContent = 'Copy prompt';
+  }
 }
 
 function setConnectTab(tab, updatePrompt = true) {
@@ -4615,6 +4648,297 @@ function openConnectDialog(options = {}) {
 function closeConnectDialog() {
   const dialog = $('#connect-dialog');
   if (dialog.open) dialog.close();
+}
+
+// --------------------------------------------------------------------------- guided board tour
+
+const TUTORIAL_STEPS = [
+  {
+    title: 'Create a project',
+    summary: 'Projects group rooms, share file claims and hold swarm agents. Start with the repo you want to work in.',
+    copy: 'A project is the container for your work. Give it a name, an optional purpose and an optional root path so agents start in the right folder.',
+  },
+  {
+    title: 'Open a room',
+    summary: 'Rooms are topic channels inside a project. Each task or conversation gets its own room.',
+    copy: 'Create a room inside your project. The human and agents share its timeline, open asks, tasks and private notes.',
+  },
+  {
+    title: 'Connect an agent',
+    summary: 'Copy a ready-made prompt and paste it into any AI chat or terminal.',
+    copy: 'Open the Connect agent panel, pick an agent handle and room, then copy the prompt. It includes the board URL, working rules and the idle command.',
+  },
+  {
+    title: 'Start a swarm',
+    summary: 'Owned agents work per project. Add a master agent or workers from the swarm manager.',
+    copy: 'The swarm manager runs owned agents for a project. Spawn a master agent to coordinate work, or add workers that wake when they get mail.',
+  },
+];
+
+function tutorialTargetProject() {
+  const projects = projectList();
+  const room = currentRoom();
+  if (room && room.project) {
+    const found = projects.find((project) => project.id === room.project);
+    if (found) return found;
+  }
+  return projects[0] || null;
+}
+
+function tutorialTargetRoom(projectId) {
+  const rooms = (state.data && state.data.rooms) || [];
+  const current = currentRoom();
+  if (current && current.project === projectId) return current;
+  return rooms.find((room) => room.project === projectId) || rooms[0] || null;
+}
+
+function tutorialCopy(step) {
+  const projects = projectList();
+  const rooms = (state.data && state.data.rooms) || [];
+  const project = tutorialTargetProject();
+  const projectLabel = project ? project.name || project.id : '';
+  if (step === 0) {
+    return {
+      status: projects.length
+        ? `${projects.length} project${projects.length === 1 ? '' : 's'} on this board.`
+        : 'No projects yet. Create one to start.',
+      actionLabel: projects.length ? 'Create another project' : 'Create project',
+      actionHint: 'Opens the new project dialog.',
+    };
+  }
+  if (step === 1) {
+    return {
+      status: projects.length
+        ? `${projects.length} project${projects.length === 1 ? '' : 's'} and ${rooms.length} room${rooms.length === 1 ? '' : 's'} on this board.`
+        : 'No projects yet. Create a project first.',
+      actionLabel: projects.length ? 'Create room' : 'Create project first',
+      actionHint: projects.length ? `Adds a room to ${projectLabel}.` : 'Rooms live inside a project.',
+    };
+  }
+  if (step === 2) {
+    const room = project ? tutorialTargetRoom(project.id) : null;
+    return {
+      status: room
+        ? `Ready to connect an agent to #${room.id}.`
+        : projects.length
+          ? 'No rooms yet. Create a room first.'
+          : 'No projects yet. Create a project first.',
+      actionLabel: room ? 'Open Connect agent' : projects.length ? 'Create room first' : 'Create project first',
+      actionHint: room ? `Copies a prompt for #${room.id}.` : 'The prompt needs a room to connect to.',
+    };
+  }
+  const owned = project ? projectOwnedAgents(project.id) : [];
+  return {
+    status: !projects.length
+      ? 'No projects yet. Create a project first.'
+      : owned.length
+        ? `${owned.length} owned agent${owned.length === 1 ? '' : 's'} in ${projectLabel}.`
+        : `No owned agents in ${projectLabel} yet.`,
+    actionLabel: projects.length ? 'Open swarm' : 'Create project first',
+    actionHint: projects.length ? `Opens the swarm manager for ${projectLabel}.` : 'The swarm works per project.',
+  };
+}
+
+function renderTutorial() {
+  const dialog = $('#tutorial-dialog');
+  if (!dialog) return;
+  const step = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, state.tutorialStep));
+  state.tutorialStep = step;
+  const info = TUTORIAL_STEPS[step];
+  const copy = tutorialCopy(step);
+  const set = (selector, value) => {
+    const node = $(selector, dialog);
+    if (node) node.textContent = value;
+  };
+  set('#tutorial-eyebrow', `Board tour · Step ${step + 1} of ${TUTORIAL_STEPS.length}`);
+  set('#tutorial-title', info.title);
+  set('#tutorial-summary', info.summary);
+  set('#tutorial-step-copy', info.copy);
+  set('#tutorial-step-status', copy.status);
+  set('#tutorial-action-btn', copy.actionLabel);
+  set('#tutorial-action-hint', copy.actionHint);
+  $$('.tutorial-progress-step', dialog).forEach((node, index) => {
+    const active = index === step;
+    node.classList.toggle('is-active', active);
+    node.classList.toggle('is-done', index < step);
+    if (active) node.setAttribute('aria-current', 'step');
+    else node.removeAttribute('aria-current');
+  });
+  const back = $('#tutorial-back', dialog);
+  if (back) back.disabled = step === 0;
+  const next = $('#tutorial-next', dialog);
+  if (next) next.textContent = step === TUTORIAL_STEPS.length - 1 ? 'Finish' : 'Next';
+}
+
+function tutorialFallbackOpener(opener) {
+  if (!opener) return null;
+  if (opener.closest && opener.closest('#brand-page')) return $('#main');
+  if (opener.closest && opener.closest('#sidebar') && window.innerWidth <= 1020) return $('#main');
+  return opener;
+}
+
+function isVisibleFocusTarget(node) {
+  return Boolean(node && document.contains(node) && node.getClientRects().length);
+}
+
+function openTutorialDialog(step = 0, options = {}) {
+  const dialog = $('#tutorial-dialog');
+  if (!dialog) return;
+  if (state.brandOpen) enterBoardFromBrand();
+  closeSidebar({ restoreFocus: false });
+  const preferred = tutorialFallbackOpener(
+    options.opener || state.tutorialOpener || document.activeElement
+  );
+  if (!dialog.open) {
+    state.tutorialOpener =
+      preferred && preferred !== document.body && isVisibleFocusTarget(preferred) ? preferred : $('#main');
+  }
+  state.tutorialOpen = true;
+  state.tutorialStep = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, Number(step) || 0));
+  renderTutorial();
+  state.tutorialRestoreFocus = true;
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    const title = $('#tutorial-title');
+    if (title) title.focus({ preventScroll: true });
+  }, 0);
+}
+
+function closeTutorialDialog({ restoreFocus = true } = {}) {
+  state.tutorialOpen = false;
+  const dialog = $('#tutorial-dialog');
+  if (dialog && dialog.open) {
+    state.tutorialRestoreFocus = restoreFocus;
+    dialog.close();
+  }
+}
+
+function tutorialSetStep(step) {
+  const next = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, step));
+  state.tutorialStep = next;
+  renderTutorial();
+  const title = $('#tutorial-title');
+  if (title) title.focus({ preventScroll: true });
+  announce(`${TUTORIAL_STEPS[next].title}. Step ${next + 1} of ${TUTORIAL_STEPS.length}.`);
+}
+
+function takeTutorialFlow(kind) {
+  const flow = state.tutorialResume;
+  if (!flow || (kind && flow.kind !== kind)) return null;
+  state.tutorialResume = null;
+  return flow;
+}
+
+function beginTutorialFlow(kind) {
+  const step = state.tutorialStep;
+  const project = tutorialTargetProject();
+  const flow = {
+    kind,
+    fromStep: step,
+    nextStep: kind === 'project' ? 1 : kind === 'room' ? 2 : 3,
+    projectId: project ? project.id : '',
+  };
+  state.tutorialResume = flow;
+  closeTutorialDialog({ restoreFocus: false });
+  if (kind === 'project') {
+    openProjectDialog();
+  } else if (kind === 'room') {
+    openRoomDialog(flow.projectId || undefined);
+  } else if (kind === 'connect') {
+    const room = tutorialTargetRoom(flow.projectId);
+    openConnectDialog({ room: room ? room.id : state.selectedRoom, tab: 'agent' });
+  } else if (kind === 'swarm') {
+    state.tutorialResume = null;
+    openSwarm(flow.projectId);
+  }
+}
+
+function runTutorialAction() {
+  const step = state.tutorialStep;
+  const projects = projectList();
+  if (step === 0) {
+    beginTutorialFlow('project');
+    return;
+  }
+  if (step === 1) {
+    if (!projects.length) beginTutorialFlow('project');
+    else beginTutorialFlow('room');
+    return;
+  }
+  if (step === 2) {
+    if (!projects.length) {
+      beginTutorialFlow('project');
+      return;
+    }
+    const project = tutorialTargetProject();
+    if (!project || !tutorialTargetRoom(project.id)) beginTutorialFlow('room');
+    else beginTutorialFlow('connect');
+    return;
+  }
+  if (!projects.length) beginTutorialFlow('project');
+  else beginTutorialFlow('swarm');
+}
+
+function startBoardTutorial() {
+  if (state.brandOpen) enterBoardFromBrand();
+  openTutorialDialog(0);
+}
+
+function bindTutorialEvents() {
+  const dialog = $('#tutorial-dialog');
+  if (!dialog) return;
+  const closeBtn = $('#tutorial-close');
+  if (closeBtn) closeBtn.addEventListener('click', () => closeTutorialDialog());
+  const skip = $('#tutorial-skip');
+  if (skip) skip.addEventListener('click', () => closeTutorialDialog());
+  const back = $('#tutorial-back');
+  if (back) back.addEventListener('click', () => tutorialSetStep(state.tutorialStep - 1));
+  const next = $('#tutorial-next');
+  if (next) {
+    next.addEventListener('click', () => {
+      if (state.tutorialStep >= TUTORIAL_STEPS.length - 1) closeTutorialDialog();
+      else tutorialSetStep(state.tutorialStep + 1);
+    });
+  }
+  const action = $('#tutorial-action-btn');
+  if (action) action.addEventListener('click', runTutorialAction);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    closeTutorialDialog();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) closeTutorialDialog();
+  });
+  dialog.addEventListener('close', () => {
+    state.tutorialOpen = false;
+    const restore = state.tutorialRestoreFocus !== false;
+    state.tutorialRestoreFocus = true;
+    if (!restore) return;
+    const opener = tutorialFallbackOpener(state.tutorialOpener);
+    state.tutorialOpener = null;
+    if (isVisibleFocusTarget(opener)) opener.focus({ preventScroll: true });
+    else {
+      const main = $('#main');
+      if (main) main.focus({ preventScroll: true });
+    }
+  });
+  dialog.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      if (state.tutorialStep >= TUTORIAL_STEPS.length - 1) closeTutorialDialog();
+      else tutorialSetStep(state.tutorialStep + 1);
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      if (state.tutorialStep > 0) tutorialSetStep(state.tutorialStep - 1);
+    }
+  });
+  const onboardCreate = $('#onboard-create-project-btn');
+  if (onboardCreate) onboardCreate.addEventListener('click', () => openProjectDialog());
+  const swarmCreate = $('#swarm-create-project-btn');
+  if (swarmCreate) swarmCreate.addEventListener('click', () => openProjectDialog());
 }
 
 function copyAgentPromptForRoom(roomId) {
@@ -4670,18 +4994,24 @@ function openRoomDialog(projectId) {
   const inSidebar = opener && opener.closest && opener.closest('#sidebar');
   state.roomOpener = inSidebar && window.innerWidth <= 1020 ? $('#menu-btn') : opener;
   closeSidebar({ restoreFocus: false });
+  const select = $('#new-room-project');
+  const projects = projectList();
+  if (!projects.length) {
+    closeSidebar({ restoreFocus: false });
+    openProjectDialog();
+    showToast('Create a project first, then add a room.', 'success');
+    return;
+  }
   const dialog = $('#room-dialog');
   $('#room-form').reset();
   clearRoomFormError();
-  const select = $('#new-room-project');
-  const projects = projectList();
   populateProjectSelect(select, projects);
   const room = currentRoom();
-  const preferred = requested || (room && room.project) || 'default';
+  const preferred = requested || (room && room.project) || (projects[0] && projects[0].id) || '';
   if (requested && select && !Array.from(select.options).some((option) => option.value === requested)) {
     select.appendChild(el('option', { value: requested }, requested));
   }
-  if (select && Array.from(select.options).some((option) => option.value === preferred)) {
+  if (select && preferred && Array.from(select.options).some((option) => option.value === preferred)) {
     select.value = preferred;
   }
   refreshCustomSelect(select);
@@ -4839,6 +5169,7 @@ async function handleProjectSubmit(event) {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '');
+    const tutorialFlow = takeTutorialFlow('project');
     closeProjectDialog();
     expandProject(projectId);
     await refreshState({ silent: true });
@@ -4850,6 +5181,7 @@ async function handleProjectSubmit(event) {
       }
     }
     showToast(`Project ${created.name || name} is ready`, 'success');
+    if (tutorialFlow) openTutorialDialog(tutorialFlow.nextStep);
   } catch (err) {
     errorEl.textContent = err.message || 'Could not create the project.';
     errorEl.hidden = false;
@@ -5032,7 +5364,7 @@ async function confirmDeleteProject() {
   const label = (project && (project.name || project.id)) || projectId;
   const roomIds = new Set(
     ((project && project.rooms) || [])
-      .concat(((state.data && state.data.rooms) || []).filter((room) => (room.project || 'default') === projectId))
+      .concat(((state.data && state.data.rooms) || []).filter((room) => room.project === projectId))
       .map((room) => room.id)
   );
   const activeRoom = currentRoom();
@@ -5122,19 +5454,27 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
     input.focus();
     return;
   }
+  const project = projectInput && projectInput.value ? projectInput.value : '';
+  if (!project) {
+    errorEl.textContent = 'Create a project first, then add a room.';
+    errorEl.hidden = false;
+    const emptyButton = $('#onboard-create-project-btn');
+    if (emptyButton) emptyButton.focus();
+    return;
+  }
   setButtonBusy(button, true, 'Creating…');
   try {
-    const project = projectInput && projectInput.value ? projectInput.value : '';
     const body = {
       room: raw,
       purpose: purposeInput.value.trim(),
       author: HUMAN,
       session: HUMAN_SESSION,
+      project,
     };
-    if (project) body.project = project;
     const result = await api('/api/rooms', { method: 'POST', body });
     const createdId = (result && result.data && result.data.room) || raw;
-    const createdProject = (result && result.data && result.data.project) || project || 'default';
+    const createdProject = (result && result.data && result.data.project) || project;
+    const tutorialFlow = takeTutorialFlow('room');
     if (fromDialog) closeRoomDialog();
     else {
       input.value = '';
@@ -5153,8 +5493,11 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
     writeHash(createdId);
     await refreshState({ silent: true });
     showToast(`Room #${createdId} is ready`, 'success');
-    const main = $('#main');
-    if (main) main.focus({ preventScroll: true });
+    if (tutorialFlow) openTutorialDialog(tutorialFlow.nextStep);
+    else {
+      const main = $('#main');
+      if (main) main.focus({ preventScroll: true });
+    }
   } catch (err) {
     errorEl.textContent = err.message || 'Could not create the room.';
     errorEl.hidden = false;
@@ -5519,7 +5862,7 @@ function projectRooms(projectId) {
   const project = projectList().find((item) => item.id === projectId);
   const rooms = project && Array.isArray(project.rooms) ? project.rooms : [];
   if (rooms.length) return rooms;
-  return ((state.data && state.data.rooms) || []).filter((room) => (room.project || 'default') === projectId);
+  return ((state.data && state.data.rooms) || []).filter((room) => room.project === projectId);
 }
 
 function providerEntries(providers) {
@@ -5630,13 +5973,19 @@ function applySwarmView() {
 }
 
 function openSwarm(projectId, { focus = true } = {}) {
+  const projects = projectList();
   const pid = String(
     projectId ||
       state.swarmProject ||
       (currentRoom() && currentRoom().project) ||
-      (projectList()[0] && projectList()[0].id) ||
-      'default'
+      (projects[0] && projects[0].id) ||
+      ''
   );
+  if (!pid) {
+    openProjectDialog();
+    showToast('Create a project first, then open its swarm.', 'success');
+    return;
+  }
   if (state.brandOpen) {
     state.brandOpen = false;
     applyBrandView();
@@ -5696,7 +6045,8 @@ function providerSpawnBlock(info) {
 }
 
 function spawnBlockReason(projectId, options = {}) {
-  const pid = projectId || state.swarmProject || 'default';
+  const pid = projectId || state.swarmProject || '';
+  if (!pid || !projectList().some((project) => project.id === pid)) return 'Create a project first.';
   if (!state.owned) return 'Loading owned agents…';
   if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
   if (options.role !== 'master' && !projectRooms(pid).length) return 'This project has no rooms yet — create a room first.';
@@ -5715,8 +6065,29 @@ function spawnBlockReason(projectId, options = {}) {
 
 function renderSwarm() {
   if (!state.swarmOpen) return;
-  const pid = state.swarmProject || 'default';
-  const project = projectList().find((item) => item.id === pid) || { id: pid, name: pid, rooms: projectRooms(pid) };
+  const projects = projectList();
+  const emptyProjectsEl = $('#swarm-empty-projects');
+  const layoutEl = $('#swarm-layout');
+  const noProjects = projects.length === 0;
+  if (emptyProjectsEl) emptyProjectsEl.hidden = !noProjects;
+  if (layoutEl) layoutEl.hidden = noProjects;
+  if (noProjects) {
+    const banner = $('#swarm-banner');
+    if (banner) banner.hidden = true;
+    const reason = $('#swarm-spawn-reason');
+    if (reason) reason.hidden = true;
+    const sub = $('#swarm-subtitle');
+    if (sub) sub.textContent = 'Create a project to use the swarm manager.';
+    state.swarmSig = '';
+    return;
+  }
+  let pid = state.swarmProject || '';
+  let project = projects.find((item) => item.id === pid) || null;
+  if (!project) {
+    project = projects[0];
+    pid = project.id;
+    state.swarmProject = pid;
+  }
   const label = project.name || project.id;
   const payload = state.owned;
   const running = ownedServiceRunning();
@@ -6067,17 +6438,295 @@ function livePaneNode(kind, title, command, text) {
   );
 }
 
+let questionFormSeq = 0;
+
+function questionCardNode(handle, question) {
+  questionFormSeq += 1;
+  const baseId = `chat-question-${questionFormSeq}`;
+  const formId = String(question.id || '');
+  const title = String(question.title || 'Question');
+  const fields = (Array.isArray(question.fields) ? question.fields : []).filter((field) => field && field.key);
+  const form = el('form', {
+    class: 'chat-question',
+    dataset: { formId },
+    'aria-label': `${title} from @${handle}`,
+    novalidate: true,
+  });
+  form.appendChild(
+    el(
+      'div',
+      { class: 'chat-question-head' },
+      el('span', { class: 'chat-question-badge' }, 'Question'),
+      el('span', { class: 'chat-question-waiting', role: 'status' }, `Waiting for your answer · @${handle}`)
+    )
+  );
+  if (title && title !== 'Question') form.appendChild(el('h3', { class: 'chat-question-title' }, title));
+  const fieldNodes = [];
+  fields.forEach((field, fieldIndex) => {
+    const key = String(field.key);
+    const type = String(field.type || 'string').toLowerCase();
+    const label = String(field.title || key);
+    const description = field.description ? String(field.description) : '';
+    const options = (Array.isArray(field.options) ? field.options : []).filter(
+      (option) => option && (option.value !== undefined || option.label)
+    );
+    const multiple = type === 'multiselect';
+    const custom = Boolean(field.custom) && (type === 'string' || multiple);
+    const required = field.required !== false;
+    const fieldId = `${baseId}-f${fieldIndex}`;
+    const fieldset = el('fieldset', {
+      class: 'chat-question-field',
+      dataset: { key, type, required: required ? 'true' : 'false', title: label },
+    });
+    fieldset.appendChild(el('legend', {}, label));
+    if (description) {
+      fieldset.appendChild(el('p', { class: 'chat-question-desc', id: `${fieldId}-desc` }, description));
+    }
+
+    if (type === 'boolean') {
+      const group = el('div', { class: 'chat-question-options' });
+      [['true', 'Yes'], ['false', 'No']].forEach(([value, text], index) => {
+        const inputId = `${fieldId}-b${index}`;
+        group.appendChild(
+          el(
+            'label',
+            { class: 'chat-question-option', for: inputId },
+            el('input', {
+              type: 'radio',
+              id: inputId,
+              name: `${baseId}-${key}`,
+              value,
+              dataset: { option: 'true' },
+              required: required || null,
+            }),
+            el('span', { class: 'chat-question-option-label' }, text)
+          )
+        );
+      });
+      fieldset.appendChild(group);
+    } else if (type === 'number' || type === 'integer') {
+      fieldset.appendChild(
+        el('input', {
+          type: 'number',
+          class: 'chat-question-input',
+          id: `${fieldId}-num`,
+          step: type === 'integer' ? '1' : 'any',
+          inputmode: type === 'integer' ? 'numeric' : 'decimal',
+          placeholder: field.placeholder ? String(field.placeholder) : 'Enter a number',
+          dataset: { questionInput: 'number' },
+          required: required || null,
+          'aria-describedby': description ? `${fieldId}-desc` : null,
+        })
+      );
+    } else if (options.length) {
+      const inputType = multiple ? 'checkbox' : 'radio';
+      const group = el('div', { class: 'chat-question-options' });
+      options.forEach((option, optionIndex) => {
+        const value = String(option.value !== undefined && option.value !== null ? option.value : option.label || '');
+        const text = String(option.label || option.value || value);
+        const inputId = `${fieldId}-opt-${optionIndex}`;
+        group.appendChild(
+          el(
+            'label',
+            { class: 'chat-question-option', for: inputId },
+            el('input', {
+              type: inputType,
+              id: inputId,
+              name: multiple ? `${baseId}-${key}-${optionIndex}` : `${baseId}-${key}`,
+              value,
+              dataset: { option: 'true' },
+              required: inputType === 'radio' && required ? true : null,
+            }),
+            el(
+              'span',
+              { class: 'chat-question-option-body' },
+              el('span', { class: 'chat-question-option-label' }, text),
+              option.description ? el('span', { class: 'chat-question-option-desc' }, String(option.description)) : null
+            )
+          )
+        );
+      });
+      fieldset.appendChild(group);
+      if (custom) {
+        const customId = `${fieldId}-custom`;
+        const customInput = el('input', {
+          type: 'text',
+          class: 'chat-question-input',
+          id: customId,
+          placeholder: multiple ? 'Add your own answer' : 'Or type your own answer',
+          dataset: { customInput: 'true' },
+          maxlength: field.max_length ? String(field.max_length) : null,
+          autocomplete: 'off',
+        });
+        if (!multiple) {
+          customInput.addEventListener('input', () => {
+            if (!customInput.value.trim()) return;
+            for (const radio of group.querySelectorAll('input[type="radio"]')) radio.checked = false;
+          });
+          for (const radio of group.querySelectorAll('input[type="radio"]')) {
+            radio.addEventListener('change', () => {
+              if (radio.checked) customInput.value = '';
+            });
+          }
+        }
+        fieldset.appendChild(
+          el('label', { class: 'chat-question-custom-label', for: customId }, multiple ? 'Add your own answer (optional)' : 'Or type your own answer')
+        );
+        fieldset.appendChild(customInput);
+      }
+    } else {
+      const inputId = `${fieldId}-text`;
+      fieldset.appendChild(
+        el('input', {
+          type: 'text',
+          class: 'chat-question-input',
+          id: inputId,
+          placeholder: field.placeholder ? String(field.placeholder) : 'Type your answer',
+          dataset: { questionInput: 'text' },
+          required: required || null,
+          maxlength: field.max_length ? String(field.max_length) : null,
+          autocomplete: 'off',
+          'aria-describedby': description ? `${fieldId}-desc` : null,
+        })
+      );
+    }
+    fieldNodes.push(fieldset);
+    form.appendChild(fieldset);
+  });
+
+  const errorEl = el('p', { class: 'form-error chat-question-error', role: 'alert', hidden: true });
+  const submitBtn = el(
+    'button',
+    { class: 'btn btn-primary btn-small chat-question-submit', type: 'submit' },
+    icon('check', 'icon icon-sm'),
+    el('span', {}, 'Submit answer')
+  );
+  form.appendChild(errorEl);
+  form.appendChild(el('div', { class: 'chat-question-actions' }, submitBtn));
+
+  function showError(message, fieldset) {
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+    const target = fieldset ? fieldset.querySelector('input:not([disabled])') : null;
+    if (target) target.focus();
+    else submitBtn.focus();
+  }
+
+  function readAnswers() {
+    const answers = {};
+    for (const fieldset of fieldNodes) {
+      const key = fieldset.dataset.key;
+      const type = fieldset.dataset.type || 'string';
+      const required = fieldset.dataset.required !== 'false';
+      const label = fieldset.dataset.title || key;
+      if (type === 'boolean') {
+        const checked = fieldset.querySelector('input[type="radio"]:checked');
+        if (!checked) {
+          if (required) return { error: `Choose Yes or No for ${label}.`, fieldset };
+          continue;
+        }
+        answers[key] = checked.value === 'true';
+      } else if (type === 'number' || type === 'integer') {
+        const input = fieldset.querySelector('[data-question-input]');
+        const raw = input ? input.value.trim() : '';
+        if (!raw) {
+          if (required) return { error: `Enter a number for ${label}.`, fieldset };
+          continue;
+        }
+        const number = Number(raw);
+        if (!Number.isFinite(number) || (type === 'integer' && !Number.isInteger(number))) {
+          return { error: `Enter a ${type === 'integer' ? 'whole number' : 'number'} for ${label}.`, fieldset };
+        }
+        answers[key] = number;
+      } else if (type === 'multiselect') {
+        const picked = Array.from(fieldset.querySelectorAll('input[type="checkbox"][data-option]:checked')).map(
+          (input) => input.value
+        );
+        const customInput = fieldset.querySelector('[data-custom-input]');
+        const customText = customInput ? customInput.value.trim() : '';
+        if (customText && !picked.includes(customText)) picked.push(customText);
+        if (!picked.length && required) return { error: `Choose at least one option for ${label}.`, fieldset };
+        if (picked.length) answers[key] = picked;
+      } else {
+        const radios = Array.from(fieldset.querySelectorAll('input[type="radio"][data-option]'));
+        const customInput = fieldset.querySelector('[data-custom-input]');
+        const customText = customInput ? customInput.value.trim() : '';
+        if (radios.length) {
+          const chosen = radios.find((input) => input.checked);
+          const value = customText || (chosen ? chosen.value : '');
+          if (!value) {
+            if (required) return { error: `Choose an option for ${label}.`, fieldset };
+            continue;
+          }
+          answers[key] = value;
+        } else {
+          const input = fieldset.querySelector('[data-question-input]');
+          const value = input ? input.value.trim() : '';
+          if (!value) {
+            if (required) return { error: `Enter an answer for ${label}.`, fieldset };
+            continue;
+          }
+          answers[key] = value;
+        }
+      }
+    }
+    return { answers };
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (form.dataset.sending === 'true') return;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    const parsed = readAnswers();
+    if (parsed.error) {
+      showError(parsed.error, parsed.fieldset);
+      return;
+    }
+    if (!formId) {
+      showError('This question has no form id. Stop the turn and try again.');
+      return;
+    }
+    form.dataset.sending = 'true';
+    setButtonBusy(submitBtn, true, 'Sending…');
+    for (const control of form.querySelectorAll('input')) control.disabled = true;
+    try {
+      await ownedApi(`/api/owned/${encodeURIComponent(handle)}/question`, {
+        method: 'POST',
+        body: { form_id: formId, answers: parsed.answers },
+      });
+      form.dataset.sending = 'false';
+      form.classList.add('is-sent');
+      form.remove();
+    } catch (err) {
+      form.dataset.sending = 'false';
+      for (const control of form.querySelectorAll('input')) control.disabled = false;
+      setButtonBusy(submitBtn, false);
+      showError(err.message || 'Could not send the answer.');
+    }
+  });
+  return form;
+}
+
+function pendingQuestion(live) {
+  const raw = live && typeof live === 'object' ? live.pending_question : null;
+  if (!raw || typeof raw !== 'object' || !raw.id || !Array.isArray(raw.fields) || !raw.fields.length) return null;
+  return raw;
+}
+
 function chatLiveNode(handle, options) {
   const live = options.live && typeof options.live === 'object' ? options.live : {};
+  const question = pendingQuestion(live);
   const thinkingText = typeof live.thinking === 'string' ? live.thinking : '';
   const exec = live.exec && typeof live.exec === 'object' ? live.exec : null;
   const tools = toolEvents(live.tools || options.liveTools);
   const hasThinking = Boolean(thinkingText);
-  if (!hasThinking && !options.thinking && !exec && !tools.length) return null;
+  if (!question && !hasThinking && !options.thinking && !exec && !tools.length) return null;
   const nodes = [];
+  if (question) nodes.push(questionCardNode(handle, question));
   if (hasThinking) {
     nodes.push(livePaneNode('thinking', 'Thinking', null, thinkingText));
-  } else if (options.thinking && !exec) {
+  } else if (options.thinking && !exec && !question) {
     nodes.push(
       el(
         'div',
@@ -6103,10 +6752,17 @@ function chatLiveNode(handle, options) {
 
 function liveStateSig(live) {
   const value = live && typeof live === 'object' ? live : {};
+  const question = pendingQuestion(value);
+  // While a question is pending, the form stays mounted: only its id/content
+  // keys the signature, so polling never wipes the user's selections or text.
+  if (question) {
+    return JSON.stringify({ question: { id: question.id, title: question.title || '', fields: question.fields } });
+  }
   return JSON.stringify({
     thinking: typeof value.thinking === 'string' ? value.thinking : '',
     exec: value.exec && typeof value.exec === 'object' ? value.exec : null,
     tools: toolEvents(value.tools),
+    question: null,
   });
 }
 
@@ -6172,7 +6828,8 @@ function renderChatLog(container, turns, handle, options = {}) {
   }
   if (liveNode) {
     let liveEl = directChild(container, 'chat-live');
-    const lsig = `${options.thinking ? 1 : 0}:${liveStateSig(options.live || {})}`;
+    const questionActive = Boolean(pendingQuestion(options.live || {}));
+    const lsig = `${questionActive ? 'q' : options.thinking ? 1 : 0}:${liveStateSig(options.live || {})}`;
     if (!liveEl || liveEl.dataset.sig !== lsig) {
       liveNode.dataset.sig = lsig;
       if (liveEl) liveEl.replaceWith(liveNode);
@@ -6191,7 +6848,7 @@ function renderChatLog(container, turns, handle, options = {}) {
 
 function chatStore(handle) {
   if (!state.chatTurns) state.chatTurns = {};
-  if (!state.chatTurns[handle]) state.chatTurns[handle] = { turns: [], lastId: 0, loaded: false, agent: null, pending: false, pendingAfter: 0, live: { thinking: '', exec: null, tools: [], started_at: null } };
+  if (!state.chatTurns[handle]) state.chatTurns[handle] = { turns: [], lastId: 0, loaded: false, agent: null, pending: false, pendingAfter: 0, live: { thinking: '', exec: null, tools: [], started_at: null, pending_question: null } };
   return state.chatTurns[handle];
 }
 
@@ -6222,7 +6879,7 @@ async function fetchTurns(handle) {
   if (data && data.live && typeof data.live === 'object') {
     store.live = data.live;
   } else {
-    store.live = { thinking: '', exec: null, tools: Array.isArray(data && data.live_tools) ? data.live_tools : [], started_at: null };
+    store.live = { thinking: '', exec: null, tools: Array.isArray(data && data.live_tools) ? data.live_tools : [], started_at: null, pending_question: null };
   }
   store.liveTools = Array.isArray(store.live.tools) ? store.live.tools : [];
   if (data && data.agent) store.agent = data.agent;
@@ -6653,9 +7310,9 @@ function updateSpawnAvailability() {
 }
 
 function openSpawnDialog(projectId, opener, options = {}) {
-  const pid = projectId || state.swarmProject || 'default';
+  const pid = projectId || state.swarmProject || '';
   const dialog = $('#spawn-dialog');
-  if (!dialog) return;
+  if (!dialog || !pid) return;
   closeAllCustomDropdowns();
   state.spawnProject = pid;
   state.spawnRole = options.role === 'master' ? 'master' : 'worker';
@@ -8215,8 +8872,12 @@ function bindSwarmEvents() {
         (room && room.project) ||
         state.swarmProject ||
         (projectList()[0] && projectList()[0].id) ||
-        'default';
-      openSwarm(pid);
+        '';
+      if (pid) openSwarm(pid);
+      else {
+        openProjectDialog();
+        showToast('Create a project first, then open its swarm.', 'success');
+      }
     });
   }
   const back = $('#swarm-back-btn');
@@ -8686,12 +9347,16 @@ function bindEvents() {
     if (event.target === projectDialog && !state.creatingProject && !state.editingProject) closeProjectDialog();
   });
   projectDialog.addEventListener('close', () => {
-    if (state.projectOpener && document.contains(state.projectOpener)) {
-      state.projectOpener.focus();
-    }
+    const opener = state.projectOpener;
     state.projectOpener = null;
     state.editProjectId = '';
     state.editingProject = false;
+    const flow = takeTutorialFlow('project');
+    if (flow) {
+      window.setTimeout(() => openTutorialDialog(flow.fromStep), 0);
+      return;
+    }
+    if (opener && document.contains(opener)) opener.focus();
   });
   for (const id of ['#new-project-name', '#new-project-purpose', '#new-project-root']) {
     const node = $(id);
@@ -8711,8 +9376,14 @@ function bindEvents() {
     if (event.target === roomDialog) roomDialog.close();
   });
   roomDialog.addEventListener('close', () => {
-    if (state.roomOpener && document.contains(state.roomOpener)) state.roomOpener.focus();
+    const opener = state.roomOpener;
     state.roomOpener = null;
+    const flow = takeTutorialFlow('room');
+    if (flow) {
+      window.setTimeout(() => openTutorialDialog(flow.fromStep), 0);
+      return;
+    }
+    if (opener && document.contains(opener)) opener.focus();
   });
   $('#new-room-input').addEventListener('input', () => {
     $('#new-room-input').classList.remove('is-invalid');
@@ -8926,9 +9597,15 @@ function bindEvents() {
     if (event.target === connectDialog) connectDialog.close();
   });
   connectDialog.addEventListener('close', () => {
-    if (state.connectOpener && document.contains(state.connectOpener)) state.connectOpener.focus();
-    else $('#rail-connect-btn').focus();
+    const opener = state.connectOpener;
     state.connectOpener = null;
+    const flow = takeTutorialFlow('connect');
+    if (flow) {
+      window.setTimeout(() => openTutorialDialog(flow.nextStep), 0);
+      return;
+    }
+    if (opener && document.contains(opener)) opener.focus();
+    else $('#rail-connect-btn').focus();
   });
   $('#connect-author').addEventListener('input', updateConnectPrompt);
   $('#connect-room').addEventListener('input', updateConnectPrompt);
@@ -8949,20 +9626,23 @@ function bindEvents() {
     const target = $(`.tab-btn[data-tab="${TABS[next]}"]`);
     if (target) target.focus();
   });
-  $('#connect-copy-btn').addEventListener('click', async () => {
-    const button = $('#connect-copy-btn');
-    const label = $('#connect-copy-label');
-    const ok = await copyText(state.promptCache || $('#connect-prompt').textContent, 'Copied to clipboard');
-    if (ok) {
-      const original = label.textContent;
-      label.textContent = 'Copied';
-      window.setTimeout(() => {
-        label.textContent = original;
-      }, 1600);
-    }
-    button.focus();
-  });
-  $('#copy-url-btn').addEventListener('click', () => copyText(metaInfo().board_url, 'Board URL copied'));
+  const connectCopy = $('#connect-copy-btn');
+  if (connectCopy) {
+    connectCopy.addEventListener('click', async () => {
+      const button = $('#connect-copy-btn');
+      const label = $('#connect-copy-label');
+      const ok = await copyText(state.promptCache || $('#connect-prompt').textContent, 'Copied to clipboard');
+      if (ok && label) {
+        window.clearTimeout(state.connectCopyTimer);
+        label.textContent = 'Copied';
+        state.connectCopyTimer = window.setTimeout(() => {
+          label.textContent = 'Copy prompt';
+          state.connectCopyTimer = null;
+        }, 1600);
+      }
+      if (button) button.focus();
+    });
+  }
 
   // pinned messages
   const pinsDialog = $('#pins-dialog');
@@ -9571,6 +10251,7 @@ function init() {
   bindEvents();
   bindBrandEvents();
   bindSwarmEvents();
+  bindTutorialEvents();
   updateOnboardPreview();
   if (state.providersOpen) loadProvidersSettings();
   refreshState({ silent: false });

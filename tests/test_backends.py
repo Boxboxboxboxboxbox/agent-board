@@ -262,12 +262,15 @@ class _StubOpenCode:
         flavor: str = "desktop",
         require_auth: str | None = None,
         fail_mcp: bool = False,
+        ask_question: bool = False,
     ):
         self.flavor = flavor
         self.require_auth = require_auth
         self.fail_mcp = fail_mcp
+        self.ask_question = ask_question
         self.requests: list[dict] = []
         self.prompt_seen = threading.Event()
+        self.answer_seen = threading.Event()
         self.lock = threading.Lock()
         stub = self
 
@@ -358,8 +361,55 @@ class _StubOpenCode:
                         self.send_header("Cache-Control", "no-cache")
                         self.send_header("Connection", "close")
                         self.end_headers()
+                        def write_events(items) -> None:
+                            for event in items:
+                                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode("utf-8"))
+                                self.wfile.flush()
+
                         try:
                             stub.prompt_seen.wait(timeout=5.0)
+                            if stub.ask_question:
+                                write_events([
+                                    {
+                                        "type": "form.created",
+                                        "data": {
+                                            "form": {
+                                                "id": "frm_1",
+                                                "sessionID": "sess-1",
+                                                "title": "Questions",
+                                                "metadata": {
+                                                    "kind": "question",
+                                                    "tool": {"messageID": "msg_1", "id": "call_1"},
+                                                },
+                                                "fields": [
+                                                    {
+                                                        "key": "q0",
+                                                        "type": "string",
+                                                        "title": "Color",
+                                                        "description": "Which color do you like?",
+                                                        "required": True,
+                                                        "custom": True,
+                                                        "options": [
+                                                            {"value": "Red", "label": "Red", "description": "Choose red."},
+                                                            {"value": "Blue", "label": "Blue", "description": "Choose blue."},
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        },
+                                    }
+                                ])
+                                stub.answer_seen.wait(timeout=5.0)
+                                write_events([
+                                    {
+                                        "type": "form.replied",
+                                        "data": {
+                                            "id": "frm_1",
+                                            "sessionID": "sess-1",
+                                            "answer": {"q0": "Blue"},
+                                        },
+                                    }
+                                ])
                             events = [
                                 {
                                     "type": "session.text.delta",
@@ -386,9 +436,7 @@ class _StubOpenCode:
                                     "data": {"sessionID": "sess-1"},
                                 },
                             ]
-                            for event in events:
-                                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode("utf-8"))
-                                self.wfile.flush()
+                            write_events(events)
                         except (BrokenPipeError, ConnectionResetError):
                             pass
                         self.close_connection = True
@@ -431,6 +479,10 @@ class _StubOpenCode:
                         return
                     if path == "/api/session/sess-1/prompt":
                         stub.prompt_seen.set()
+                        self._send_json(200, {})
+                        return
+                    if path == "/api/session/sess-1/form/frm_1/reply":
+                        stub.answer_seen.set()
                         self._send_json(200, {})
                         return
                     if path == "/api/session/sess-1/interrupt":
@@ -586,6 +638,55 @@ class OpenCodeBackendTest(unittest.TestCase):
             self.assertEqual(req["headers"].get("authorization"), expected_auth, req["path"])
         prompt_req = next(req for req in stub.requests if req["path"] == "/api/session/sess-1/prompt")
         self.assertEqual(prompt_req["body"], {"text": "hello"})
+
+    def test_desktop_question_form_answer_round_trip(self):
+        stub = _StubOpenCode(flavor="desktop", ask_question=True)
+        self.addCleanup(stub.close)
+        backend = create_backend(
+            "opencode",
+            {"base_url": stub.url, "auto_start": False, "model": "opencode/test-model"},
+        )
+        backend.connect(self.cwd)
+        agent = backend.create(self.cwd, model="opencode/test-model")
+        run = agent.send("ask me", model="opencode/test-model")
+        messages = []
+        thread = threading.Thread(
+            target=lambda: messages.extend(list(run.messages())), daemon=True
+        )
+        thread.start()
+        deadline = time.time() + 5
+        while time.time() < deadline and run.pending_question is None:
+            time.sleep(0.02)
+        pending = run.pending_question
+        self.assertIsNotNone(pending, "form.created did not set pending_question")
+        self.assertEqual((pending["id"], pending["title"]), ("frm_1", "Questions"))
+        field = pending["fields"][0]
+        self.assertEqual(
+            (field["key"], field["type"], field["title"], field["description"]),
+            ("q0", "string", "Color", "Which color do you like?"),
+        )
+        self.assertEqual(
+            [(o["value"], o["label"]) for o in field["options"]],
+            [("Red", "Red"), ("Blue", "Blue")],
+        )
+        self.assertTrue(field["custom"])
+        with self.assertRaises(RuntimeError):
+            run.answer_question("frm_missing", {"q0": "Blue"})
+        self.assertIsNotNone(run.pending_question)
+        reply = run.answer_question("frm_1", {"q0": "Blue"})
+        self.assertEqual(reply, {"q0": "Blue"})
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("Hello world", _assistant_texts(messages))
+        self.assertEqual(run.status, "finished")
+        self.assertIsNone(run.pending_question)
+        reply_req = next(
+            req
+            for req in stub.requests
+            if urlparse(req["path"]).path == "/api/session/sess-1/form/frm_1/reply"
+        )
+        self.assertEqual(reply_req["body"], {"answer": {"q0": "Blue"}})
+        backend.close()
 
     def test_classic_flow_with_stub_server_reports_usage(self):
         stub = _StubOpenCode(flavor="classic")

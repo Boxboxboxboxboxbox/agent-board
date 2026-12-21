@@ -963,6 +963,19 @@ def snapshot(
 
     rows, active = board_module._read(db_read)
     per_handle, tokens_hour = _tokens_last_hour(board_module)
+    owned_views: list[dict[str, Any]] = []
+    for row in rows:
+        view = owned_public_view(row, per_handle.get(row["handle"], 0))
+        pending_question = None
+        if service is not None and hasattr(service, "live_state"):
+            try:
+                live = service.live_state(row["handle"])
+            except Exception:
+                live = None
+            if isinstance(live, dict) and isinstance(live.get("pending_question"), dict):
+                pending_question = live["pending_question"]
+        view["pending_question"] = pending_question
+        owned_views.append(view)
     providers: dict[str, dict[str, Any]] = {}
     provider_ids = sorted(set(limits["providers"]) | set(credentials))
     for provider_id in provider_ids:
@@ -977,7 +990,7 @@ def snapshot(
             "tokens_per_hour": int(limits["tokens_per_hour"]),
         },
         "providers": providers,
-        "owned": [owned_public_view(row, per_handle.get(row["handle"], 0)) for row in rows],
+        "owned": owned_views,
         "config_error": config_error,
     }
 
@@ -1024,8 +1037,10 @@ def agent_first_prompt(
     if role == "master":
         intro = (
             f"you are {handle}, the master agent of project {project or 'this project'}, with "
-            f"home room #{room}. The master never implements changes itself: it answers questions "
-            "and coordinates only, and never edits files, runs commands or builds features itself. "
+            f"home room #{room}. By default the master must not do implementation work itself: "
+            "do not edit files, run commands or build features unless the human explicitly "
+            "tells you to. Otherwise you answer questions and coordinate the project by "
+            "delegating work to project agents. "
             "The human talks to you directly from the board's Swarm page: answer them in your "
             "reply and use board_inbox, board_read and board_post to follow and coordinate the "
             "project's rooms. When the human asks for work, post a kind=task to the project's "
@@ -1715,6 +1730,9 @@ class MasterService:
                 state_busy = row.get("state") == "running"
                 if active_busy:
                     active["cancel_requested"] = True
+                    live = self._live_state.get(handle)
+                    if isinstance(live, dict):
+                        live.pop("pending_question", None)
                     done = active["done"]
                     run = active.get("run")
                     backend = active.get("backend") or self._backends.get(handle)
@@ -1782,6 +1800,58 @@ class MasterService:
         self._interrupt_turn(handle, wait=True, wait_waking=True)
         with self._lock:
             return self._get_agent(handle)
+
+    def answer_question(self, handle: Any, form_id: Any, answers: Any) -> dict[str, Any]:
+        """Answer the pending question form of the handle's active turn."""
+        handle = self._norm(self.board._normalise_author, handle)
+        wanted = str(form_id or "").strip()
+        with self._lock:
+            row = self._get_agent(handle)
+            active = self._active.get(handle)
+            if active is None or active["done"].is_set() or active.get("cancel_requested"):
+                raise MasterServiceError(f"owned agent {handle} has no pending question", 409)
+            run = active.get("run")
+            pending = getattr(run, "pending_question", None) if run is not None else None
+            if not isinstance(pending, dict):
+                raise MasterServiceError(f"owned agent {handle} has no pending question", 409)
+            if not wanted:
+                raise MasterServiceError("form_id is required", 400)
+            if str(pending.get("id") or "") != wanted:
+                raise MasterServiceError(
+                    f"question form {wanted} is stale or no longer pending", 409
+                )
+            if not isinstance(answers, dict) or not answers:
+                raise MasterServiceError("answers must be a non-empty object", 400)
+            answer_fn = getattr(run, "answer_question", None)
+            if not callable(answer_fn):
+                raise MasterServiceError(
+                    f"provider {row['provider']} does not support interactive questions", 409
+                )
+        try:
+            normalized = answer_fn(wanted, answers)
+        except MasterServiceError:
+            raise
+        except Exception as exc:
+            message = str(exc) or "could not answer question"
+            if isinstance(exc, ValueError) or "HTTP 4" in message:
+                status = 400
+            elif "not pending" in message or "no pending question" in message:
+                status = 409
+            else:
+                status = 502
+            raise MasterServiceError(message, status) from None
+        with self._lock:
+            state = self._live_state.get(handle)
+            if isinstance(state, dict):
+                state.pop("pending_question", None)
+            agent_row = self._get_agent(handle)
+        return {
+            "handle": handle,
+            "form_id": wanted,
+            "answered": True,
+            "answer": normalized if isinstance(normalized, dict) else None,
+            "agent": self.agent_view(agent_row),
+        }
 
     def _release_reservation(self, handle: str) -> None:
         """Clear the running state of a queued prompt that never started a turn."""
@@ -2331,16 +2401,30 @@ class MasterService:
         return [dict(event) for event in self._live_tools.get(handle, [])]
 
     def live_state(self, handle: str) -> dict[str, Any]:
-        """Live thinking text, active shell command/output and tools."""
+        """Live thinking text, shell command/output, tools and pending question."""
         state = self._live_state.get(handle)
+        question = None
+        active = self._active.get(handle)
+        if active is not None and not active.get("cancel_requested"):
+            run = active.get("run")
+            pending = getattr(run, "pending_question", None) if run is not None else None
+            if isinstance(pending, dict):
+                question = copy.deepcopy(pending)
         if state is None:
-            return {"thinking": "", "exec": None, "tools": [], "started_at": None}
+            return {
+                "thinking": "",
+                "exec": None,
+                "tools": [],
+                "started_at": None,
+                "pending_question": question,
+            }
         exec_state = state.get("exec")
         return {
             "thinking": str(state.get("thinking") or ""),
             "exec": copy.deepcopy(exec_state) if isinstance(exec_state, dict) else None,
             "tools": [dict(event) for event in state.get("tools", [])],
             "started_at": state.get("started_at"),
+            "pending_question": question,
         }
 
     def _consume_run(self, run: Any, handle: str = "") -> dict[str, Any]:

@@ -1942,7 +1942,7 @@ class OwnedFixesTest(MasterServiceTestCase):
             self.assertEqual(payload["room"], "room1")
 
         service.retire(handle)
-        text, _ = board.board_join({"room": "room2", "author": handle, "takeover": True})
+        text, _ = board.board_join({"room": "room2", "author": handle, "takeover": True, "project": "proj"})
         self.assertIn(f"joined as {handle}", text)
 
 
@@ -2346,7 +2346,10 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         text = ms.agent_first_prompt(
             "master-agent", "room1", role="master", project="proj"
         ).lower()
-        self.assertIn("the master never implements changes itself", text)
+        self.assertNotIn("the master never implements changes itself", text)
+        self.assertIn("by default the master must not do implementation work itself", text)
+        self.assertIn("unless the human explicitly tells you to", text)
+        self.assertIn("delegating work to project agents", text)
         self.assertIn("kind=task", text)
         self.assertIn("dev room", text)
         self.assertIn("end your turn", text)

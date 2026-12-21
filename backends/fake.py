@@ -36,6 +36,57 @@ DEFAULT_CONTEXT_LIMIT = 128_000
 _EPOCH = "2026-01-01T00:00:00Z"
 
 
+def _normalize_fake_question(raw: Any, index: int) -> dict[str, Any]:
+    if isinstance(raw, str):
+        raw = {"question": raw}
+    if not isinstance(raw, dict):
+        raw = {"question": "Choose an option"}
+    form_id = str(raw.get("id") or f"frm-fake-{index}")
+    title = str(raw.get("title") or "Question")
+    if isinstance(raw.get("fields"), list):
+        raw_fields = [dict(field) for field in raw["fields"] if isinstance(field, dict)]
+    else:
+        options = []
+        for opt in raw.get("options") or []:
+            if isinstance(opt, dict):
+                label = str(opt.get("label") or opt.get("value") or "").strip()
+                value = str(opt.get("value") or label).strip()
+                entry = {"value": value or label, "label": label or value}
+                if opt.get("description"):
+                    entry["description"] = str(opt["description"])
+            else:
+                text = str(opt).strip()
+                entry = {"value": text, "label": text}
+            if entry["value"]:
+                options.append(entry)
+        multiple = bool(raw.get("multiple"))
+        raw_fields = [
+            {
+                "key": str(raw.get("key") or "q0"),
+                "type": "multiselect" if multiple else "string",
+                "title": str(raw.get("header") or raw.get("title") or "Question"),
+                "description": str(raw.get("question") or raw.get("text") or ""),
+                "options": options,
+                "custom": bool(raw.get("custom", True)),
+                "required": bool(raw.get("required", True)),
+                "multiple": multiple,
+            }
+        ]
+    fields: list[dict[str, Any]] = []
+    for position, field in enumerate(raw_fields):
+        field = dict(field)
+        field.setdefault("key", f"q{position}")
+        field.setdefault("type", "multiselect" if field.get("multiple") else "string")
+        field.setdefault("title", field["key"])
+        field.setdefault("description", "")
+        field.setdefault("options", [])
+        field.setdefault("custom", field["type"] == "string" and not field["options"])
+        field.setdefault("required", True)
+        field.setdefault("multiple", field["type"] == "multiselect")
+        fields.append(field)
+    return {"id": form_id, "session_id": "", "title": title, "fields": fields, "classic": False}
+
+
 class _FakeRun:
     def __init__(
         self,
@@ -45,6 +96,7 @@ class _FakeRun:
         reply: str,
         model: str,
         total_tokens: int,
+        question: dict[str, Any] | None = None,
     ) -> None:
         self._backend = backend
         self.agent_id = agent_id
@@ -53,8 +105,13 @@ class _FakeRun:
         self.reply = reply
         self._total_tokens = max(0, int(total_tokens))
         self.id = backend._next_run_id()
-        self._status = "finished"
+        self._pending_question = question
+        self._status = "running" if question is not None else "finished"
         self._cancelled = False
+        self._answered = threading.Event()
+        if question is None:
+            self._answered.set()
+        self.answers: dict[str, Any] | None = None
         self._usage = Usage(
             total_tokens=self._total_tokens,
             context_tokens=None,
@@ -69,7 +126,65 @@ class _FakeRun:
     def total_tokens(self) -> int:
         return self._total_tokens if self._status == "finished" else 0
 
+    @property
+    def pending_question(self) -> dict[str, Any] | None:
+        if self._pending_question is None:
+            return None
+        return {
+            **self._pending_question,
+            "fields": [dict(field) for field in self._pending_question.get("fields", [])],
+        }
+
+    def answer_question(self, form_id: str, answers: dict[str, Any]) -> dict[str, Any]:
+        if self._pending_question is None:
+            raise RuntimeError("no pending question")
+        if not form_id or str(self._pending_question.get("id") or "") != str(form_id):
+            raise RuntimeError(f"question form {form_id} is not pending")
+        if not isinstance(answers, dict) or not answers:
+            raise ValueError("answers must be a non-empty object")
+        for field in self._pending_question.get("fields", []):
+            key = field.get("key")
+            title = field.get("title") or key
+            value = answers.get(key)
+            if value is None or value == "":
+                if field.get("required", True):
+                    raise ValueError(f"answer for {title} is required")
+                continue
+            ftype = field.get("type") or "string"
+            options = field.get("options") or []
+            allowed = set()
+            for option in options:
+                allowed.add(str(option.get("value", "")))
+                allowed.add(str(option.get("label", "")))
+            if ftype == "multiselect":
+                if not isinstance(value, list):
+                    raise ValueError(f"answer for {title} must be a list")
+                if not value and field.get("required", True):
+                    raise ValueError(f"answer for {title} is required")
+                if options and not field.get("custom") and any(str(item) not in allowed for item in value):
+                    raise ValueError(f"invalid option for {title}")
+            elif ftype == "boolean":
+                if not isinstance(value, bool):
+                    raise ValueError(f"answer for {title} must be true or false")
+            elif ftype in ("number", "integer"):
+                try:
+                    float(value)
+                except (TypeError, ValueError):
+                    raise ValueError(f"answer for {title} must be a number") from None
+            elif options and not field.get("custom") and str(value) not in allowed:
+                raise ValueError(f"invalid option for {title}: {value}")
+        self.answers = dict(answers)
+        self._pending_question = None
+        self._status = "finished"
+        self._answered.set()
+        return dict(answers)
+
     def messages(self) -> Iterator[Any]:
+        if self._cancelled:
+            yield StreamMessage(type="status", status="cancelled")
+            return
+        if self._pending_question is not None:
+            self._answered.wait()
         if self._cancelled:
             yield StreamMessage(type="status", status="cancelled")
             return
@@ -93,6 +208,8 @@ class _FakeRun:
             return
         self._cancelled = True
         self._status = "cancelled"
+        self._pending_question = None
+        self._answered.set()
 
     def text(self) -> str:
         return self.reply
@@ -131,7 +248,16 @@ class _FakeAgent:
         total_tokens = self._backend._next_tokens()
         use_model = (model or self.model or self._backend.default_model() or DEFAULT_FAKE_MODEL).strip()
         self.model = use_model
-        run = _FakeRun(self._backend, self.agent_id, text, reply, use_model, total_tokens)
+        question = self._backend._next_question()
+        run = _FakeRun(
+            self._backend,
+            self.agent_id,
+            text,
+            reply,
+            use_model,
+            total_tokens,
+            question=question,
+        )
         self.last_run = run
         self._history.append(StreamMessage(type="user", text=text))
         self._history.append(assistant_text_message(reply))
@@ -159,6 +285,9 @@ class FakeBackend:
         self._models: list[ModelInfo] = [self._model_info(DEFAULT_FAKE_MODEL)]
         self._replies: Any = None
         self._reply_index = 0
+        self._question_script: list[Any] = []
+        self._question_index = 0
+        self._question_counter = 0
         self._token_script: list[int] = []
         self._token_index = 0
         self._token_fixed = DEFAULT_FAKE_TOKENS
@@ -199,6 +328,15 @@ class FakeBackend:
         if isinstance(replies, (str, list, tuple, dict)):
             self._replies = replies
             self._reply_index = 0
+
+        questions = settings.get("questions", settings.get("question"))
+        if isinstance(questions, (list, tuple)):
+            self._question_script = [item for item in questions if item]
+        elif questions:
+            self._question_script = [questions]
+        else:
+            self._question_script = []
+        self._question_index = 0
 
         tokens = settings.get("total_tokens", settings.get("tokens_per_turn", settings.get("tokens")))
         if isinstance(tokens, (list, tuple)):
@@ -356,6 +494,15 @@ class FakeBackend:
             elif isinstance(replies, str) and replies:
                 return replies
         return f"fake reply: {prompt}"
+
+    def _next_question(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._question_index >= len(self._question_script):
+                return None
+            raw = self._question_script[self._question_index]
+            self._question_index += 1
+            self._question_counter += 1
+            return _normalize_fake_question(raw, self._question_counter)
 
     def _next_tokens(self) -> int:
         with self._lock:

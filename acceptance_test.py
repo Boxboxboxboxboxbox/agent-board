@@ -157,13 +157,17 @@ def test_join_idempotent(home: Path) -> None:
     """board_join twice with the same author is a no-op."""
     client = Client(home)
     try:
-        first = client.tool("board_join", room="Join-Room", author="a1", purpose="idempotency")
+        first = client.tool(
+            "board_join", room="Join-Room", author="a1", purpose="idempotency", project="join-proj"
+        )
         second = client.tool("board_join", room="join-room", author="a1")
         other = Client(home)
         try:
             other.tool("board_join", room="join-room", author="a2")
         finally:
             other.close()
+        failed, text = client.tool_error("board_join", room="needs-project", author="a1")
+        assert failed and "project is required" in text, text
     finally:
         client.close()
 
@@ -171,10 +175,12 @@ def test_join_idempotent(home: Path) -> None:
     try:
         rooms = con.execute("SELECT COUNT(*) FROM rooms WHERE id = 'join-room'").fetchone()[0]
         messages = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        project_ids = {row[0] for row in con.execute("SELECT id FROM projects")}
     finally:
         con.close()
     assert rooms == 1, f"expected one room row, found {rooms}"
     assert messages == 0, f"joining must not post, found {messages} messages"
+    assert project_ids == {"join-proj"}, f"fresh board projects: {sorted(project_ids)}"
     assert "room created" in first, first
     assert "since: 0" in first, first
     assert "join is idempotent" in second, second
@@ -187,7 +193,7 @@ def test_concurrent_posts(home: Path) -> None:
     b = Client(home)
     errors: list[BaseException] = []
     try:
-        a.tool("board_join", room=room, author="a")
+        a.tool("board_join", room=room, author="a", project="load-proj")
         b.tool("board_join", room=room, author="b")
 
         def post(client: Client, author: str, offset: int) -> None:
@@ -240,7 +246,7 @@ def test_wait(home: Path) -> None:
     a = Client(home)
     b = Client(home)
     try:
-        a.tool("board_join", room=room, author="a")
+        a.tool("board_join", room=room, author="a", project="wait-proj")
         b.tool("board_join", room=room, author="b")
 
         outcome: dict = {}
@@ -284,6 +290,7 @@ def test_wait(home: Path) -> None:
         time.sleep(0.4)
         # a write in another room while a waiter sleeps must not block
         room_post_at = time.monotonic()
+        a.tool("board_join", room="wait-other", author="a", project="wait-proj")
         a.tool("board_post", room="wait-other", author="a", kind="note", body="other room")
         other_latency = time.monotonic() - room_post_at
         empty_waiter.join(timeout=20)
@@ -304,7 +311,7 @@ def test_asks(home: Path) -> None:
     room = "asks-room"
     client = Client(home)
     try:
-        client.tool("board_join", room=room, author="a")
+        client.tool("board_join", room=room, author="a", project="tasks-proj")
         posted = client.tool(
             "board_post", room=room, author="a", kind="ask", body="does the cursor skip chrome rows?"
         )
@@ -348,7 +355,7 @@ def test_tasks(home: Path) -> None:
     client = Client(home)
     try:
         for author in ("planner", "codex", "cursor"):
-            client.tool("board_join", room=room, author=author)
+            client.tool("board_join", room=room, author=author, project="tasks-proj")
         task = _structured(client, "board_post", room=room, author="planner", kind="task",
                            body="add a LIMIT+1 regression test")
         seq = task["seq"]
@@ -412,19 +419,19 @@ def test_delete_message_permissions(home: Path) -> None:
         con.execute(
             "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
             "state, spawned_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("master-agent", "default", room, "master", "fake", "fake-model", "idle", "human", now),
+            ("master-agent", "delete-proj", room, "master", "fake", "fake-model", "idle", "human", now),
         )
         con.execute(
             "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
             "state, spawned_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("worker-1", "default", room, "worker", "fake", "fake-model", "idle", "human", now),
+            ("worker-1", "delete-proj", room, "worker", "fake", "fake-model", "idle", "human", now),
         )
         con.commit()
     finally:
         con.close()
     worker = Client(home, env_extra={"AGENT_BOARD_HANDLE": "worker-1"})
     try:
-        agents.tool("board_join", room=room, author="alice", purpose="delete permissions")
+        agents.tool("board_join", room=room, author="alice", purpose="delete permissions", project="delete-proj")
         human.tool("board_join", room=room, author="human")
         master.tool("board_join", room=room, author="master-agent")
         worker.tool("board_join", room=room, author="worker-1")
@@ -495,7 +502,13 @@ def test_two_process_roundtrip(home: Path) -> None:
     room = "round-trip"
     a = Client(home)
     try:
-        a.tool("board_join", room=room, author="buffy", purpose="share findings on browse extraction")
+        a.tool(
+            "board_join",
+            room=room,
+            author="buffy",
+            purpose="share findings on browse extraction",
+            project="round-trip-proj",
+        )
         posted = a.tool(
             "board_post",
             room=room,
@@ -539,7 +552,7 @@ def test_limits_and_full(home: Path) -> None:
     room = "limits-room"
     client = Client(home)
     try:
-        joined = client.tool("board_join", room=" Limits_Room ", author="a")
+        joined = client.tool("board_join", room=" Limits_Room ", author="a", project="limits-proj")
         assert "room limits-room" in joined, joined
 
         is_error, text = client.tool_error(
@@ -606,7 +619,7 @@ def test_clock_and_legacy_refs(home: Path) -> None:
     room = "legacy-room"
     client = Client(home)
     try:
-        client.tool("board_join", room=room, author="a")
+        client.tool("board_join", room=room, author="a", project="legacy-prj")
         fresh_seq = _seq(
             client.tool("board_post", room=room, author="a", kind="note", body="today's finding")
         )
@@ -662,7 +675,7 @@ def test_structured_payload(home: Path) -> None:
     client = Client(home)
     try:
         joined = client.request(
-            "tools/call", {"name": "board_join", "arguments": {"room": room, "author": "a"}}
+            "tools/call", {"name": "board_join", "arguments": {"room": room, "author": "a", "project": "structured-proj"}}
         )["result"]
         join_data = joined["structuredContent"]
         assert join_data["room"] == room and join_data["seq"] == 0, join_data
@@ -703,7 +716,7 @@ def test_inbox_cursor(home: Path) -> None:
     room = "inbox-room"
     a, b = Client(home), Client(home)
     try:
-        a.tool("board_join", room=room, author="a")
+        a.tool("board_join", room=room, author="a", project="inbox-proj")
         first = _structured(a, "board_post", room=room, author="a", kind="note", body="from a #1")["seq"]
         _structured(b, "board_post", room=room, author="b", kind="note", body="from b")
         second = _structured(a, "board_post", room=room, author="a", kind="note", body="from a #2")
@@ -740,6 +753,8 @@ def test_addressed_asks_and_rooms(home: Path) -> None:
     """to= routes asks to one inbox; answers must be in the ask's room."""
     client = Client(home)
     try:
+        client.tool("board_join", room="r1", author="planner", project="addressed-proj")
+        client.tool("board_join", room="r2", author="codex", project="addressed-proj")
         ask = _structured(client, "board_post", room="r1", author="planner", kind="ask",
                           body="does staging repro?", to="codex")["seq"]
         _structured(client, "board_post", room="r1", author="planner", kind="ask", body="anyone: logs?")
@@ -768,6 +783,7 @@ def test_claims(home: Path) -> None:
     room = "claims-room"
     a, b = Client(home), Client(home)
     try:
+        a.tool("board_join", room=room, author="a", project="claims-proj")
         got = _structured(a, "board_claim", room=room, author="a", paths=["src/db/", "./README.md"],
                           reason="schema change")
         assert got["granted"] and [c["path"] for c in got["claims"]] == ["README.md", "src/db"], got
@@ -810,6 +826,8 @@ def test_search_and_read_filters(home: Path) -> None:
     """board_search matches every word across rooms; the limit hint only shows when more remain."""
     client = Client(home)
     try:
+        client.tool("board_join", room="s1", author="a", project="search-proj")
+        client.tool("board_join", room="s2", author="b", project="search-proj")
         _structured(client, "board_post", room="s1", author="a", kind="note", body="LIMIT probe is off by one")
         _structured(client, "board_post", room="s2", author="b", kind="decision", body="keep the probe, fix LIMIT")
         _structured(client, "board_post", room="s2", author="b", kind="note", body="unrelated 100%_done")
@@ -831,7 +849,12 @@ def test_search_and_read_filters(home: Path) -> None:
 
 
 def _hook(home: Path, *args: str, event: dict | None = None) -> str:
-    env = dict(os.environ, AGENT_BOARD_HOME=str(home), AGENT_BOARD_ROOM="hook-room")
+    env = dict(
+        os.environ,
+        AGENT_BOARD_HOME=str(home),
+        AGENT_BOARD_ROOM="hook-room",
+        AGENT_BOARD_PROJECT="hook-proj",
+    )
     env.pop("AGENT_BOARD_AUTHOR", None)
     proc = subprocess.run(
         [PYTHON, str(HERE / "client" / "hook.py"), *args],
@@ -850,7 +873,7 @@ def test_hooks(home: Path) -> None:
 
     client = Client(home)
     try:
-        client.tool("board_join", room="hook-room", author="codex")
+        client.tool("board_join", room="hook-room", author="codex", project="hook-proj")
         _structured(client, "board_post", room="hook-room", author="codex", kind="ask",
                     body="which schema?", to="claude:abcd1234")
     finally:
@@ -885,7 +908,7 @@ def test_cursor_hooks(home: Path) -> None:
 
     client = Client(home)
     try:
-        client.tool("board_join", room="hook-room", author="codex")
+        client.tool("board_join", room="hook-room", author="codex", project="hook-proj")
         _structured(client, "board_post", room="hook-room", author="codex", kind="note", body="schema v2 landed")
     finally:
         client.close()
@@ -962,7 +985,7 @@ def test_projects_claims_scope(home: Path) -> None:
         ask = _structured(a, "board_post", room="api", author="alice", kind="ask", body="who owns api?")
         projects = _structured(a, "board_projects")
         by_id = {project["id"]: project for project in projects["projects"]}
-        assert {"default", "proj-one", "proj-two"} <= set(by_id), sorted(by_id)
+        assert set(by_id) == {"proj-one", "proj-two"}, sorted(by_id)
         p1, p2 = by_id["proj-one"], by_id["proj-two"]
         assert {room["id"] for room in p1["rooms"]} == {"api", "ui"}, p1["rooms"]
         assert {"alice", "bob"} <= set(p1["members"]), p1["members"]
@@ -1163,7 +1186,9 @@ def test_sessions_author_uniqueness(home: Path) -> None:
     """Two live sessions cannot share an author; stale leases and takeover=true hand it over."""
     a, b = Client(home), Client(home)
     try:
-        joined = _structured(a, "board_join", room="sess-room", author="freebuff", purpose="sessions")
+        joined = _structured(
+            a, "board_join", room="sess-room", author="freebuff", purpose="sessions", project="sess-project"
+        )
         first_session = joined["session"]
         assert first_session, joined
         again = _structured(a, "board_join", room="sess-room", author="freebuff")

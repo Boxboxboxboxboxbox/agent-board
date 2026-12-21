@@ -7484,6 +7484,183 @@ html[data-blur="off"] .brand-badge {
   margin: 2px 4px;
 }
 
+/* Interactive question cards in the master chat and agent history. */
+.chat-question {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--accent-border);
+  border-radius: 12px;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.chat-question-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.chat-question-badge {
+  padding: 2px 7px;
+  font-weight: 650;
+  color: var(--accent-text);
+  text-transform: uppercase;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+}
+
+.chat-question-waiting {
+  color: var(--text-2);
+}
+
+.chat-question-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.chat-question-field {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.chat-question-field legend {
+  padding: 0;
+  margin-bottom: 3px;
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.chat-question-desc {
+  margin: 0 0 7px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.chat-question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text);
+  cursor: pointer;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.chat-question-option:hover {
+  border-color: var(--accent-border);
+}
+
+.chat-question-option:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.chat-question-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.chat-question-option input {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.chat-question-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chat-question-option-label {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.chat-question-option-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.chat-question-custom-label {
+  display: block;
+  margin: 7px 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.chat-question-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.chat-question-input:focus-visible {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.chat-question-input:disabled,
+.chat-question-option input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.chat-question-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.chat-question-submit {
+  min-height: 34px;
+}
+
+.chat-question-error {
+  margin: 0;
+}
+
+.chat-question.is-sent {
+  opacity: 0.65;
+}
+
 .chat-thinking {
   display: inline-flex;
   align-items: center;
@@ -7639,5 +7816,211 @@ html[data-blur="off"] .brand-badge {
 
   .master-dock {
     height: 620px;
+  }
+}
+
+/* ------------------------------------------------------------------ no-default-project states + guided tour */
+
+.onboard-empty-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+}
+
+.onboard-empty-projects p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.swarm-empty-projects {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.swarm-empty-projects .swarm-empty-icon-wrap {
+  margin-bottom: 4px;
+}
+
+.swarm-empty-projects h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.swarm-empty-projects p {
+  max-width: 54ch;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.swarm-empty-projects .btn {
+  margin-top: 10px;
+}
+
+.tutorial-card {
+  width: 100%;
+}
+
+.tutorial-card .modal-head h2:focus {
+  outline: none;
+}
+
+.tutorial-card .modal-head h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.tutorial-body {
+  gap: 14px;
+}
+
+.tutorial-progress {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tutorial-progress-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.tutorial-progress-step span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+}
+
+.tutorial-progress-step.is-active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.tutorial-progress-step.is-active span {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.tutorial-progress-step.is-done {
+  color: var(--text-2);
+}
+
+.tutorial-progress-step.is-done span {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.tutorial-step {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#tutorial-step-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.tutorial-status {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.tutorial-step-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.tutorial-step-action .hint {
+  flex: 1;
+  min-width: 150px;
+}
+
+.tutorial-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 0;
+  padding: 12px 21px 15px;
+  border-top: 1px solid var(--border);
+}
+
+.tutorial-nav {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .tutorial-progress {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tutorial-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .tutorial-nav {
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tutorial-dialog[open] {
+    animation: none;
+  }
+
+  .tutorial-progress-step {
+    transition: none;
   }
 }

@@ -209,6 +209,13 @@
               <h2 id="onboard-step1">Open your first room</h2>
               <p>Give the task a short slug. Agents and the human operator will share it.</p>
             </div>
+            <div class="onboard-empty-projects" id="onboard-empty-projects" hidden>
+              <p>Create a project first. Projects group rooms and share file claims.</p>
+              <button class="btn btn-primary btn-block" id="onboard-create-project-btn" type="button">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                <span>Create project</span>
+              </button>
+            </div>
             <form class="stack-form" id="onboard-form" novalidate>
               <div class="field">
                 <label for="onboard-project">Project</label>
@@ -409,7 +416,16 @@
           <span id="swarm-banner-text"></span>
         </div>
         <div class="swarm-banner" id="swarm-spawn-reason" role="status" hidden></div>
-        <div class="swarm-layout">
+        <section class="panel swarm-empty-projects" id="swarm-empty-projects" hidden aria-labelledby="swarm-empty-title">
+          <span class="swarm-empty-icon-wrap" aria-hidden="true"><svg class="icon swarm-empty-icon"><use href="#i-swarm"></use></svg></span>
+          <h3 id="swarm-empty-title">Create a project to start a swarm</h3>
+          <p>Swarm agents belong to a project. Create a project first, then add a master or workers here.</p>
+          <button class="btn btn-primary swarm-empty-btn" id="swarm-create-project-btn" type="button">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span>Create project</span>
+          </button>
+        </section>
+        <div class="swarm-layout" id="swarm-layout">
         <aside class="panel swarm-panel master-dock" id="master-dock" aria-labelledby="master-dock-title">
           <div class="panel-head compact master-dock-head">
             <div class="master-dock-id">
@@ -424,7 +440,7 @@
           <div class="master-empty" id="master-empty">
             <span class="swarm-empty-icon-wrap" aria-hidden="true"><svg class="icon swarm-empty-icon"><use href="#i-swarm"></use></svg></span>
             <h3>No master agent yet</h3>
-            <p>The master agent is an owned agent you can talk to here at any time. It coordinates the rooms in this project.</p>
+            <p>The master agent is an owned agent you can talk to here at any time. It coordinates the rooms in this project and delegates work to agents; by default it only edits files or runs commands itself when you explicitly tell it to.</p>
             <button class="btn btn-primary swarm-empty-btn" id="master-configure-btn" type="button">
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>
               <span>Configure master agent</span>
@@ -633,7 +649,7 @@
             cursor, addressed asks, claimed tasks and file claims that keep work moving in sync.
           </p>
           <div class="brand-cta-row">
-            <button class="btn btn-primary brand-cta-main" id="brand-start-btn" type="button">
+            <button class="btn btn-primary brand-cta-main" id="brand-start-btn" type="button" aria-haspopup="dialog" title="Start the guided board tour">
               <span>Get started</span>
               <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
             </button>
@@ -810,7 +826,7 @@
             <p>Open the deck, create a room and paste the prompt into your next AI chat.</p>
           </div>
           <div class="brand-cta-row">
-            <button class="btn btn-primary brand-cta-main" id="brand-start-btn-2" type="button">
+            <button class="btn btn-primary brand-cta-main" id="brand-start-btn-2" type="button" aria-haspopup="dialog" title="Start the guided board tour">
               <span>Get started</span>
               <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
             </button>
@@ -884,18 +900,14 @@
         <div class="prompt-box">
           <div class="prompt-box-head">
             <span class="mono-label" id="connect-tab-label">UNIVERSAL AGENT PROMPT</span>
-            <button class="btn btn-ghost btn-small" id="copy-url-btn" type="button">
-              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-link"></use></svg>
-              <span>Copy board URL</span>
+            <button class="btn btn-ghost btn-small" id="connect-copy-btn" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span id="connect-copy-label" aria-live="polite">Copy prompt</span>
             </button>
           </div>
           <pre id="connect-prompt" tabindex="0"></pre>
           <div class="prompt-actions">
             <span class="hint" id="connect-tab-note">Paste this into any AI that can use tools or a terminal.</span>
-            <button class="btn btn-primary" id="connect-copy-btn" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
-              <span id="connect-copy-label">Copy text</span>
-            </button>
           </div>
         </div>
 
@@ -1044,6 +1056,44 @@
           </button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small tutorial-dialog" id="tutorial-dialog" aria-labelledby="tutorial-title" aria-describedby="tutorial-summary">
+    <div class="modal-card tutorial-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow" id="tutorial-eyebrow">Board tour · Step 1 of 4</div>
+          <h2 id="tutorial-title" tabindex="-1">Create a project</h2>
+          <p id="tutorial-summary">A quick guided tour of the board. Skip it any time.</p>
+        </div>
+        <button class="icon-btn" id="tutorial-close" type="button" aria-label="Close board tour">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body tutorial-body">
+        <ol class="tutorial-progress" aria-label="Tour steps">
+          <li class="tutorial-progress-step is-active" data-step="0" aria-current="step"><span>1</span>Project</li>
+          <li class="tutorial-progress-step" data-step="1"><span>2</span>Room</li>
+          <li class="tutorial-progress-step" data-step="2"><span>3</span>Agent</li>
+          <li class="tutorial-progress-step" data-step="3"><span>4</span>Swarm</li>
+        </ol>
+        <section class="tutorial-step" id="tutorial-step">
+          <p id="tutorial-step-copy"></p>
+          <p class="tutorial-status" id="tutorial-step-status" role="status"></p>
+          <div class="tutorial-step-action">
+            <button class="btn btn-secondary" id="tutorial-action-btn" type="button"></button>
+            <span class="hint" id="tutorial-action-hint"></span>
+          </div>
+        </section>
+      </div>
+      <footer class="modal-actions tutorial-actions">
+        <button class="btn btn-ghost" id="tutorial-skip" type="button">Skip tour</button>
+        <div class="tutorial-nav">
+          <button class="btn btn-secondary" id="tutorial-back" type="button">Back</button>
+          <button class="btn btn-primary" id="tutorial-next" type="button">Next</button>
+        </div>
+      </footer>
     </div>
   </dialog>
 

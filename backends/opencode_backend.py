@@ -6,6 +6,7 @@ Ported from LarpIDE; uses only the Python standard library.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import queue
@@ -837,6 +838,209 @@ def _history_rows_to_messages(rows: Any, *, desktop: bool) -> list[Any]:
     return out
 
 
+_QUESTION_FIELD_TYPES = {"string", "multiselect", "boolean", "number", "integer"}
+
+
+def _question_option(raw: Any) -> dict[str, str] | None:
+    if isinstance(raw, str):
+        text = raw.strip()
+        return {"value": text, "label": text} if text else None
+    if not isinstance(raw, dict):
+        return None
+    label = str(raw.get("label") if raw.get("label") is not None else raw.get("value") or "").strip()
+    value = str(raw.get("value") if raw.get("value") is not None else label).strip()
+    if not label and not value:
+        return None
+    option = {"value": value or label, "label": label or value}
+    description = raw.get("description")
+    if description:
+        option["description"] = str(description)
+    return option
+
+
+def _question_field(raw: Any, index: int) -> dict[str, Any] | None:
+    """Normalize one desktop Form.Field or classic Question.Info."""
+    if not isinstance(raw, dict) or raw.get("hidden") is True:
+        return None
+    inferred = not raw.get("type")
+    ftype = str(raw.get("type") or "").strip().lower()
+    if not ftype:
+        ftype = "multiselect" if raw.get("multiple") else "string"
+    if ftype == "external":
+        return None
+    if ftype not in _QUESTION_FIELD_TYPES:
+        ftype = "string"
+    key = str(raw.get("key") or raw.get("name") or raw.get("id") or f"q{index}").strip()
+    if not key:
+        key = f"q{index}"
+    title = str(raw.get("title") or raw.get("header") or "").strip() or key
+    description = str(raw.get("description") or raw.get("question") or raw.get("text") or "").strip()
+    options = [
+        item for item in (_question_option(opt) for opt in (raw.get("options") or [])) if item
+    ]
+    custom_default = True if inferred else (ftype == "string" and not options)
+    field: dict[str, Any] = {
+        "key": key,
+        "type": ftype,
+        "title": title,
+        "description": description,
+        "options": options,
+        "required": bool(raw.get("required", True)),
+        "custom": bool(raw.get("custom", custom_default)),
+        "multiple": ftype == "multiselect",
+    }
+    for name, target in (("minItems", "min_items"), ("maxItems", "max_items")):
+        value = raw.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            field[target] = value
+    for name, target in (("minLength", "min_length"), ("maxLength", "max_length")):
+        value = raw.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            field[target] = value
+    for name in ("format", "pattern", "placeholder"):
+        value = raw.get(name)
+        if isinstance(value, str) and value:
+            field[name] = value
+    if "default" in raw:
+        field["default"] = raw["default"]
+    return field
+
+
+def _normalize_question(
+    raw: Any, *, session_id: str = "", classic: bool = False
+) -> dict[str, Any] | None:
+    """Normalize a desktop `form.created` form or a classic `question.asked` request."""
+    if not isinstance(raw, dict):
+        return None
+    form_id = str(raw.get("id") or raw.get("requestID") or "").strip()
+    if not form_id:
+        return None
+    raw_fields: list[Any]
+    if isinstance(raw.get("fields"), list):
+        raw_fields = raw["fields"]
+    elif isinstance(raw.get("questions"), list):
+        raw_fields = raw["questions"]
+        classic = True
+    else:
+        raw_fields = []
+    fields = []
+    for index, item in enumerate(raw_fields):
+        field = _question_field(item, index)
+        if field is not None:
+            fields.append(field)
+    if not fields:
+        return None
+    sid = str(
+        raw.get("sessionID") or raw.get("sessionId") or raw.get("session_id") or session_id or ""
+    )
+    return {
+        "id": form_id,
+        "session_id": sid,
+        "title": str(raw.get("title") or "Question").strip() or "Question",
+        "fields": fields,
+        "classic": bool(classic),
+    }
+
+
+def _question_answers(form: dict[str, Any], answers: Any) -> dict[str, Any]:
+    """Validate and normalize `{field_key: value}` answers for a question form."""
+    if not isinstance(answers, dict):
+        raise ValueError("answers must be an object keyed by field key")
+    normalized: dict[str, Any] = {}
+    for field in form.get("fields") or []:
+        key = field["key"]
+        title = field.get("title") or key
+        value = answers.get(key)
+        if value is None or value == "":
+            if field.get("required", True):
+                raise ValueError(f"answer for {title} is required")
+            continue
+        ftype = field.get("type") or "string"
+        options = field.get("options") or []
+        allowed: dict[str, str] = {}
+        for option in options:
+            option_value = str(option.get("value", ""))
+            allowed[option_value] = option_value
+            allowed[str(option.get("label", ""))] = option_value
+        if ftype == "multiselect":
+            items = value if isinstance(value, list) else [value]
+            picked: list[str] = []
+            for item in items:
+                text = str(item).strip()
+                if not text:
+                    continue
+                if options:
+                    if text not in allowed and not field.get("custom"):
+                        raise ValueError(f"invalid option for {title}: {text}")
+                    text = allowed.get(text, text)
+                if text not in picked:
+                    picked.append(text)
+            minimum = field.get("min_items")
+            maximum = field.get("max_items")
+            if minimum is not None and len(picked) < int(minimum):
+                raise ValueError(f"pick at least {minimum} option(s) for {title}")
+            if maximum is not None and len(picked) > int(maximum):
+                raise ValueError(f"pick at most {maximum} option(s) for {title}")
+            if not picked and field.get("required", True):
+                raise ValueError(f"answer for {title} is required")
+            normalized[key] = picked
+        elif ftype == "boolean":
+            if isinstance(value, bool):
+                normalized[key] = value
+            elif isinstance(value, str) and value.strip().lower() in {"true", "yes", "1", "on"}:
+                normalized[key] = True
+            elif isinstance(value, str) and value.strip().lower() in {"false", "no", "0", "off"}:
+                normalized[key] = False
+            else:
+                raise ValueError(f"answer for {title} must be true or false")
+        elif ftype in ("number", "integer"):
+            if isinstance(value, bool):
+                raise ValueError(f"answer for {title} must be a number")
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"answer for {title} must be a number") from None
+            if ftype == "integer":
+                if not number.is_integer():
+                    raise ValueError(f"answer for {title} must be a whole number")
+                normalized[key] = int(number)
+            else:
+                normalized[key] = int(number) if number.is_integer() else number
+        else:
+            text = str(value).strip()
+            if not text:
+                if field.get("required", True):
+                    raise ValueError(f"answer for {title} is required")
+                continue
+            if options and not field.get("custom"):
+                if text not in allowed:
+                    raise ValueError(f"invalid option for {title}: {text}")
+                text = allowed[text]
+            elif options:
+                text = allowed.get(text, text)
+            max_length = field.get("max_length")
+            if max_length is not None and len(text) > int(max_length):
+                raise ValueError(f"answer for {title} is too long (max {max_length} characters)")
+            normalized[key] = text
+    if not normalized:
+        raise ValueError("answers must include at least one field")
+    return normalized
+
+
+def _classic_answer_list(form: dict[str, Any], normalized: dict[str, Any]) -> list[list[str]]:
+    """Classic `/question/{id}/reply` wants one list of picked labels per question."""
+    out: list[list[str]] = []
+    for field in form.get("fields") or []:
+        value = normalized.get(field["key"])
+        if value is None:
+            out.append([])
+        elif isinstance(value, list):
+            out.append([str(item) for item in value])
+        else:
+            out.append([str(value)])
+    return out
+
+
 class _OpenCodeRun:
     def __init__(
         self,
@@ -865,6 +1069,7 @@ class _OpenCodeRun:
             "pending_question": None,
         }
         self._usage: Usage | None = None
+        self._answer_lock = threading.Lock()
 
     @property
     def status(self) -> str:
@@ -893,30 +1098,43 @@ class _OpenCodeRun:
     def pending_question(self) -> dict[str, Any] | None:
         """A question/form the session is parked on, waiting for an answer."""
         form = self._event_state.get("pending_question")
-        return form if isinstance(form, dict) else None
+        return copy.deepcopy(form) if isinstance(form, dict) else None
 
-    def answer_question(self, form_id: str, answers: dict[str, Any]) -> None:
-        """Submit one `{field: value}` answer for a pending question form."""
-        if not form_id:
-            raise RuntimeError("question form has no id")
-        client = self._backend._require()
-        payload = {"answer": answers}
-        if self._backend._flavor == "desktop":
-            client.post(
-                f"/api/session/{self._session_id}/form/{form_id}/reply",
-                json_body=payload,
-            )
-        else:
-            client.post(
-                f"/session/{self._session_id}/form/{form_id}/reply",
-                params={"directory": self._cwd} if self._cwd else None,
-                headers={"x-opencode-directory": self._cwd} if self._cwd else None,
-                json_body=payload,
-            )
-        self._event_state["pending_question"] = None
+    def answer_question(self, form_id: str, answers: dict[str, Any]) -> dict[str, Any]:
+        """Submit `{field_key: value}` answers for the pending question form."""
+        with self._answer_lock:
+            pending = self._event_state.get("pending_question")
+            if not isinstance(pending, dict):
+                raise RuntimeError("no pending question")
+            if not form_id or str(pending.get("id") or "") != str(form_id):
+                raise RuntimeError(f"question form {form_id} is not pending")
+            normalized = _question_answers(pending, answers)
+            client = self._backend._require()
+            if pending.get("classic"):
+                client.post(
+                    f"/question/{pending['id']}/reply",
+                    params={"directory": self._cwd} if self._cwd else None,
+                    headers={"x-opencode-directory": self._cwd} if self._cwd else None,
+                    json_body={"answers": _classic_answer_list(pending, normalized)},
+                )
+            elif self._backend._flavor == "desktop":
+                client.post(
+                    f"/api/session/{self._session_id}/form/{pending['id']}/reply",
+                    json_body={"answer": normalized},
+                )
+            else:
+                client.post(
+                    f"/session/{self._session_id}/form/{pending['id']}/reply",
+                    params={"directory": self._cwd} if self._cwd else None,
+                    headers={"x-opencode-directory": self._cwd} if self._cwd else None,
+                    json_body={"answer": normalized},
+                )
+            self._event_state["pending_question"] = None
+            return normalized
 
     def cancel(self) -> None:
         self._cancelled = True
+        self._event_state["pending_question"] = None
         self._backend._interrupt(self._session_id, self._cwd)
         self._status = "cancelled"
 
@@ -991,8 +1209,10 @@ class _OpenCodeRun:
                     item = q.get(timeout=0.3)
                 except queue.Empty:
                     # Ignore idle/outcome state left over from the previous
-                    # run — only a timestamp at/after this send counts.
-                    if self._backend._session_idle(
+                    # run — only a timestamp at/after this send counts. A
+                    # pending question keeps the turn open even if the server
+                    # reports the session as idle while it waits for an answer.
+                    if not self._event_state.get("pending_question") and self._backend._session_idle(
                         self._session_id,
                         self._cwd,
                         not_before_ms=posted_at_ms,
@@ -1035,6 +1255,7 @@ class _OpenCodeRun:
         finally:
             stop.set()
             thread.join(timeout=1.0)
+            self._event_state["pending_question"] = None
 
         if self._cancelled:
             self._status = "cancelled"
@@ -1060,6 +1281,31 @@ class _OpenCodeRun:
                 self._text_parts.append(str(text))
         yield msg
 
+    def _poll_classic_question(self, client: Any) -> None:
+        """Best-effort classic question discovery while the sync prompt blocks."""
+        params = {"directory": self._cwd} if self._cwd else None
+        headers = {"x-opencode-directory": self._cwd} if self._cwd else None
+        try:
+            rows = client.get("/question", params=params, headers=headers)
+        except Exception:
+            self._event_state["classic_questions_unavailable"] = True
+            return
+        if not isinstance(rows, list):
+            self._event_state["classic_questions_unavailable"] = True
+            return
+        pending = self._event_state.get("pending_question")
+        found = None
+        for row in rows:
+            if not isinstance(row, dict) or row.get("sessionID") != self._session_id:
+                continue
+            found = _normalize_question(row, session_id=self._session_id, classic=True)
+            if found is not None:
+                break
+        if found is not None:
+            self._event_state["pending_question"] = found
+        elif isinstance(pending, dict) and pending.get("classic"):
+            self._event_state["pending_question"] = None
+
     def _classic_stream(self) -> Iterator[Any]:
         """Legacy `opencode serve` sync prompt (parts[] body)."""
         client = self._backend._require()
@@ -1070,16 +1316,42 @@ class _OpenCodeRun:
                 "providerID": ref["providerID"],
                 "modelID": ref["id"],
             }
-        data = client.post(
-            f"/session/{self._session_id}/message",
-            params={"directory": self._cwd} if self._cwd else None,
-            json_body=body,
-            headers={"x-opencode-directory": self._cwd} if self._cwd else None,
-            timeout=600.0,
-        )
+        result: dict[str, Any] = {}
+
+        def send_prompt() -> None:
+            try:
+                result["data"] = client.post(
+                    f"/session/{self._session_id}/message",
+                    params={"directory": self._cwd} if self._cwd else None,
+                    json_body=body,
+                    headers={"x-opencode-directory": self._cwd} if self._cwd else None,
+                    timeout=600.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+                result["error"] = exc
+
+        thread = threading.Thread(target=send_prompt, name="opencode-classic-turn", daemon=True)
+        thread.start()
+        last_poll = 0.0
+        try:
+            while thread.is_alive():
+                thread.join(timeout=0.2)
+                if self._cancelled or not thread.is_alive():
+                    break
+                if self._event_state.get("classic_questions_unavailable"):
+                    continue
+                now = time.time()
+                if now - last_poll >= 0.5:
+                    last_poll = now
+                    self._poll_classic_question(client)
+        finally:
+            self._event_state["pending_question"] = None
         if self._cancelled:
             self._status = "cancelled"
             return
+        if "error" in result:
+            raise result["error"]
+        data = result.get("data")
         parts = []
         if isinstance(data, dict):
             parts = data.get("parts") or []
@@ -1768,16 +2040,46 @@ class OpenCodeBackend:
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         state = state if state is not None else {}
 
-        # The `question` tool parks the run on a form.  Keep it in run state so
-        # the REPL can render the choices and reply with the picked indexes.
+        # The `question` tool parks the run on a form. Desktop sends
+        # `form.created` with `data.form = {id, sessionID, title, fields}`;
+        # older builds and the desktop story fixtures put the form directly in
+        # `data`. Classic/question API events carry the request in `properties`.
         if typ == "form.created":
-            form = data.get("form") if isinstance(data.get("form"), dict) else None
-            if form and form.get("sessionID") == session_id:
-                state["pending_question"] = form
+            raw = data.get("form") if isinstance(data.get("form"), dict) else data
+            form = _normalize_question(raw, session_id=session_id)
+            if form is not None:
+                form_session = form.get("session_id")
+                if not form_session or form_session == session_id:
+                    state["pending_question"] = form
             return []
         if typ in {"form.replied", "form.cancelled"}:
             pending = state.get("pending_question")
-            if isinstance(pending, dict) and pending.get("id") == data.get("id"):
+            raw = data.get("form") if isinstance(data.get("form"), dict) else data
+            form_id = str(
+                raw.get("id") or raw.get("requestID") or data.get("formID") or ""
+            ).strip()
+            event_session = str(data.get("sessionID") or raw.get("sessionID") or "").strip()
+            if event_session and event_session != session_id:
+                return []
+            if isinstance(pending, dict) and (not form_id or pending.get("id") == form_id):
+                state["pending_question"] = None
+            return []
+        if typ in {"question.asked", "question.v2.asked"}:
+            props = event.get("properties") if isinstance(event.get("properties"), dict) else data
+            form = _normalize_question(props, session_id=session_id, classic=True)
+            if form is not None:
+                form_session = form.get("session_id")
+                if not form_session or form_session == session_id:
+                    state["pending_question"] = form
+            return []
+        if typ in {"question.replied", "question.rejected", "question.v2.replied", "question.v2.rejected"}:
+            props = event.get("properties") if isinstance(event.get("properties"), dict) else data
+            pending = state.get("pending_question")
+            request_id = str(props.get("requestID") or props.get("id") or "").strip()
+            event_session = str(props.get("sessionID") or "").strip()
+            if event_session and event_session != session_id:
+                return []
+            if isinstance(pending, dict) and (not request_id or pending.get("id") == request_id):
                 state["pending_question"] = None
             return []
 

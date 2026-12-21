@@ -836,7 +836,7 @@ class Harness:
             try:
                 client = McpClient(self.argv, env={var: value}, startup_timeout=20.0)
                 client.initialize()
-                joined = client.tool("board_join", {"room": probe_room, "author": "probe"}, timeout=20.0)
+                joined = client.tool("board_join", {"room": probe_room, "author": "probe", "project": "probe"}, timeout=20.0)
                 if joined.failed:
                     continue
                 posted = client.tool(
@@ -872,7 +872,7 @@ class Harness:
         room = "test-probe-" + uuid.uuid4().hex[:8]
         client = self.start()
         try:
-            client.tool("board_join", {"room": room, "author": "probe"}, timeout=20.0)
+            client.tool("board_join", {"room": room, "author": "probe", "project": "probe"}, timeout=20.0)
             result = client.tool(
                 "board_post",
                 {"room": room, "author": "probe", "kind": "note", "body": "probe"},

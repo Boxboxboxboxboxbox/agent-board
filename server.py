@@ -68,7 +68,7 @@ _WIN_KERNEL32 = None
 
 CLAIMS_TABLE = """
 CREATE TABLE IF NOT EXISTS claims (
-  project TEXT NOT NULL DEFAULT 'default',
+  project TEXT NOT NULL,
   path TEXT NOT NULL,           -- file, directory or glob, "/"-separated
   author TEXT NOT NULL,
   reason TEXT,
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,          -- task slug, e.g. "browse-model"
   created_at TEXT NOT NULL,
   purpose TEXT,
-  project TEXT NOT NULL DEFAULT 'default',
+  project TEXT NOT NULL,
   idle_timeout_s INTEGER        -- seconds; NULL = 300 default, 0 = never auto-offline
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -318,12 +318,8 @@ def _init_db_once() -> None:
                 columns = {row["name"] for row in con.execute(f"PRAGMA table_info({table})")}
                 if column not in columns:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
-            # projects tier: every board has a "default" project; old rooms live there
-            con.execute(
-                "INSERT OR IGNORE INTO projects (id, name, purpose, root_path, created_at) "
-                "VALUES ('default', 'Default', NULL, NULL, ?)",
-                (_now_iso(),),
-            )
+            # Legacy rooms without a project need a real container so their data
+            # survives. Fresh boards start with no projects at all.
             con.execute(
                 "UPDATE rooms SET project = 'default' WHERE project IS NULL OR project = ''"
             )
@@ -339,6 +335,16 @@ def _init_db_once() -> None:
                     "LEFT JOIN rooms r ON r.id = c.room ORDER BY c.expires_at ASC"
                 )
                 con.execute("DROP TABLE claims_v1")
+            legacy_project = con.execute(
+                "SELECT 1 FROM rooms WHERE project = 'default' "
+                "UNION ALL SELECT 1 FROM claims WHERE project = 'default' LIMIT 1"
+            ).fetchone()
+            if legacy_project is not None:
+                con.execute(
+                    "INSERT OR IGNORE INTO projects (id, name, purpose, root_path, created_at) "
+                    "VALUES ('default', 'Default', NULL, NULL, ?)",
+                    (_now_iso(),),
+                )
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
@@ -917,7 +923,7 @@ def _project_for_room(con: sqlite3.Connection, room: str) -> str | None:
     row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
     if row is None:
         return None
-    return row["project"] or "default"
+    return row["project"] or None
 
 
 def _ensure_project(con: sqlite3.Connection, project: str, name: str | None = None) -> None:
@@ -1137,11 +1143,11 @@ def _touch_member(
     _check_session(con, author, session, takeover)
     if takeover:
         _apply_takeover(con, author, session)
-    _ensure_project(con, "default", "Default")
-    con.execute(
-        "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, 'default')",
-        (room, now),
-    )
+    room_row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
+    if room_row is None:
+        raise BoardError(
+            f'room {room} does not exist; create it with board_join(room="{room}", project="<project>")'
+        )
     con.execute(
         "INSERT INTO members (room, author, joined_at, seen_at, session) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(room, author) DO UPDATE SET seen_at = excluded.seen_at, session = excluded.session",
@@ -1288,27 +1294,27 @@ def _ensure_room_project(
     session: str | None = None,
     takeover: bool = False,
 ) -> str:
-    """Resolve the project for a claim/release; create a missing room or project."""
+    """Resolve the project for a claim/release; rooms and projects must exist."""
     if room is not None:
         row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
         if row is None:
-            project = project_arg or "default"
-            _ensure_project(con, project, "Default" if project == "default" else project)
-            con.execute(
-                "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, ?)",
-                (room, _now_iso(), project),
+            raise BoardError(
+                f'room {room} does not exist; create it with board_join(room="{room}", project="<project>")'
             )
-        else:
-            project = row["project"] or "default"
-            if project_arg and project_arg != project:
-                raise BoardError(f"room {room} is in project {project}, not {project_arg}")
-            if not row["project"]:
-                con.execute("UPDATE rooms SET project = ? WHERE id = ?", (project, room))
+        project = row["project"] or ""
+        if not project:
+            raise BoardError(f"room {room} has no project; recreate it in a project first")
+        if project_arg and project_arg != project:
+            raise BoardError(f"room {room} is in project {project}, not {project_arg}")
         if author is not None:
             _touch_member(con, room, author, session, takeover)
         return project
-    project = project_arg or "default"
-    _ensure_project(con, project, "Default" if project == "default" else project)
+    project = project_arg or ""
+    if not project:
+        raise BoardError('project is required, e.g. project="agent-board"')
+    exists = con.execute("SELECT 1 FROM projects WHERE id = ?", (project,)).fetchone()
+    if exists is None:
+        raise BoardError(f"project {project} does not exist; create it first")
     if author is not None:
         _touch_project_members(con, project, author, session, takeover)
     return project
@@ -1333,8 +1339,12 @@ def board_join(args: dict) -> str:
             "SELECT id, created_at, purpose, project FROM rooms WHERE id = ?", (room,)
         ).fetchone()
         if existing is None:
-            project = project_arg or "default"
-            _ensure_project(con, project, "Default" if project == "default" else project)
+            if not project_arg:
+                raise BoardError(
+                    f'project is required to create room {room}; pass project="<project>"'
+                )
+            project = project_arg
+            _ensure_project(con, project, project)
             cur = con.execute(
                 "INSERT OR IGNORE INTO rooms (id, created_at, purpose, project) VALUES (?, ?, ?, ?)",
                 (room, _now_iso(), purpose, project),
@@ -1342,13 +1352,21 @@ def board_join(args: dict) -> str:
             created = cur.rowcount == 1
         else:
             created = False
-            project = existing["project"] or "default"
-            if project_arg and project_arg != project:
+            project = existing["project"] or ""
+            if not project:
+                if not project_arg:
+                    raise BoardError(
+                        f'room {room} has no project; pass project="<project>" to attach it'
+                    )
+                _ensure_project(con, project_arg, project_arg)
+                con.execute(
+                    "UPDATE rooms SET project = ? WHERE id = ?", (project_arg, room)
+                )
+                project = project_arg
+            elif project_arg and project_arg != project:
                 raise BoardError(
                     f"room {room} already exists in project {project}, not {project_arg}"
                 )
-            if not existing["project"]:
-                con.execute("UPDATE rooms SET project = ? WHERE id = ?", (project, room))
             if purpose:  # fill an empty purpose, never clobber one
                 con.execute(
                     "UPDATE rooms SET purpose = ? WHERE id = ? AND (purpose IS NULL OR purpose = '')",
@@ -1358,7 +1376,7 @@ def board_join(args: dict) -> str:
             "SELECT id, created_at, purpose, project FROM rooms WHERE id = ?", (room,)
         ).fetchone()
         member = _touch_member(con, room, author, session, takeover)
-        room_project = info["project"] or "default"
+        room_project = info["project"]
         return {
             "created": created,
             "room": dict(info),
@@ -1838,8 +1856,8 @@ def board_roster(args: dict) -> tuple[str, dict]:
             )
             out.append(entry)
         out.sort(key=lambda e: (e["seen_at"] or ""), reverse=True)
-        project = _project_for_room(con, room) or "default"
-        return out, _active_claims(con, project)
+        project = _project_for_room(con, room)
+        return out, _active_claims(con, project) if project else []
 
     authors, claims = _read(work) or ([], [])
     if not authors:
@@ -1900,8 +1918,11 @@ def _project_inbox(
     """One inbox across every room of a project; cursors stay per room in members."""
 
     def work(con: sqlite3.Connection):
-        now = _now_iso()
-        _ensure_project(con, project, "Default" if project == "default" else project)
+        project_row = con.execute(
+            "SELECT 1 FROM projects WHERE id = ?", (project,)
+        ).fetchone()
+        if project_row is None:
+            raise BoardError(f"project {project} does not exist; create it first")
         room_ids = [
             row["id"]
             for row in con.execute("SELECT id FROM rooms WHERE project = ? ORDER BY id", (project,))
@@ -1910,14 +1931,11 @@ def _project_inbox(
             other = con.execute("SELECT project FROM rooms WHERE id = ?", (room_hint,)).fetchone()
             if other is not None:
                 raise BoardError(
-                    f"room {room_hint} is in project {other['project'] or 'default'}, not {project}"
+                    f"room {room_hint} is in project {other['project']}, not {project}"
                 )
-            con.execute(
-                "INSERT INTO rooms (id, created_at, purpose, project) VALUES (?, ?, NULL, ?)",
-                (room_hint, now, project),
+            raise BoardError(
+                f'room {room_hint} does not exist; create it with board_join(room="{room_hint}", project="{project}")'
             )
-            room_ids.append(room_hint)
-            room_ids.sort()
 
         remaining = limit
         more = False
@@ -2041,7 +2059,7 @@ def board_inbox(args: dict) -> tuple[str, dict]:
     if raw_room is not None and not (isinstance(raw_room, str) and not raw_room.strip()):
         room = _normalise_room(raw_room)
     if project is None and room is None:
-        raise BoardError('room or project is required, e.g. room="browse-model" or project="default"')
+        raise BoardError('room or project is required, e.g. room="browse-model" or project="agent-board"')
     author = _normalise_author(args.get("author"))
     limit = _int_arg(args, "limit", 50, minimum=1, maximum=200)
     peek = _bool_arg(args, "peek")
@@ -2068,8 +2086,8 @@ def board_inbox(args: dict) -> tuple[str, dict]:
                 "UPDATE members SET cursor = ? WHERE room = ? AND author = ?",
                 (new_cursor, room, author),
             )
-        room_project = _project_for_room(con, room) or "default"
-        active = _active_claims(con, room_project)
+        room_project = _project_for_room(con, room)
+        active = _active_claims(con, room_project) if room_project else []
         claims = [row for row in active if row["author"] != author]
         mine = [row for row in active if row["author"] == author]
         return {
@@ -3039,8 +3057,9 @@ TOOLS = [
         "name": "board_join",
         "description": (
             "Create the room if it is missing and return its summary and current seq. "
-            "Idempotent: joining twice is a no-op. Pass project to create the room inside "
-            "that project (default \"default\"); claims and project inboxes span every room "
+            "Idempotent: joining twice is a no-op. Creating a new room requires project; "
+            "passing a new project slug creates that project. Rejoining an existing room "
+            "may omit project. Claims and project inboxes span every room "
             "of a project. Pass the returned seq back as since to board_read or board_wait. "
             "Joining binds a session to the author (MCP processes use their own session "
             "automatically); an author held by another live session is refused with the next "
@@ -3052,7 +3071,7 @@ TOOLS = [
                 "room": {"type": "string", "description": "Task slug, e.g. \"browse-model\". Normalised to lowercase [a-z0-9-], max 64 chars."},
                 "author": {"type": "string", "description": "Your handle, e.g. \"chat:71177fe9\", \"codex\" or \"buffy\"."},
                 "purpose": {"type": "string", "description": "Optional: what this room is for. Only fills an empty purpose."},
-                "project": {"type": "string", "description": "Optional: project slug to create the room in. Default \"default\"."},
+                "project": {"type": "string", "description": "Project slug for a new room. Required when the room does not exist yet; omit to rejoin an existing room in its project."},
                 "session": {"type": "string", "description": "Optional: session id holding the author name (implicit per MCP process)."},
                 "takeover": {"type": "boolean", "description": "Force-take an author name from another live session."},
             },
@@ -3596,7 +3615,7 @@ def self_test() -> int:
         print(f"  {project['id']} — {project['name'] or project['id']}")
     print(f"rooms: {len(rooms)}")
     for room in rooms:
-        print(f"  #{room['id']} ({room['project'] or 'default'}) — {room['purpose'] or '(no purpose)'}")
+        print(f"  #{room['id']} ({room['project'] or '(no project)'}) — {room['purpose'] or '(no purpose)'}")
     print(f"messages: {total}")
     for row in reversed(last):
         print(f"  {_render(row)}")

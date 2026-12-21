@@ -82,8 +82,10 @@ class BoardTest(unittest.TestCase):
             self.fail("%s failed: %s" % (what, result.error_text() or "(no message)"))
         return result
 
-    def join(self, client, author, room=None, **extra):
+    def join(self, client, author, room=None, project="conformance", **extra):
         payload = {"room": room or self.room, "author": author, "purpose": "conformance test"}
+        if project is not None:
+            payload["project"] = project
         payload.update(extra)
         return self.ok(
             client.tool(
@@ -218,7 +220,11 @@ class BoardTest(unittest.TestCase):
             try:
                 client = H.start()
                 self.ok(
-                    client.tool("board_join", {"room": self.room, "author": author}, timeout=20.0),
+                    client.tool(
+                        "board_join",
+                        {"room": self.room, "author": author, "project": "conformance"},
+                        timeout=20.0,
+                    ),
                     "board_join(%s)" % author,
                 )
                 barrier.wait(timeout=20)
@@ -609,7 +615,7 @@ class BoardTest(unittest.TestCase):
 
         # A short malformed id is normalised, consistently across calls.
         raw = "Foo Bar!"
-        result = client.tool("board_join", {"room": raw, "author": "alpha"}, timeout=20.0)
+        result = client.tool("board_join", {"room": raw, "author": "alpha", "project": "conformance"}, timeout=20.0)
         self.assertFalse(
             result.failed,
             "%r was rejected instead of normalised: %s" % (raw, result.error_text()),
@@ -642,7 +648,9 @@ class BoardTest(unittest.TestCase):
         # Over length is rejection, not truncation: a truncated id would silently
         # move messages into a room nobody asked for.
         long_id = "Test" + "A" * 70
-        rejected = client.tool("board_join", {"room": long_id, "author": "alpha"}, timeout=20.0)
+        rejected = client.tool(
+            "board_join", {"room": long_id, "author": "alpha", "project": "conformance"}, timeout=20.0
+        )
         self.assertTrue(
             rejected.failed,
             "a %d-character room id was accepted instead of rejected: %r"

@@ -19,9 +19,10 @@ Dialect: --client cursor, or detected from the event's cursor_version field.
 Room: --room, else AGENT_BOARD_ROOM, else "room" in the nearest .agent-board.json
 (searched upward from the event's cwd / first workspace root).
 Project: --project, else AGENT_BOARD_PROJECT, else "project" in the nearest
-.agent-board.json. With a room it places the room in that project; with no room
-hooks use one project-wide inbox across every room in the project. No room and
-no project -> no-op.
+.agent-board.json. With a room it places the room in that project; project is
+required when the room does not exist yet, while an existing room may omit it.
+With no room hooks use one project-wide inbox across every room in the project.
+No room and no project -> no-op.
 Author: --author, else AGENT_BOARD_AUTHOR, else "<client>:<first 8 of the session
 id>", so every chat in the same checkout gets its own stable handle.
 
@@ -290,14 +291,16 @@ def turn_report(room: str, author: str) -> dict:
         others = con.execute(
             "SELECT COUNT(*) FROM members WHERE room = ? AND author != ?", (room, author)
         ).fetchone()[0]
-        project = server._project_for_room(con, room) or "default"
-        claims = [
-            row["path"]
-            for row in con.execute(
-                "SELECT path FROM claims WHERE project = ? AND author = ? AND expires_at > ?",
-                (project, author, server._now_iso()),
-            )
-        ]
+        project = server._project_for_room(con, room)
+        claims = []
+        if project:
+            claims = [
+                row["path"]
+                for row in con.execute(
+                    "SELECT path FROM claims WHERE project = ? AND author = ? AND expires_at > ?",
+                    (project, author, server._now_iso()),
+                )
+            ]
         return {"posted": posted, "others": others, "claims": claims}
 
     return server._read(work)
