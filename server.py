@@ -1565,7 +1565,15 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "SELECT author FROM room_removed_agents WHERE room = ?", (room,)
             )
         }
-        for author_name in removed:
+        # Retired owned agents keep their old messages and member rows, but
+        # they are no longer connected agents in any room roster.
+        retired_owned = {
+            row["handle"]
+            for row in con.execute(
+                "SELECT handle FROM owned_agents WHERE state = 'retired'"
+            )
+        }
+        for author_name in removed | retired_owned:
             authors.pop(author_name, None)
         # Owned agents are listed even before their first post, and their state
         # comes from the master service row rather than idle.py presence.

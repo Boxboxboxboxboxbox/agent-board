@@ -380,6 +380,48 @@ class PresenceTest(MasterServiceTestCase):
         )
         self.assertIsNone(self.roster_entry("owned-1"))
 
+    def test_retired_owned_agent_with_posts_hidden_from_roster(self):
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, "
+                "model, state, stop_reason, spawned_by, created_at) "
+                "VALUES ('retired-1', 'proj', 'room1', 'worker', 'fake', 'fake-model', "
+                "'retired', 'human', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "retired-1",
+                "kind": "note",
+                "body": "old post",
+                "session": "sess-retired-1",
+            }
+        )
+        self.assertIsNone(self.roster_entry("retired-1"))
+
+        # The same check applies to a retired handle that posted in another room.
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "retired-2",
+                "kind": "note",
+                "body": "cross-room post",
+                "session": "sess-retired-2",
+            }
+        )
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, "
+                "model, state, stop_reason, spawned_by, created_at) "
+                "VALUES ('retired-2', 'proj', 'other-room', 'worker', 'fake', 'fake-model', "
+                "'retired', 'human', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        self.assertIsNone(self.roster_entry("retired-2"))
+
     def _idle_env(self):
         env = dict(os.environ, AGENT_BOARD_HOME=str(self.home))
         env.pop("AGENT_BOARD_DB", None)
