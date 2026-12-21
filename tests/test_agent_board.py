@@ -1031,6 +1031,192 @@ class BoardTest(unittest.TestCase):
         )
         self.assertIn("default-src 'none'", csp)
 
+    # -- 19 --------------------------------------------------------------
+
+    def test_19_malformed_json_rpc_keeps_server_serving(self):
+        client = self.client()
+        bad_lines = [
+            ("[1]", -32600),
+            ("[]", -32600),
+            ("null", -32600),
+            ("42", -32600),
+            ('"hello"', -32600),
+            ("[null]", -32600),
+        ]
+        for raw, code in bad_lines:
+            client.send_raw(raw)
+            response = client.next_message(timeout=5.0)
+            self.assertEqual(
+                response.get("jsonrpc"), "2.0",
+                "bad line %r got no JSON-RPC 2.0 response: %r" % (raw, response),
+            )
+            self.assertIn(
+                "error", response,
+                "bad line %r was not refused with an error: %r" % (raw, response),
+            )
+            self.assertEqual(
+                response["error"].get("code"), code,
+                "bad line %r got the wrong error: %r" % (raw, response),
+            )
+            self.assertTrue(client.alive, "the server exited after bad line %r" % raw)
+
+        # Non-object params or arguments on requests that have an id: -32602.
+        response = client.request("initialize", [1], timeout=10.0)
+        self.assertEqual(
+            (response.get("error") or {}).get("code"), -32602,
+            "initialize with list params was not refused cleanly: %r" % response,
+        )
+        response = client.request("tools/call", [1], timeout=10.0)
+        self.assertEqual(
+            (response.get("error") or {}).get("code"), -32602,
+            "tools/call with list params was not refused cleanly: %r" % response,
+        )
+        response = client.request(
+            "tools/call", {"name": "board_join", "arguments": [1]}, timeout=10.0
+        )
+        self.assertEqual(
+            (response.get("error") or {}).get("code"), -32602,
+            "tools/call with list arguments was not refused cleanly: %r" % response,
+        )
+
+        # The process is still alive and answers a normal call.
+        self.assertTrue(client.alive, "the server exited after malformed requests")
+        joined = self.ok(
+            client.tool("board_join", {"room": self.room, "author": "afterbad"}, timeout=20.0),
+            "board_join after malformed JSON-RPC",
+        )
+        self.assertEqual(joined.room_id(), self.room)
+        seq = self.post(client, "afterbad", "still serving").seq()
+        page, _ = self.read_page(client, since=0, limit=10)
+        self.assertEqual([bt.seq_of(m) for m in page], [seq])
+
+    # -- 20 --------------------------------------------------------------
+
+    def test_20_directive_updates_reject_agent_impersonation(self):
+        agent = self.client()
+        self.join(agent, "agentx")
+
+        def purposes():
+            result = self.ok(agent.tool("board_projects", {}, timeout=20.0), "board_projects")
+            data = result.data or {}
+            project_purpose = None
+            room_purpose = None
+            for project in data.get("projects", []):
+                if project.get("id") == "default":
+                    project_purpose = project.get("purpose")
+                    for room in project.get("rooms", []):
+                        if room.get("id") == self.room:
+                            room_purpose = room.get("purpose")
+            return room_purpose, project_purpose
+
+        before_room, before_project = purposes()
+        self.assertEqual(before_room, "conformance test")
+
+        # With no live human session, an agent must not edit as human.
+        for args in (
+            {"room": self.room, "purpose": "hijacked-no-author"},
+            {"room": self.room, "author": "human", "purpose": "hijacked-human"},
+            {
+                "room": self.room,
+                "author": "human",
+                "session": "web-attacker",
+                "purpose": "hijacked-session",
+            },
+        ):
+            refused = agent.tool("board_update_room", args, timeout=20.0)
+            self.assertTrue(
+                refused.failed,
+                "an agent updated a room directive as human with %r: %s"
+                % (args, refused.text),
+            )
+            self.assertTrue(refused.error_text().strip(), "refusal had no message")
+            self.assertIn(
+                "author", refused.error_text().lower(),
+                "refusal does not explain the author/session requirement: %r"
+                % refused.error_text(),
+            )
+
+        for args in (
+            {"project": "default", "purpose": "hijacked-project-no-author"},
+            {"project": "default", "author": "human", "purpose": "hijacked-project-human"},
+            {
+                "project": "default",
+                "author": "human",
+                "session": "web-attacker",
+                "purpose": "hijacked-project-session",
+            },
+        ):
+            refused = agent.tool("board_update_project", args, timeout=20.0)
+            self.assertTrue(
+                refused.failed,
+                "an agent updated the project directive as human with %r: %s"
+                % (args, refused.text),
+            )
+            self.assertTrue(refused.error_text().strip(), "refusal had no message")
+            self.assertIn("author", refused.error_text().lower())
+
+        after_room, after_project = purposes()
+        self.assertEqual(
+            after_room, before_room, "a room directive changed after refused attempts"
+        )
+        self.assertEqual(
+            after_project, before_project, "a project directive changed after refused attempts"
+        )
+
+        # A live human session can still edit; another session cannot spoof it.
+        human = self.client()
+        self.join(human, "human")
+        allowed = self.ok(
+            human.tool(
+                "board_update_room",
+                {"room": self.room, "author": "human", "purpose": "human directive"},
+                timeout=20.0,
+            ),
+            "human board_update_room",
+        )
+        self.assertIn("human directive", allowed.text)
+
+        spoof = agent.tool(
+            "board_update_room",
+            {
+                "room": self.room,
+                "author": "human",
+                "session": "web-attacker",
+                "purpose": "spoofed after human joined",
+            },
+            timeout=20.0,
+        )
+        self.assertTrue(spoof.failed, "an agent spoofed the live human session")
+        self.assertIn("session", spoof.error_text().lower())
+
+        allowed_project = self.ok(
+            human.tool(
+                "board_update_project",
+                {"project": "default", "author": "human", "purpose": "human project directive"},
+                timeout=20.0,
+            ),
+            "human board_update_project",
+        )
+        self.assertEqual(purposes()[1], "human project directive")
+
+        spoof_project = agent.tool(
+            "board_update_project",
+            {"project": "default", "author": "human", "purpose": "spoofed project"},
+            timeout=20.0,
+        )
+        self.assertTrue(spoof_project.failed, "an agent spoofed the live human for a project")
+
+        # Using its own author still works for an agent.
+        own = self.ok(
+            agent.tool(
+                "board_update_room",
+                {"room": self.room, "author": "agentx", "purpose": "agent directive"},
+                timeout=20.0,
+            ),
+            "agent board_update_room with own author",
+        )
+        self.assertIn("agent directive", own.text)
+
 
 if __name__ == "__main__":
     # Allow --server "cmd" before unittest sees argv.

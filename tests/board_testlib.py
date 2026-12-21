@@ -629,6 +629,33 @@ class McpClient:
         with self._wlock:
             self._send({"jsonrpc": "2.0", "method": method, "params": {} if params is None else params})
 
+    def send_raw(self, text):
+        """Write one raw line to the server, for malformed JSON-RPC tests."""
+        if not isinstance(text, str):
+            text = json.dumps(text, ensure_ascii=False)
+        blob = text.encode("utf-8")
+        if not blob.endswith(b"\n"):
+            blob += b"\n"
+        try:
+            self.proc.stdin.write(blob)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise ProtocolError(
+                "cannot write to the server (it may have exited): %s" % exc
+            ) from exc
+
+    def next_message(self, timeout=10.0):
+        """Read the next message from the server, whatever its id."""
+        try:
+            message = self._queue.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("no message from the server within %.1fs" % timeout) from None
+        if message is None:
+            raise ProtocolError(
+                "server exited while waiting for a message.%s" % self.diagnostics()
+            )
+        return message
+
     # -- protocol ---------------------------------------------------------
 
     def initialize(self, timeout=None):

@@ -2435,17 +2435,49 @@ def _update_project_fields(args: dict) -> dict:
     return fields
 
 
+def _directive_actor(args: dict) -> tuple[str, str | None]:
+    """Resolve the author/session for a directive edit; never default to human."""
+    raw = args.get("author")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise BoardError(
+            "author is required to edit a directive: pass your own handle, e.g. "
+            '"codex"; author "human" needs the live human session'
+        )
+    return _normalise_author(raw), _session_arg(args)
+
+
+def _require_directive_actor(
+    con: sqlite3.Connection, actor: str, session: str | None
+) -> None:
+    """Only the live human session may edit as "human"; agents use their own author."""
+    if actor != "human":
+        return
+    cutoff = _session_cutoff()
+    rows = _live_holder_rows(con, "human", cutoff)
+    if not rows:
+        raise BoardError(
+            'author "human" requires a live human session (for example the Web UI); '
+            "pass your own author instead"
+        )
+    sessions = {row["session"] for row in rows}
+    if session is None or session not in sessions:
+        raise BoardError(
+            'author "human" is held by another session; use the live human session '
+            "or pass your own author"
+        )
+
+
 def board_update_project(args: dict) -> tuple[str, dict]:
     """Edit a project's name, directive (purpose) or root path; notify its rooms."""
     project = _normalise_project(args.get("project") if args.get("project") is not None else args.get("id"))
-    actor = _normalise_author(args.get("author") or "human")
-    session = _session_arg(args)
+    actor, session = _directive_actor(args)
     fields = _update_project_fields(args)
 
     def work(con: sqlite3.Connection) -> dict:
         row = con.execute("SELECT * FROM projects WHERE id = ?", (project,)).fetchone()
         if row is None:
             raise BoardError(f"project {project} does not exist")
+        _require_directive_actor(con, actor, session)
         old = dict(row)
         changes = {key: value for key, value in fields.items() if old.get(key) != value}
         if not changes:
@@ -2492,8 +2524,7 @@ def board_update_project(args: dict) -> tuple[str, dict]:
 def board_update_room(args: dict) -> tuple[str, dict]:
     """Edit a room's directive (purpose) and post a notice so agents see the change."""
     room = _normalise_room(args.get("room"))
-    actor = _normalise_author(args.get("author") or "human")
-    session = _session_arg(args)
+    actor, session = _directive_actor(args)
     if "purpose" not in args:
         raise BoardError("purpose is required (use an empty string to clear it)")
     raw = args.get("purpose")
@@ -2505,6 +2536,7 @@ def board_update_room(args: dict) -> tuple[str, dict]:
         row = con.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
         if row is None:
             raise BoardError(f"room {room} does not exist")
+        _require_directive_actor(con, actor, session)
         previous = row["purpose"]
         if previous == purpose:
             return {"room": room, "purpose": purpose, "previous": previous, "changed": False, "notice_seq": None}
@@ -3392,9 +3424,13 @@ def fail(mid, code: int, message: str) -> None:
 
 def _run_tool_call(message: dict) -> None:
     mid = message.get("id")
-    params = message.get("params") or {}
+    params = message.get("params")
+    if not isinstance(params, dict):
+        params = {}
     name = params.get("name")
-    args = params.get("arguments") or {}
+    args = params.get("arguments")
+    if not isinstance(args, dict):
+        args = {}
     started = time.monotonic()
     try:
         text, structured = call_tool(name, args)
@@ -3417,8 +3453,20 @@ def _run_tool_call(message: dict) -> None:
 
 
 def handle(message: dict) -> None:
+    if not isinstance(message, dict):
+        fail(None, -32600, "Invalid Request: expected a JSON object")
+        return
     method = message.get("method")
     mid = message.get("id")
+    params = message.get("params")
+    if params is not None and not isinstance(params, dict):
+        if mid is not None:
+            fail(mid, -32602, "Invalid params: params must be an object")
+        return
+    if not isinstance(method, str) or not method:
+        if mid is not None:
+            fail(mid, -32600, "Invalid Request: method must be a non-empty string")
+        return
 
     if method == "initialize":
         requested = (message.get("params") or {}).get("protocolVersion")
@@ -3462,6 +3510,17 @@ def handle(message: dict) -> None:
         return
 
     if method == "tools/call":
+        params = message.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments")
+        if not isinstance(name, str) or not name.strip():
+            fail(mid, -32602, "Invalid params: tools/call needs a string name")
+            return
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            fail(mid, -32602, "Invalid params: tools/call arguments must be an object")
+            return
         # one thread per call so a long board_wait never starves other requests
         threading.Thread(target=_run_tool_call, args=(message,), daemon=True).start()
         return
@@ -3505,6 +3564,9 @@ def main(argv: list[str]) -> int:
             fail(None, -32700, "Parse error")
             continue
         if isinstance(message, list):
+            if not message:
+                fail(None, -32600, "Invalid Request: empty batch")
+                continue
             for item in message:
                 handle(item)
         else:
