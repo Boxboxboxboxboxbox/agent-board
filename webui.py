@@ -624,12 +624,68 @@ class BoardHandler(BaseHTTPRequestHandler):
             if in_messages is None and in_members is None:
                 raise board.BoardError(f"{author} is not in {room} connected agents")
             con.execute("DELETE FROM members WHERE room = ? AND author = ?", (room, author))
+            con.execute("DELETE FROM room_starred_agents WHERE room = ? AND author = ?", (room, author))
             con.execute(
                 "INSERT INTO room_removed_agents (room, author, removed_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(room, author) DO UPDATE SET removed_at = excluded.removed_at",
                 (room, author, board._now_iso()),
             )
             return {"room": room, "author": author}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                or message.endswith(" connected agents")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
+    def _star_agent(self, raw_room: str, raw_author: str, starred: object) -> dict:
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+            author = board._normalise_author(raw_author)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        if not isinstance(starred, bool):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "starred must be true or false")
+        if author == HUMAN_AUTHOR:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "the human cannot be starred",
+            )
+
+        def work(con):
+            row = con.execute("SELECT id FROM rooms WHERE id = ?", (room,)).fetchone()
+            if row is None:
+                raise board.BoardError(f"room {room} does not exist")
+            in_messages = con.execute(
+                "SELECT 1 FROM messages WHERE room = ? AND author = ? LIMIT 1",
+                (room, author),
+            ).fetchone()
+            in_members = con.execute(
+                "SELECT 1 FROM members WHERE room = ? AND author = ?",
+                (room, author),
+            ).fetchone()
+            if in_messages is None and in_members is None:
+                raise board.BoardError(f"{author} is not in {room} connected agents")
+            stamp = board._now_iso()
+            if starred:
+                con.execute(
+                    "INSERT INTO room_starred_agents (room, author, starred_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(room, author) DO UPDATE SET starred_at = excluded.starred_at",
+                    (room, author, stamp),
+                )
+            else:
+                con.execute(
+                    "DELETE FROM room_starred_agents WHERE room = ? AND author = ?",
+                    (room, author),
+                )
+            return {"room": room, "author": author, "starred": starred}
 
         try:
             return board._write(work)
@@ -1267,6 +1323,29 @@ class BoardHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "text": f"removed {data['author']} from {data['room']} connected agents",
+                    "data": data,
+                },
+            )
+            return
+
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "agents"
+            and parts[5] == "star"
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            data = self._star_agent(parts[2], parts[4], body.get("starred"))
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "text": f"starred {data['author']} in {data['room']}"
+                    if data["starred"]
+                    else f"unstarred {data['author']} in {data['room']}",
                     "data": data,
                 },
             )

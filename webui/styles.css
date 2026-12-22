@@ -934,6 +934,88 @@ a {
   color: var(--muted);
 }
 
+.provider-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.provider-card-title {
+  min-width: 0;
+}
+
+.provider-card-toggle {
+  flex: none;
+  margin-top: -2px;
+  color: var(--muted);
+}
+
+.provider-card-toggle:hover {
+  color: var(--text);
+}
+
+.provider-chevron {
+  transition: transform 0.16s ease;
+}
+
+.provider-card-toggle[aria-expanded="false"] .provider-chevron {
+  transform: rotate(180deg);
+}
+
+.provider-card-body[hidden] {
+  display: none !important;
+}
+
+.sidebar-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+}
+
+/* Let the footer's children join the bottom flex row. Expanded: Settings and
+   Healthy sit above the provider card. Collapsed: the chevron bump stays at
+   the right edge of that same bottom row, next to Healthy. */
+.sidebar-bottom > .sidebar-footer {
+  display: contents;
+}
+
+.sidebar-bottom > .sidebar-card {
+  order: 3;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.sidebar-bottom .sidebar-footer > .btn-ghost {
+  order: 1;
+  margin-left: 2px;
+}
+
+.sidebar-bottom .sidebar-footer > .health-indicator {
+  order: 2;
+  margin-left: auto;
+  margin-right: 2px;
+}
+
+.sidebar-bottom > .sidebar-card.is-collapsed {
+  order: 4;
+  flex: 0 0 auto;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+}
+
+.sidebar-card.is-collapsed .provider-card-title {
+  display: none !important;
+}
+
+.sidebar-card.is-collapsed .provider-card-head {
+  justify-content: flex-end;
+}
+
 .sidebar-footer {
   display: flex;
   align-items: center;
@@ -3418,6 +3500,18 @@ body.is-middle-scrolling {
   gap: 9px;
 }
 
+.agent-top-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin: -2px -2px 0 0;
+}
+
+.agent-top-actions .agent-remove-btn {
+  margin: 0;
+}
+
 .agent-remove-btn {
   flex: none;
   width: 26px;
@@ -3434,6 +3528,39 @@ body.is-middle-scrolling {
   background: var(--rose-soft);
   border-color: rgba(251, 113, 133, 0.4);
   opacity: 1;
+}
+
+.agent-star-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  color: var(--muted);
+  opacity: 0.65;
+  transition: opacity 0.16s ease, color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+}
+
+.agent-star-btn:hover,
+.agent-star-btn:focus-visible {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(252, 211, 77, 0.36);
+  opacity: 1;
+}
+
+.agent-star-btn.is-starred {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(252, 211, 77, 0.36);
+  opacity: 1;
+}
+
+.agent-star-btn.is-starred .icon {
+  fill: currentColor;
+}
+
+.agent-star-btn:disabled {
+  cursor: progress;
+  opacity: 0.65;
 }
 
 .agent-card.is-retiring {

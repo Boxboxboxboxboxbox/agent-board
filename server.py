@@ -126,6 +126,12 @@ CREATE TABLE IF NOT EXISTS room_removed_agents (
   removed_at TEXT NOT NULL,
   PRIMARY KEY (room, author)
 );
+CREATE TABLE IF NOT EXISTS room_starred_agents (
+  room TEXT NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  starred_at TEXT NOT NULL,
+  PRIMARY KEY (room, author)
+);
 CREATE TABLE IF NOT EXISTS owned_agents (
   handle TEXT PRIMARY KEY,            -- board author name, e.g. "builder-1"
   project TEXT NOT NULL,
@@ -1782,6 +1788,12 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "SELECT author FROM room_removed_agents WHERE room = ?", (room,)
             )
         }
+        starred = {
+            row["author"]
+            for row in con.execute(
+                "SELECT author FROM room_starred_agents WHERE room = ?", (room,)
+            )
+        }
         # Retired owned agents keep their old messages and member rows, but
         # they are no longer connected agents in any room roster.
         retired_owned = {
@@ -1816,6 +1828,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
         for entry in authors.values():
             status_text = statuses.get(entry["author"])
             entry["status"] = status_text
+            entry["starred"] = entry["author"] in starred
             session = entry.get("session")
             seen = entry.get("session_seen_at")
             entry["session"] = session
@@ -1905,6 +1918,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "owned_model": row.get("owned_model"),
                 "owned_role": row.get("owned_role"),
                 "owned_stop_reason": row.get("owned_stop_reason"),
+                "starred": bool(row.get("starred")),
                 "retire_requested": bool(row.get("retire_requested_at")),
                 "retire_requested_at": row.get("retire_requested_at"),
             }

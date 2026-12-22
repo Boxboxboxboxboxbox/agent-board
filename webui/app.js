@@ -148,6 +148,7 @@ const state = {
   providersOpen: false,
   providersReturn: null,
   providersDirty: false,
+  providerCardCollapsed: localStorage.getItem('ab-provider-card-collapsed') === '1',
   providerModels: {},
   providerModelCustom: {},
   hooks: null,
@@ -2399,6 +2400,7 @@ function renderAgents(room) {
       agent.seq,
       agent.unread,
       agent.session_state,
+      agent.starred,
       agent.retire_requested,
       agent.retire_requested_at,
       (() => {
@@ -2530,15 +2532,31 @@ function renderAgents(room) {
         owned
           ? null
           : el(
-              'button',
-              {
-                type: 'button',
-                class: 'icon-btn icon-btn-sm agent-remove-btn',
-                'aria-label': `Remove ${agent.author} from Connected agents`,
-                title: `Remove ${agent.author} from Connected`,
-                onclick: (event) => openRemoveAgentDialog(agent.author, room.id, event.currentTarget),
-              },
-              icon('close')
+              'div',
+              { class: 'agent-top-actions' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: `icon-btn icon-btn-sm agent-star-btn${agent.starred ? ' is-starred' : ''}`,
+                  'aria-label': `${agent.starred ? 'Unstar' : 'Star'} ${agent.author}`,
+                  'aria-pressed': agent.starred ? 'true' : 'false',
+                  title: agent.starred ? `Unstar ${agent.author}` : `Star ${agent.author} — good job`,
+                  onclick: (event) => toggleAgentStar(room.id, agent.author, !agent.starred, event.currentTarget),
+                },
+                icon('star')
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'icon-btn icon-btn-sm agent-remove-btn',
+                  'aria-label': `Remove ${agent.author} from Connected agents`,
+                  title: `Remove ${agent.author} from Connected`,
+                  onclick: (event) => openRemoveAgentDialog(agent.author, room.id, event.currentTarget),
+                },
+                icon('close')
+              )
             )
       ),
       el(
@@ -4287,6 +4305,22 @@ async function confirmDeleteMessage() {
   }
 }
 
+async function toggleAgentStar(roomId, author, starred, button) {
+  if (!roomId || !author || !button || button.disabled) return;
+  button.disabled = true;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(roomId)}/agents/${encodeURIComponent(author)}/star`, {
+      method: 'POST',
+      body: { starred: Boolean(starred) },
+    });
+    state.agentsSig = '';
+    await refreshState({ silent: true });
+  } catch (err) {
+    button.disabled = false;
+    showToast((err && err.message) || 'Could not update star.', 'error');
+  }
+}
+
 function openRemoveAgentDialog(author, roomId, opener) {
   if (!author || author === HUMAN) return;
   const room = currentRoom();
@@ -5944,6 +5978,31 @@ function renderProviderCard() {
     text = `${ready} of ${total} provider${total === 1 ? '' : 's'} ready · ${pct}% of hourly tokens`;
   }
   if (status.textContent !== text) status.textContent = text;
+}
+
+function applyProviderCardCollapsed() {
+  const card = $('#provider-card');
+  const toggle = $('#provider-card-toggle');
+  const body = $('#provider-card-body');
+  const collapsed = Boolean(state.providerCardCollapsed);
+  if (card) card.classList.toggle('is-collapsed', collapsed);
+  if (body) body.hidden = collapsed;
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const label = collapsed ? 'Show Provider manager' : 'Hide Provider manager';
+    toggle.setAttribute('aria-label', label);
+    toggle.title = label;
+  }
+}
+
+function setProviderCardCollapsed(collapsed) {
+  state.providerCardCollapsed = Boolean(collapsed);
+  try {
+    localStorage.setItem('ab-provider-card-collapsed', state.providerCardCollapsed ? '1' : '0');
+  } catch (err) {
+    // storage may be unavailable; collapse state simply stays in memory
+  }
+  applyProviderCardCollapsed();
 }
 
 function applyProvidersView() {
@@ -9883,6 +9942,12 @@ function bindEvents() {
       openProvidersView({ returnTo: state.swarmOpen ? 'swarm' : 'room' });
     });
   }
+  const providerCardToggle = $('#provider-card-toggle');
+  if (providerCardToggle) {
+    providerCardToggle.addEventListener('click', () => {
+      setProviderCardCollapsed(!state.providerCardCollapsed);
+    });
+  }
 
   // room dialog
   $('#project-form').addEventListener('submit', handleProjectSubmit);
@@ -10772,6 +10837,7 @@ function initCodeFx() {
 
 function init() {
   state.collapsedProjects = loadCollapsedProjects();
+  applyProviderCardCollapsed();
   applyTheme(state.theme);
   applyAccent(state.accent);
   if (localStorage.getItem('ab-fx-code') === null && reducedMotion()) state.codeFx = false;

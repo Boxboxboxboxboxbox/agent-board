@@ -3075,5 +3075,64 @@ class HooksHttpTest(MasterServiceTestCase):
                 self.assertEqual(status, 404, data)
 
 
+class AgentStarTest(MasterServiceTestCase):
+    """Star/unstar an agent from its card in the Connected agents rail."""
+
+    def test_star_agent_endpoint_and_roster(self):
+        board.board_join({"room": "room1", "author": "agent-a", "project": "proj"})
+        board.board_post({"room": "room1", "author": "agent-a", "kind": "note", "body": "hi"})
+
+        def roster_entry(author):
+            _, payload = board.board_roster({"room": "room1"})
+            return next((e for e in payload["roster"] if e["author"] == author), None)
+
+        self.assertIs(roster_entry("agent-a")["starred"], False)
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/agent-a/star", {"starred": True}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["data"]["starred"])
+            self.assertIs(roster_entry("agent-a")["starred"], True)
+
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/agent-a/star", {"starred": False}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["data"]["starred"])
+            self.assertIs(roster_entry("agent-a")["starred"], False)
+
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/agent-a/star", {"starred": "yes"}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/human/star", {"starred": True}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/nobody/star", {"starred": True}
+            )
+            self.assertEqual(status, 404, data)
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/nope/agents/agent-a/star", {"starred": True}
+            )
+            self.assertEqual(status, 404, data)
+
+            # Removing the agent clears its star too.
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/agents/agent-a/star", {"starred": True}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(
+                base, "DELETE", "/api/rooms/room1/agents/agent-a", {"author": "human"}
+            )
+            self.assertEqual(status, 200, data)
+            rows = self.query(
+                "SELECT author FROM room_starred_agents WHERE room = 'room1' AND author = 'agent-a'"
+            )
+            self.assertEqual(rows, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

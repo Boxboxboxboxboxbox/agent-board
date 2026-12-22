@@ -31,6 +31,7 @@
     <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 5.6A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16.6 16.6 0 0 1-2.6 3.4M6.6 6.6C3.9 8.3 2.5 12 2.5 12s3.5 6.5 9.5 6.5a9.3 9.3 0 0 0 5.4-1.6"/><path d="M10 10a2.8 2.8 0 0 0 4 4"/><path d="M3 3l18 18"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.2 2"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.6 9.7l5.8-.8L12 3.6z"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 15H3l9-15z"/><path d="M12 9v4.5M12 16.5v.1"/></symbol>
     <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></symbol>
     <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 8L4 13l5 5"/><path d="M4 13h9a7 7 0 0 1 7 7v1"/></symbol>
@@ -98,25 +99,35 @@
         <div class="project-list" id="project-list"></div>
       </nav>
 
-      <div class="sidebar-footer">
-        <button class="btn-ghost" id="settings-btn" type="button" aria-label="Open settings" aria-haspopup="dialog">
-          <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>
-          <span>Settings</span>
-        </button>
-        <span class="health-indicator is-checking" id="health-indicator" role="status" title="Board connection health">
-          <span class="health-dot" aria-hidden="true"></span>
-          <span id="health-label">Checking…</span>
-        </span>
-      </div>
-
-      <div class="sidebar-card" id="provider-card">
-        <div class="eyebrow">Providers</div>
-        <h2>Provider manager</h2>
-        <p id="provider-card-status">Loading providers…</p>
-        <button class="btn btn-secondary btn-block" id="provider-manage-btn-side" type="button">
-          <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
-          <span>Manage providers</span>
-        </button>
+      <div class="sidebar-bottom">
+        <div class="sidebar-card" id="provider-card">
+          <div class="provider-card-head">
+            <div class="provider-card-title">
+              <div class="eyebrow">Providers</div>
+              <h2>Provider manager</h2>
+            </div>
+            <button class="icon-btn icon-btn-sm provider-card-toggle" id="provider-card-toggle" type="button" aria-expanded="true" aria-controls="provider-card-body" aria-label="Hide Provider manager" title="Hide Provider manager">
+              <svg class="icon icon-sm provider-chevron" aria-hidden="true"><use href="#i-chevron"></use></svg>
+            </button>
+          </div>
+          <div class="provider-card-body" id="provider-card-body">
+            <p id="provider-card-status">Loading providers…</p>
+            <button class="btn btn-secondary btn-block" id="provider-manage-btn-side" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+              <span>Manage providers</span>
+            </button>
+          </div>
+        </div>
+        <div class="sidebar-footer">
+          <button class="btn-ghost" id="settings-btn" type="button" aria-label="Open settings" aria-haspopup="dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>
+            <span>Settings</span>
+          </button>
+          <span class="health-indicator is-checking" id="health-indicator" role="status" title="Board connection health">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="health-label">Checking…</span>
+          </span>
+        </div>
       </div>
     </aside>
     <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
