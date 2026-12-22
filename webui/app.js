@@ -1974,6 +1974,162 @@ function renderEmptyMessages(room) {
   );
 }
 
+let imageViewer = null;
+
+function closeImageViewer(immediate = false) {
+  const viewer = imageViewer;
+  if (!viewer) return;
+  imageViewer = null;
+  viewer.cleanup();
+  if (immediate) {
+    viewer.overlay.remove();
+    return;
+  }
+  viewer.overlay.classList.remove('open');
+  viewer.overlay.classList.add('leaving');
+  window.setTimeout(() => viewer.overlay.remove(), 160);
+  if (viewer.opener && typeof viewer.opener.focus === 'function') {
+    viewer.opener.focus({ preventScroll: true });
+  }
+}
+
+function openImageViewer(url, name) {
+  if (!url) return;
+  closeImageViewer(true);
+  const label = name || 'Image preview';
+  const opener = document.activeElement;
+  const overlay = el('div', {
+    class: 'image-focus',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': label,
+  });
+  const stage = el('div', { class: 'image-focus-stage' });
+  const frame = el('div', { class: 'image-focus-frame' });
+  const img = el('img', {
+    class: 'fit',
+    src: url,
+    alt: label,
+    draggable: 'false',
+  });
+  const save = el(
+    'a',
+    {
+      class: 'image-focus-tool',
+      href: url,
+      download: name || 'image',
+      title: 'Save a copy',
+      'aria-label': `Save a copy of ${label}`,
+    },
+    icon('download')
+  );
+  const closeBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'image-focus-tool',
+      title: 'Close (Esc)',
+      'aria-label': 'Close image viewer',
+      onclick: (event) => {
+        event.stopPropagation();
+        closeImageViewer();
+      },
+    },
+    icon('close')
+  );
+  const tools = el('div', { class: 'image-focus-tools' }, save, closeBtn);
+  frame.appendChild(img);
+  stage.appendChild(frame);
+  overlay.appendChild(stage);
+  overlay.appendChild(tools);
+
+  let actual = false;
+  let natural = { w: 0, h: 0 };
+  const fitBox = (nw, nh) => {
+    const maxW = Math.max(80, stage.clientWidth * 0.76);
+    const maxH = Math.max(80, stage.clientHeight * 0.76);
+    const scale = Math.min(1, maxW / nw, maxH / nh);
+    return { w: Math.max(1, Math.round(nw * scale)), h: Math.max(1, Math.round(nh * scale)) };
+  };
+  const zoomBox = (nw, nh) => {
+    const fit = fitBox(nw, nh);
+    if (nw <= fit.w + 1 && nh <= fit.h + 1) {
+      return { w: Math.round(fit.w * 2), h: Math.round(fit.h * 2) };
+    }
+    return { w: nw, h: nh };
+  };
+  const paint = (next) => {
+    img.style.width = `${next.w}px`;
+    img.style.height = `${next.h}px`;
+  };
+  const centerStage = () => {
+    stage.scrollLeft = Math.max(0, (stage.scrollWidth - stage.clientWidth) / 2);
+    stage.scrollTop = Math.max(0, (stage.scrollHeight - stage.clientHeight) / 2);
+  };
+  const onKey = (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeImageViewer();
+  };
+  const onResize = () => {
+    if (!natural.w || actual) return;
+    paint(fitBox(natural.w, natural.h));
+    centerStage();
+  };
+  const cleanup = () => {
+    window.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', onResize);
+  };
+
+  let loaded = false;
+  const handleLoad = () => {
+    if (loaded) return;
+    loaded = true;
+    natural = { w: img.naturalWidth, h: img.naturalHeight };
+    if (natural.w && natural.h) {
+      paint(fitBox(natural.w, natural.h));
+      requestAnimationFrame(() => {
+        img.classList.add('ready');
+        centerStage();
+      });
+    }
+  };
+  img.addEventListener('load', handleLoad);
+  img.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!natural.w || !natural.h) return;
+    const rect = img.getBoundingClientRect();
+    const width = rect.width || 1;
+    const height = rect.height || 1;
+    const rx = (event.clientX - rect.left) / width;
+    const ry = (event.clientY - rect.top) / height;
+    actual = !actual;
+    img.classList.toggle('actual', actual);
+    img.classList.toggle('fit', !actual);
+    paint(actual ? zoomBox(natural.w, natural.h) : fitBox(natural.w, natural.h));
+    requestAnimationFrame(() => {
+      const imgRect = img.getBoundingClientRect();
+      stage.scrollLeft += (imgRect.left + rx * imgRect.width) - event.clientX;
+      stage.scrollTop += (imgRect.top + ry * imgRect.height) - event.clientY;
+    });
+  });
+  img.addEventListener('dragstart', (event) => event.preventDefault());
+  overlay.addEventListener('click', () => closeImageViewer());
+  tools.addEventListener('click', (event) => event.stopPropagation());
+  overlay.addEventListener('contextmenu', (event) => {
+    if (event.target === img) event.preventDefault();
+  });
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('resize', onResize);
+
+  imageViewer = { overlay, opener: opener && opener !== document.body ? opener : null, cleanup };
+  document.body.appendChild(overlay);
+  if (img.complete && img.naturalWidth) handleLoad();
+  requestAnimationFrame(() => overlay.classList.add('open'));
+  closeBtn.focus({ preventScroll: true });
+}
+
 function renderRefsRow(refs) {
   if (!refs || !refs.length) return null;
   const refRow = el('div', { class: 'ref-row' });
@@ -1987,7 +2143,16 @@ function renderRefsRow(refs) {
       refRow.appendChild(
         el(
           'a',
-          { class: 'ref-image-link', href: url, target: '_blank', rel: 'noopener', title: name },
+          {
+            class: 'ref-image-link',
+            href: url,
+            title: `${name} — click to view`,
+            onclick: (event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              openImageViewer(url, name);
+            },
+          },
           el('img', { class: 'ref-image', src: url, alt: name, loading: 'lazy' })
         )
       );
@@ -6824,6 +6989,25 @@ function toolListNode(events) {
   );
 }
 
+function chatTurnBodyNode(text) {
+  const node = el('p', { class: 'chat-turn-body' });
+  let cursor = 0;
+  for (const token of linkTokens(text)) {
+    if (token.start < cursor) continue;
+    if (token.start > cursor) node.appendChild(document.createTextNode(text.slice(cursor, token.start)));
+    node.appendChild(
+      el(
+        'a',
+        { class: 'message-link', href: token.url, target: '_blank', rel: 'noopener noreferrer', title: token.url },
+        text.slice(token.start, token.end)
+      )
+    );
+    cursor = token.end;
+  }
+  if (cursor < text.length) node.appendChild(document.createTextNode(text.slice(cursor)));
+  return node;
+}
+
 function chatTurnNode(turn, handle) {
   const role = turn.role;
   const cls = role === 'user'
@@ -6842,7 +7026,7 @@ function chatTurnNode(turn, handle) {
       el('time', { class: 'chat-turn-time', datetime: turn.at, title: fullTime(turn.at) }, relativeTime(turn.at)),
       turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
     ),
-    el('p', { class: 'chat-turn-body' }, turn.text || (role === 'assistant' ? '(no text reply)' : ''))
+    chatTurnBodyNode(turn.text || (role === 'assistant' ? '(no text reply)' : ''))
   );
 }
 
