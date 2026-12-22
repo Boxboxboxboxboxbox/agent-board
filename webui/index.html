@@ -1059,44 +1059,6 @@
     </div>
   </dialog>
 
-  <dialog class="modal modal-small tutorial-dialog" id="tutorial-dialog" aria-labelledby="tutorial-title" aria-describedby="tutorial-summary">
-    <div class="modal-card tutorial-card">
-      <header class="modal-head">
-        <div>
-          <div class="eyebrow" id="tutorial-eyebrow">Board tour · Step 1 of 4</div>
-          <h2 id="tutorial-title" tabindex="-1">Create a project</h2>
-          <p id="tutorial-summary">A quick guided tour of the board. Skip it any time.</p>
-        </div>
-        <button class="icon-btn" id="tutorial-close" type="button" aria-label="Close board tour">
-          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
-        </button>
-      </header>
-      <div class="modal-body tutorial-body">
-        <ol class="tutorial-progress" aria-label="Tour steps">
-          <li class="tutorial-progress-step is-active" data-step="0" aria-current="step"><span>1</span>Project</li>
-          <li class="tutorial-progress-step" data-step="1"><span>2</span>Room</li>
-          <li class="tutorial-progress-step" data-step="2"><span>3</span>Agent</li>
-          <li class="tutorial-progress-step" data-step="3"><span>4</span>Swarm</li>
-        </ol>
-        <section class="tutorial-step" id="tutorial-step">
-          <p id="tutorial-step-copy"></p>
-          <p class="tutorial-status" id="tutorial-step-status" role="status"></p>
-          <div class="tutorial-step-action">
-            <button class="btn btn-secondary" id="tutorial-action-btn" type="button"></button>
-            <span class="hint" id="tutorial-action-hint"></span>
-          </div>
-        </section>
-      </div>
-      <footer class="modal-actions tutorial-actions">
-        <button class="btn btn-ghost" id="tutorial-skip" type="button">Skip tour</button>
-        <div class="tutorial-nav">
-          <button class="btn btn-secondary" id="tutorial-back" type="button">Back</button>
-          <button class="btn btn-primary" id="tutorial-next" type="button">Next</button>
-        </div>
-      </footer>
-    </div>
-  </dialog>
-
   <dialog class="modal modal-small" id="settings-dialog" aria-labelledby="settings-title">
     <div class="modal-card">
       <header class="modal-head">
@@ -1529,6 +1491,51 @@
       <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
       <span>Delete room</span>
     </button>
+  </div>
+
+  <div class="tour-layer" id="tour-layer" hidden>
+    <div class="tour-scrim" id="tour-scrim-top" aria-hidden="true"></div>
+    <div class="tour-scrim" id="tour-scrim-right" aria-hidden="true"></div>
+    <div class="tour-scrim" id="tour-scrim-bottom" aria-hidden="true"></div>
+    <div class="tour-scrim" id="tour-scrim-left" aria-hidden="true"></div>
+    <div class="tour-spotlight" id="tour-spotlight" aria-hidden="true" hidden>
+      <span class="tour-ghost">
+        <svg viewBox="0 0 28 28" fill="none">
+          <path d="M4 2l14 11.2-6.3.7 3.3 6.5-2.8 1.4-3.3-6.6-4.9 4.3L4 2z"></path>
+        </svg>
+        <span class="tour-ghost-ring"></span>
+      </span>
+    </div>
+    <section class="tour-tip" id="tour-tip" role="dialog" aria-modal="false" aria-labelledby="tour-title" aria-describedby="tour-summary">
+      <span class="tour-tip-arrow" id="tour-tip-arrow" aria-hidden="true"></span>
+      <header class="tour-tip-head">
+        <span class="tour-eyebrow" id="tour-eyebrow">Board tour · Step 1 of 4</span>
+        <button class="icon-btn" id="tour-close" type="button" aria-label="Close board tour">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <h2 id="tour-title" tabindex="-1">Create a project</h2>
+      <p class="tour-summary" id="tour-summary">A quick guided tour of the board. Skip it any time.</p>
+      <p class="tour-copy" id="tour-copy"></p>
+      <p class="tour-status" id="tour-status" role="status"></p>
+      <div class="tour-step-action">
+        <button class="btn btn-secondary btn-small" id="tour-action-btn" type="button"></button>
+        <span class="hint" id="tour-action-hint"></span>
+      </div>
+      <footer class="tour-tip-foot">
+        <div class="tour-dots" id="tour-dots" aria-hidden="true">
+          <span class="tour-dot is-active"></span>
+          <span class="tour-dot"></span>
+          <span class="tour-dot"></span>
+          <span class="tour-dot"></span>
+        </div>
+        <div class="tour-nav">
+          <button class="btn btn-ghost btn-small" id="tour-skip" type="button">Skip tour</button>
+          <button class="btn btn-secondary btn-small" id="tour-back" type="button">Back</button>
+          <button class="btn btn-primary btn-small" id="tour-next" type="button">Next</button>
+        </div>
+      </footer>
+    </section>
   </div>
 
   <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>

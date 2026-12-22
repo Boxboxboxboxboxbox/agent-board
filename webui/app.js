@@ -189,7 +189,7 @@ const state = {
   tutorialStep: 0,
   tutorialOpener: null,
   tutorialResume: null,
-  tutorialRestoreFocus: true,
+  tutorialRaf: 0,
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -4654,24 +4654,28 @@ function closeConnectDialog() {
 
 const TUTORIAL_STEPS = [
   {
+    id: 'project',
     title: 'Create a project',
     summary: 'Projects group rooms, share file claims and hold swarm agents. Start with the repo you want to work in.',
-    copy: 'A project is the container for your work. Give it a name, an optional purpose and an optional root path so agents start in the right folder.',
+    copy: 'Click the highlighted project button, enter a name, then choose Create project. The project becomes the container for your rooms and agents.',
   },
   {
+    id: 'room',
     title: 'Open a room',
     summary: 'Rooms are topic channels inside a project. Each task or conversation gets its own room.',
-    copy: 'Create a room inside your project. The human and agents share its timeline, open asks, tasks and private notes.',
+    copy: 'Click the highlighted button to add a room. Give it a short slug; the human and agents share its timeline, open asks, tasks and private notes.',
   },
   {
+    id: 'connect',
     title: 'Connect an agent',
     summary: 'Copy a ready-made prompt and paste it into any AI chat or terminal.',
-    copy: 'Open the Connect agent panel, pick an agent handle and room, then copy the prompt. It includes the board URL, working rules and the idle command.',
+    copy: 'Click Connect agent, pick an agent handle and room, then copy the prompt. It includes the board URL, working rules and the idle command.',
   },
   {
+    id: 'swarm',
     title: 'Start a swarm',
     summary: 'Owned agents work per project. Add a master agent or workers from the swarm manager.',
-    copy: 'The swarm manager runs owned agents for a project. Spawn a master agent to coordinate work, or add workers that wake when they get mail.',
+    copy: 'Click Swarm to open the swarm manager. Spawn a master agent to coordinate work, or add workers that wake when they get mail.',
   },
 ];
 
@@ -4703,7 +4707,7 @@ function tutorialCopy(step) {
         ? `${projects.length} project${projects.length === 1 ? '' : 's'} on this board.`
         : 'No projects yet. Create one to start.',
       actionLabel: projects.length ? 'Create another project' : 'Create project',
-      actionHint: 'Opens the new project dialog.',
+      actionHint: 'Click the highlighted button, or open the project dialog from here.',
     };
   }
   if (step === 1) {
@@ -4712,7 +4716,9 @@ function tutorialCopy(step) {
         ? `${projects.length} project${projects.length === 1 ? '' : 's'} and ${rooms.length} room${rooms.length === 1 ? '' : 's'} on this board.`
         : 'No projects yet. Create a project first.',
       actionLabel: projects.length ? 'Create room' : 'Create project first',
-      actionHint: projects.length ? `Adds a room to ${projectLabel}.` : 'Rooms live inside a project.',
+      actionHint: projects.length
+        ? `Click the highlighted button, or add a room to ${projectLabel} from here.`
+        : 'Rooms live inside a project.',
     };
   }
   if (step === 2) {
@@ -4724,7 +4730,9 @@ function tutorialCopy(step) {
           ? 'No rooms yet. Create a room first.'
           : 'No projects yet. Create a project first.',
       actionLabel: room ? 'Open Connect agent' : projects.length ? 'Create room first' : 'Create project first',
-      actionHint: room ? `Copies a prompt for #${room.id}.` : 'The prompt needs a room to connect to.',
+      actionHint: room
+        ? `Click the highlighted button, or open Connect agent for #${room.id} from here.`
+        : 'The prompt needs a room to connect to.',
     };
   }
   const owned = project ? projectOwnedAgents(project.id) : [];
@@ -4735,38 +4743,96 @@ function tutorialCopy(step) {
         ? `${owned.length} owned agent${owned.length === 1 ? '' : 's'} in ${projectLabel}.`
         : `No owned agents in ${projectLabel} yet.`,
     actionLabel: projects.length ? 'Open swarm' : 'Create project first',
-    actionHint: projects.length ? `Opens the swarm manager for ${projectLabel}.` : 'The swarm works per project.',
+    actionHint: projects.length
+      ? `Click the highlighted button, or open the swarm for ${projectLabel} from here.`
+      : 'The swarm works per project.',
   };
 }
 
+function isShownNode(node) {
+  return Boolean(node && document.contains(node) && !node.hidden && node.getClientRects().length);
+}
+
+function tutorialProjectGroup(projectId) {
+  const groups = $$('.project-group');
+  const pid = projectId || ((tutorialTargetProject() || {}).id);
+  return groups.find((group) => group.dataset.project === pid) || groups[0] || null;
+}
+
+function tutorialRoomTarget() {
+  const onboard = $('#onboarding');
+  if (isShownNode(onboard)) {
+    const createProject = $('#onboard-create-project-btn');
+    if (isShownNode(createProject)) return { el: createProject, kind: 'project' };
+    const submit = $('#onboard-submit');
+    if (isShownNode(submit)) return { el: submit, kind: 'room' };
+  }
+  const group = tutorialProjectGroup();
+  if (group) {
+    const add = group.querySelector('.project-add') || group.querySelector('.project-empty-btn');
+    if (isShownNode(add)) return { el: add, kind: 'room' };
+  }
+  return null;
+}
+
+function tutorialSwarmTarget() {
+  const open = $('#swarm-open-btn');
+  if (isShownNode(open)) return { el: open, kind: 'swarm' };
+  const group = tutorialProjectGroup();
+  if (group) {
+    expandProject(group.dataset.project);
+    const swarm = group.querySelector('.project-swarm');
+    if (isShownNode(swarm)) return { el: swarm, kind: 'swarm' };
+  }
+  const createProject = $('#onboard-create-project-btn');
+  if (isShownNode(createProject)) return { el: createProject, kind: 'project' };
+  return null;
+}
+
+function tutorialTargetForStep(step) {
+  const projects = projectList();
+  if (step === 0) {
+    const onboardCreate = $('#onboard-create-project-btn');
+    if (!projects.length && isShownNode(onboardCreate)) return { el: onboardCreate, kind: 'project' };
+    const newProject = $('#new-project-btn');
+    if (isShownNode(newProject)) return { el: newProject, kind: 'project' };
+    if (isShownNode(onboardCreate)) return { el: onboardCreate, kind: 'project' };
+    return null;
+  }
+  if (step === 1) return tutorialRoomTarget();
+  if (step === 2) {
+    const connect = $('#rail-connect-btn');
+    if (isShownNode(connect)) return { el: connect, kind: 'connect' };
+    return tutorialRoomTarget();
+  }
+  return tutorialSwarmTarget();
+}
+
 function renderTutorial() {
-  const dialog = $('#tutorial-dialog');
-  if (!dialog) return;
+  const layer = $('#tour-layer');
+  if (!layer) return;
   const step = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, state.tutorialStep));
   state.tutorialStep = step;
   const info = TUTORIAL_STEPS[step];
   const copy = tutorialCopy(step);
   const set = (selector, value) => {
-    const node = $(selector, dialog);
+    const node = $(selector, layer);
     if (node) node.textContent = value;
   };
-  set('#tutorial-eyebrow', `Board tour · Step ${step + 1} of ${TUTORIAL_STEPS.length}`);
-  set('#tutorial-title', info.title);
-  set('#tutorial-summary', info.summary);
-  set('#tutorial-step-copy', info.copy);
-  set('#tutorial-step-status', copy.status);
-  set('#tutorial-action-btn', copy.actionLabel);
-  set('#tutorial-action-hint', copy.actionHint);
-  $$('.tutorial-progress-step', dialog).forEach((node, index) => {
-    const active = index === step;
-    node.classList.toggle('is-active', active);
+  set('#tour-eyebrow', `Board tour · Step ${step + 1} of ${TUTORIAL_STEPS.length}`);
+  set('#tour-title', info.title);
+  set('#tour-summary', info.summary);
+  set('#tour-copy', info.copy);
+  set('#tour-status', copy.status);
+  set('#tour-action-btn', copy.actionLabel);
+  set('#tour-action-hint', copy.actionHint);
+  $$('.tour-dot', layer).forEach((node, index) => {
+    node.classList.toggle('is-active', index === step);
     node.classList.toggle('is-done', index < step);
-    if (active) node.setAttribute('aria-current', 'step');
-    else node.removeAttribute('aria-current');
   });
-  const back = $('#tutorial-back', dialog);
+  const back = $('#tour-back', layer);
   if (back) back.disabled = step === 0;
-  const next = $('#tutorial-next', dialog);
+  const next = $('#tour-next', layer);
   if (next) next.textContent = step === TUTORIAL_STEPS.length - 1 ? 'Finish' : 'Next';
 }
 
@@ -4781,35 +4847,243 @@ function isVisibleFocusTarget(node) {
   return Boolean(node && document.contains(node) && node.getClientRects().length);
 }
 
+function setTutorialBox(node, styles) {
+  if (!node) return;
+  for (const key of Object.keys(styles)) {
+    if (node.style[key] !== styles[key]) node.style[key] = styles[key];
+  }
+}
+
+function placeTutorialTip(rect) {
+  const tip = $('#tour-tip');
+  const arrow = $('#tour-tip-arrow');
+  if (!tip) return;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const pad = 12;
+  const gap = 16;
+  const tw = tip.offsetWidth || 340;
+  const th = tip.offsetHeight || 240;
+  if (!rect) {
+    tip.dataset.side = 'none';
+    if (arrow) arrow.style.display = 'none';
+    setTutorialBox(tip, {
+      left: `${Math.max(pad, Math.round((vw - tw) / 2))}px`,
+      top: `${Math.max(pad, Math.round((vh - th) / 2))}px`,
+    });
+    return;
+  }
+  const tcx = rect.left + rect.width / 2;
+  const tcy = rect.top + rect.height / 2;
+  const space = {
+    top: rect.top - pad - gap,
+    bottom: vh - rect.bottom - pad - gap,
+    left: rect.left - pad - gap,
+    right: vw - rect.right - pad - gap,
+  };
+  const fits = {
+    top: space.top >= th,
+    bottom: space.bottom >= th,
+    left: space.left >= tw,
+    right: space.right >= tw,
+  };
+  const order =
+    tcx < vw * 0.38 ? ['right', 'bottom', 'top', 'left'] : ['bottom', 'top', 'right', 'left'];
+  let side = order.find((item) => fits[item]);
+  if (!side) {
+    side = ['bottom', 'top', 'right', 'left'].reduce(
+      (best, item) => (space[item] > space[best] ? item : best),
+      'bottom'
+    );
+  }
+  let left;
+  let top;
+  if (side === 'bottom') {
+    left = tcx - tw / 2;
+    top = rect.bottom + gap;
+  } else if (side === 'top') {
+    left = tcx - tw / 2;
+    top = rect.top - th - gap;
+  } else if (side === 'right') {
+    left = rect.right + gap;
+    top = tcy - th / 2;
+  } else {
+    left = rect.left - tw - gap;
+    top = tcy - th / 2;
+  }
+  left = Math.max(pad, Math.min(left, vw - tw - pad));
+  top = Math.max(pad, Math.min(top, vh - th - pad));
+  tip.dataset.side = side;
+  setTutorialBox(tip, { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` });
+  if (!arrow) return;
+  arrow.style.display = '';
+  arrow.style.left = '';
+  arrow.style.right = '';
+  arrow.style.top = '';
+  arrow.style.bottom = '';
+  if (side === 'bottom' || side === 'top') {
+    const ax = Math.max(24, Math.min(tw - 24, tcx - left));
+    arrow.style.left = `${Math.round(ax - 7)}px`;
+  } else {
+    const ay = Math.max(24, Math.min(th - 24, tcy - top));
+    arrow.style.top = `${Math.round(ay - 7)}px`;
+  }
+}
+
+function layoutTutorial(scrollIntoView = false) {
+  if (!state.tutorialOpen) return;
+  const layer = $('#tour-layer');
+  if (!layer || layer.hidden) return;
+  const info = tutorialTargetForStep(state.tutorialStep);
+  const target = info && info.el;
+  if (scrollIntoView && target) {
+    target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const raw = target && isShownNode(target) ? target.getBoundingClientRect() : null;
+  const rect = raw && raw.width > 0 && raw.height > 0 ? raw : null;
+  let hole = null;
+  if (rect) {
+    const left = Math.max(0, Math.min(vw, rect.left - 7));
+    const top = Math.max(0, Math.min(vh, rect.top - 7));
+    const right = Math.max(0, Math.min(vw, rect.right + 7));
+    const bottom = Math.max(0, Math.min(vh, rect.bottom + 7));
+    hole = {
+      left,
+      top,
+      right,
+      bottom,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    };
+  }
+  const topPanel = $('#tour-scrim-top');
+  const rightPanel = $('#tour-scrim-right');
+  const bottomPanel = $('#tour-scrim-bottom');
+  const leftPanel = $('#tour-scrim-left');
+  if (hole) {
+    const t = Math.floor(hole.top);
+    const b = Math.ceil(hole.bottom);
+    const l = Math.floor(hole.left);
+    const r = Math.ceil(hole.right);
+    setTutorialBox(topPanel, {
+      left: '0px',
+      top: '0px',
+      width: `${vw}px`,
+      height: `${Math.max(0, t)}px`,
+    });
+    setTutorialBox(bottomPanel, {
+      left: '0px',
+      top: `${b}px`,
+      width: `${vw}px`,
+      height: `${Math.max(0, vh - b)}px`,
+    });
+    setTutorialBox(leftPanel, {
+      left: '0px',
+      top: `${t}px`,
+      width: `${Math.max(0, l)}px`,
+      height: `${Math.max(0, b - t)}px`,
+    });
+    setTutorialBox(rightPanel, {
+      left: `${r}px`,
+      top: `${t}px`,
+      width: `${Math.max(0, vw - r)}px`,
+      height: `${Math.max(0, b - t)}px`,
+    });
+  } else {
+    setTutorialBox(topPanel, {
+      left: '0px',
+      top: '0px',
+      width: `${vw}px`,
+      height: `${vh}px`,
+    });
+    for (const panel of [rightPanel, bottomPanel, leftPanel]) {
+      setTutorialBox(panel, { left: '0px', top: '0px', width: '0px', height: '0px' });
+    }
+  }
+  const spot = $('#tour-spotlight');
+  if (spot) {
+    spot.hidden = !hole;
+    if (hole) {
+      setTutorialBox(spot, {
+        left: `${hole.left}px`,
+        top: `${hole.top}px`,
+        width: `${hole.width}px`,
+        height: `${hole.height}px`,
+      });
+    }
+  }
+  placeTutorialTip(rect);
+}
+
+function prepareTutorialTarget() {
+  const info = tutorialTargetForStep(state.tutorialStep);
+  const target = info && info.el;
+  if (window.innerWidth > 1020) return;
+  if (target && target.closest('#sidebar')) {
+    openSidebar();
+  } else if (target) {
+    closeSidebar({ restoreFocus: false });
+  }
+}
+
+function stopTutorialLoop() {
+  if (state.tutorialRaf) {
+    window.cancelAnimationFrame(state.tutorialRaf);
+    state.tutorialRaf = 0;
+  }
+}
+
+function startTutorialLoop() {
+  stopTutorialLoop();
+  const tick = () => {
+    state.tutorialRaf = 0;
+    if (!state.tutorialOpen) return;
+    layoutTutorial(false);
+    state.tutorialRaf = window.requestAnimationFrame(tick);
+  };
+  state.tutorialRaf = window.requestAnimationFrame(tick);
+}
+
 function openTutorialDialog(step = 0, options = {}) {
-  const dialog = $('#tutorial-dialog');
-  if (!dialog) return;
+  const layer = $('#tour-layer');
+  if (!layer) return;
   if (state.brandOpen) enterBoardFromBrand();
   closeSidebar({ restoreFocus: false });
   const preferred = tutorialFallbackOpener(
     options.opener || state.tutorialOpener || document.activeElement
   );
-  if (!dialog.open) {
+  if (!state.tutorialOpen) {
     state.tutorialOpener =
       preferred && preferred !== document.body && isVisibleFocusTarget(preferred) ? preferred : $('#main');
   }
   state.tutorialOpen = true;
   state.tutorialStep = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, Number(step) || 0));
+  layer.hidden = false;
   renderTutorial();
-  state.tutorialRestoreFocus = true;
-  if (!dialog.open) dialog.showModal();
+  prepareTutorialTarget();
+  layoutTutorial(true);
+  startTutorialLoop();
   window.setTimeout(() => {
-    const title = $('#tutorial-title');
+    const title = $('#tour-title');
     if (title) title.focus({ preventScroll: true });
   }, 0);
 }
 
 function closeTutorialDialog({ restoreFocus = true } = {}) {
   state.tutorialOpen = false;
-  const dialog = $('#tutorial-dialog');
-  if (dialog && dialog.open) {
-    state.tutorialRestoreFocus = restoreFocus;
-    dialog.close();
+  stopTutorialLoop();
+  const layer = $('#tour-layer');
+  if (layer) layer.hidden = true;
+  if (window.innerWidth <= 1020) closeSidebar({ restoreFocus: false });
+  if (!restoreFocus) return;
+  const opener = tutorialFallbackOpener(state.tutorialOpener);
+  state.tutorialOpener = null;
+  if (isVisibleFocusTarget(opener)) opener.focus({ preventScroll: true });
+  else {
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
   }
 }
 
@@ -4817,7 +5091,9 @@ function tutorialSetStep(step) {
   const next = Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, step));
   state.tutorialStep = next;
   renderTutorial();
-  const title = $('#tutorial-title');
+  prepareTutorialTarget();
+  layoutTutorial(true);
+  const title = $('#tour-title');
   if (title) title.focus({ preventScroll: true });
   announce(`${TUTORIAL_STEPS[next].title}. Step ${next + 1} of ${TUTORIAL_STEPS.length}.`);
 }
@@ -4829,7 +5105,7 @@ function takeTutorialFlow(kind) {
   return flow;
 }
 
-function beginTutorialFlow(kind) {
+function armTutorialFlow(kind) {
   const step = state.tutorialStep;
   const project = tutorialTargetProject();
   const flow = {
@@ -4840,6 +5116,11 @@ function beginTutorialFlow(kind) {
   };
   state.tutorialResume = flow;
   closeTutorialDialog({ restoreFocus: false });
+  return flow;
+}
+
+function beginTutorialFlow(kind) {
+  const flow = armTutorialFlow(kind);
   if (kind === 'project') {
     openProjectDialog();
   } else if (kind === 'room') {
@@ -4885,48 +5166,59 @@ function startBoardTutorial() {
 }
 
 function bindTutorialEvents() {
-  const dialog = $('#tutorial-dialog');
-  if (!dialog) return;
-  const closeBtn = $('#tutorial-close');
+  const layer = $('#tour-layer');
+  if (!layer) return;
+  const closeBtn = $('#tour-close');
   if (closeBtn) closeBtn.addEventListener('click', () => closeTutorialDialog());
-  const skip = $('#tutorial-skip');
+  const skip = $('#tour-skip');
   if (skip) skip.addEventListener('click', () => closeTutorialDialog());
-  const back = $('#tutorial-back');
+  const back = $('#tour-back');
   if (back) back.addEventListener('click', () => tutorialSetStep(state.tutorialStep - 1));
-  const next = $('#tutorial-next');
+  const next = $('#tour-next');
   if (next) {
     next.addEventListener('click', () => {
       if (state.tutorialStep >= TUTORIAL_STEPS.length - 1) closeTutorialDialog();
       else tutorialSetStep(state.tutorialStep + 1);
     });
   }
-  const action = $('#tutorial-action-btn');
+  const action = $('#tour-action-btn');
   if (action) action.addEventListener('click', runTutorialAction);
-  dialog.addEventListener('cancel', (event) => {
-    event.preventDefault();
-    closeTutorialDialog();
-  });
-  dialog.addEventListener('click', (event) => {
-    if (event.target === dialog) closeTutorialDialog();
-  });
-  dialog.addEventListener('close', () => {
-    state.tutorialOpen = false;
-    const restore = state.tutorialRestoreFocus !== false;
-    state.tutorialRestoreFocus = true;
-    if (!restore) return;
-    const opener = tutorialFallbackOpener(state.tutorialOpener);
-    state.tutorialOpener = null;
-    if (isVisibleFocusTarget(opener)) opener.focus({ preventScroll: true });
-    else {
-      const main = $('#main');
-      if (main) main.focus({ preventScroll: true });
-    }
-  });
-  dialog.addEventListener('keydown', (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
+  for (const scrim of $$('.tour-scrim', layer)) {
+    scrim.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  }
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!state.tutorialOpen) return;
+      const info = tutorialTargetForStep(state.tutorialStep);
+      const target = info && info.el;
+      if (!target || !info.kind) return;
+      if (!(event.target === target || target.contains(event.target))) return;
+      if (info.kind === 'swarm') closeTutorialDialog({ restoreFocus: false });
+      else armTutorialFlow(info.kind);
+    },
+    true
+  );
+  document.addEventListener(
+    'submit',
+    (event) => {
+      if (!state.tutorialOpen) return;
+      if (!event.target || event.target.id !== 'onboard-form') return;
+      armTutorialFlow('room');
+    },
+    true
+  );
+  document.addEventListener('keydown', (event) => {
+    if (!state.tutorialOpen) return;
     const target = event.target;
     if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-    if (event.key === 'ArrowRight') {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeTutorialDialog();
+    } else if (event.key === 'ArrowRight') {
       event.preventDefault();
       if (state.tutorialStep >= TUTORIAL_STEPS.length - 1) closeTutorialDialog();
       else tutorialSetStep(state.tutorialStep + 1);

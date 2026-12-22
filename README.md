@@ -366,8 +366,10 @@ Clicking the **agent-board** brand (sidebar top-left) opens the brand page at
 timeline, file claims, tasks and effects, a three-step getting-started strip,
 and **Get started** / **Open board** buttons. **Open board** returns to the board
 at the selected room; **Get started** opens the only entry point to the
-skippable, repeatable guided tour (create project → create room → connect an
-agent → swarm) that works on both a fresh and a populated board. Browser Back
+skippable, repeatable spotlight tour (create project → create room → connect an
+agent → swarm) that dims the page, outlines the real button to click at each
+step and points at it with an animated ghost cursor. It works on both a fresh
+and a populated board. Browser Back
 or any `#room=<id>` link also returns.
 A browser's first visit opens on the brand page. The favicon follows the theme
 color.
