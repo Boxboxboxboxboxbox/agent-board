@@ -41,7 +41,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1055,18 +1057,125 @@ def agent_first_prompt(
     return f"{text}\n\n{intro}" if text else intro
 
 
-def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
+GIT_CHAT_COMMANDS = ("push", "pull")
+
+_GIT_CONFLICT_HINTS = (
+    "conflict",
+    "automatic merge failed",
+    "fix conflicts",
+    "could not apply",
+    "resolve all conflicts manually",
+    "not concluded your merge",
+    "non-fast-forward",
+    "fetch first",
+    "diverging branches",
+    "divergent branches",
+    "need to specify how to reconcile",
+    "not possible to fast-forward",
+)
+
+_GIT_PULL_STRATEGY_HINTS = (
+    "need to specify how to reconcile",
+    "divergent branches",
+    "not possible to fast-forward",
+    "non-fast-forward",
+)
+
+
+def parse_git_chat_command(text: Any) -> str:
+    """Return 'push' or 'pull' for a master-chat git command, else ''.
+
+    LarpIDE style: the command is the whole message (`push`, `pull`); a
+    leading slash (`/push`, `/pull`) and case are accepted too.
+    """
+    raw = str(text or "").strip().lower()
+    if raw.startswith("/"):
+        raw = raw[1:].strip()
+    return raw if raw in GIT_CHAT_COMMANDS else ""
+
+
+def _clean_commit_message(text: Any) -> str:
+    """Strip fences/quotes/labels a model wraps around a commit message."""
+    body = str(text or "").strip()
+    if not body:
+        return ""
+    if body.startswith("```"):
+        lines = body.splitlines()
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        body = "\n".join(lines).strip()
+    if len(body) >= 2 and body[0] == body[-1] and body[0] in {"'", '"'}:
+        body = body[1:-1].strip()
+    for prefix in ("commit message:", "message:", "commit:"):
+        if body.lower().startswith(prefix):
+            body = body[len(prefix):].strip()
+            break
+    return body.strip()
+
+
+def _git_run(cwd: Path, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={**os.environ, "GIT_EDITOR": "true"},
+    )
+
+
+def _git_output(proc: subprocess.CompletedProcess[str]) -> str:
+    return (proc.stderr or proc.stdout or "").strip()
+
+
+def _looks_like_conflict(text: str) -> bool:
+    low = (text or "").lower()
+    return any(hint in low for hint in _GIT_CONFLICT_HINTS)
+
+
+def _is_git_repo(cwd: Path) -> bool:
+    proc = _git_run(cwd, "rev-parse", "--is-inside-work-tree")
+    return proc.returncode == 0 and (proc.stdout or "").strip() == "true"
+
+
+def _ahead_count(cwd: Path) -> int:
+    proc = _git_run(cwd, "rev-list", "--count", "@{upstream}..HEAD")
+    if proc.returncode != 0:
+        return 0
     try:
-        tools = json.loads(row.get("tools") or "[]")
-    except (TypeError, ValueError):
-        tools = []
+        return max(0, int((proc.stdout or "0").strip()))
+    except ValueError:
+        return 0
+
+
+def _project_cwd(proj: dict[str, Any]) -> Path:
+    raw = (proj.get("root_path") or "").strip()
+    cwd = Path(raw).expanduser() if raw else HERE
+    if not cwd.is_absolute():
+        cwd = HERE / cwd
+    try:
+        cwd = cwd.resolve()
+    except OSError as exc:
+        raise MasterServiceError(f"invalid project folder: {exc}") from None
+    if not cwd.exists():
+        raise MasterServiceError(f"project folder does not exist: {cwd}")
+    if not cwd.is_dir():
+        raise MasterServiceError(f"project folder is not a directory: {cwd}")
+    return cwd
+
+
+def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
+    # Tool calls are live-only: they stream while a turn runs and are never
+    # replayed from history after the turn ends.
     return {
         "id": row["id"],
         "at": row["at"],
         "role": row["role"],
         "source": row.get("source"),
         "text": row["text"],
-        "tools": tools if isinstance(tools, list) else [],
+        "tools": [],
         "tokens": row.get("tokens"),
     }
 
@@ -1345,6 +1454,8 @@ class MasterService:
         self._budget_blocked = False
         # Turns currently running: handle -> {run, cancel_requested, done, ...}
         self._active: dict[str, dict[str, Any]] = {}
+        # Handles running a master-chat git command right now.
+        self._git_active: set[str] = set()
 
         def recover(con):
             con.execute(
@@ -1938,6 +2049,224 @@ class MasterService:
         )
         return [_turn_view(row) for row in rows]
 
+    # -- master-chat git commands (LarpIDE `push` / `pull`) ---------------
+
+    def git_command(self, handle: Any, action: Any) -> dict[str, Any]:
+        """Run a LarpIDE-style `push` or `pull` in the agent's project folder.
+
+        `push`: git add . -> ask the owned agent for a commit message -> commit ->
+        push (sets the upstream on the first push). `pull`: git pull, retrying a
+        plain merge when git asks for a reconcile strategy. The output is recorded
+        as a source="git" user turn so it shows as a Git notice in the chat.
+        """
+        handle = self._norm(self.board._normalise_author, handle)
+        action = str(action or "").strip().lower().lstrip("/")
+        if action not in GIT_CHAT_COMMANDS:
+            raise MasterServiceError('git action must be "push" or "pull"')
+        with self._lock:
+            row = self._get_agent(handle)
+            if row["state"] == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            if handle in self._git_active:
+                raise MasterServiceError(f"@{handle} is already running a git command", 409)
+            self._git_active.add(handle)
+        try:
+            proj = self._project_and_room(row["project"], row["room"])
+            cwd = _project_cwd(proj)
+            if action == "push":
+                ok, lines = self._git_push(handle, row, cwd)
+            else:
+                ok, lines = self._git_pull(cwd)
+            text = f"$ git {action}\n" + "\n".join(line for line in lines if line).strip()
+            now = self.board._now_iso()
+
+            def record(con):
+                self._record_turn(con, handle, "user", text, source="git", at=now)
+
+            self.board._write(record)
+            return {
+                "handle": handle,
+                "action": action,
+                "ok": ok,
+                "text": text,
+                "agent": self.agent_view(self._get_agent(handle)),
+            }
+        finally:
+            with self._lock:
+                self._git_active.discard(handle)
+
+    def _git_push(self, handle: str, row: dict[str, Any], cwd: Path) -> tuple[bool, list[str]]:
+        if shutil.which("git") is None:
+            return False, ["git not found on PATH"]
+        if not _is_git_repo(cwd):
+            return False, [f"not a git repo: {cwd}"]
+        added = _git_run(cwd, "add", ".")
+        if added.returncode != 0:
+            return False, [_git_output(added) or "git add failed"]
+        staged = _git_run(cwd, "diff", "--cached", "--stat")
+        if staged.returncode != 0:
+            return False, [_git_output(staged) or "git diff --cached failed"]
+        status = _git_run(cwd, "status", "--short")
+        if not (staged.stdout or "").strip():
+            lines = ["nothing to commit"]
+            ahead = _ahead_count(cwd)
+            if ahead:
+                count = f"{ahead} commit" + ("s" if ahead != 1 else "")
+                lines.append(f"{count} not pushed yet")
+                ok, push_lines = self._git_push_upstream(cwd)
+                return ok, lines + push_lines
+            if (status.stdout or "").strip():
+                lines.extend((status.stdout or "").strip().splitlines()[:20])
+            return True, lines
+        diff = _git_run(cwd, "diff", "--cached")
+        diff_text = (diff.stdout or "")[:12000]
+        if len(diff.stdout or "") > 12000:
+            diff_text += "\n[diff truncated]"
+        summary = (
+            "git status --short:\n"
+            f"{(status.stdout or '').strip() or '(empty)'}\n\n"
+            "git diff --cached:\n"
+            f"{diff_text or '(empty)'}"
+        )
+        message = self._git_commit_message(handle, row, cwd, summary)
+        if not message:
+            return False, ["could not get a commit message from the agent"]
+        subject = message.splitlines()[0].strip()
+        committed = _git_run(cwd, "commit", "-m", message)
+        if committed.returncode != 0:
+            return False, [_git_output(committed) or "git commit failed"]
+        lines = [f"commit: {subject}"]
+        ok, push_lines = self._git_push_upstream(cwd)
+        return ok, lines + push_lines
+
+    def _git_push_upstream(self, cwd: Path) -> tuple[bool, list[str]]:
+        pushed = _git_run(cwd, "push")
+        err = _git_output(pushed)
+        if pushed.returncode != 0:
+            low = err.lower()
+            if "has no upstream" in low or "set the remote as upstream" in low:
+                pushed = _git_run(cwd, "push", "-u", "origin", "HEAD")
+                err = _git_output(pushed)
+        if pushed.returncode != 0:
+            lines = (err or "git push failed").splitlines()[:40]
+            if _looks_like_conflict(err):
+                lines.append("push rejected — type pull in the chat, then push again")
+            return False, lines
+        lines = err.splitlines()[-3:] if err else []
+        lines.append("pushed")
+        return True, lines
+
+    def _git_pull(self, cwd: Path) -> tuple[bool, list[str]]:
+        if shutil.which("git") is None:
+            return False, ["git not found on PATH"]
+        if not _is_git_repo(cwd):
+            return False, [f"not a git repo: {cwd}"]
+        pulled = _git_run(cwd, "pull")
+        if pulled.returncode == 0:
+            out = _git_output(pulled)
+            lines = out.splitlines()[:40] if out else []
+            lines.append("pulled")
+            return True, lines
+        err = _git_output(pulled)
+        low = err.lower()
+        if any(hint in low for hint in _GIT_PULL_STRATEGY_HINTS):
+            merged = _git_run(cwd, "pull", "--no-rebase", "--no-edit")
+            if merged.returncode == 0:
+                out = _git_output(merged)
+                lines = out.splitlines()[:40] if out else []
+                lines.append("pulled (merged)")
+                return True, lines
+            err = _git_output(merged) or err
+        lines = (err or "git pull failed").splitlines()[:40]
+        if _looks_like_conflict(err):
+            lines.append("merge conflict — resolve it in the project folder, then type push")
+        return False, lines
+
+    def _git_commit_message(
+        self, handle: str, row: dict[str, Any], cwd: Path, summary: str
+    ) -> str:
+        """Ask the owned agent for a commit message without a visible chat turn."""
+        with self._lock:
+            current = self._get_agent(handle)
+            active = self._active.get(handle)
+            if (
+                (active is not None and not active["done"].is_set())
+                or current.get("state") == "running"
+                or handle in self._waking
+            ):
+                raise MasterServiceError(
+                    f"@{handle} is busy — wait for its turn to end, then push again", 409
+                )
+            providers_map = load_providers(self.providers_file)
+            settings, provider_creds = _provider_backend_settings(current["provider"], providers_map)
+            settings.update(owned_agent_settings(self.board, handle, current["room"]))
+            backend = self._backends.get(handle)
+            if backend is None:
+                backend = self._make_backend(current["provider"], settings)
+                try:
+                    problem = _invoke_backend(backend.validate, credentials=provider_creds)
+                    if problem:
+                        raise MasterServiceError(
+                            f"provider {current['provider']} is not ready: {problem}"
+                        )
+                    backend.connect(str(cwd))
+                except BaseException as exc:
+                    try:
+                        backend.close()
+                    except Exception:
+                        pass
+                    if isinstance(exc, Exception) and not isinstance(exc, MasterServiceError):
+                        raise MasterServiceError(
+                            f"provider {current['provider']} could not start: {exc}"
+                        ) from None
+                    raise
+                self._backends[handle] = backend
+            provider_chat = current.get("provider_chat") or ""
+            if not provider_chat:
+                raise MasterServiceError(
+                    f"owned agent {handle} has no provider chat; spawn it again"
+                )
+        ask = (
+            "Write a git commit message for the staged changes below.\n"
+            "Reply with ONLY the commit message — no markdown fences, no commentary, "
+            "no tool calls. Prefer a short subject line (≤72 chars); optional body "
+            "after a blank line if needed.\n\n"
+            f"{summary}"
+        )
+        try:
+            agent = _invoke_backend(
+                backend.resume,
+                str(cwd),
+                provider_chat,
+                model=current["model"],
+                mcp_servers=agent_mcp_servers(self.board, handle, current["room"]),
+                credentials=provider_creds,
+            )
+            run = agent.send(ask, model=current["model"])
+            result = self._consume_run(run)
+        except MasterServiceError:
+            raise
+        except Exception as exc:
+            raise MasterServiceError(
+                f"could not get a commit message from @{handle}: {exc}"
+            ) from None
+        tokens = result.get("tokens")
+        if tokens:
+            now = self.board._now_iso()
+
+            def bill(con):
+                con.execute(
+                    "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (now, handle, current["project"], current["provider"], current["model"], int(tokens)),
+                )
+
+            self.board._write(bill)
+        if str(result.get("status") or "").lower() in {"error", "failed", "cancelled"}:
+            detail = result.get("error") or result.get("status")
+            raise MasterServiceError(f"could not get a commit message from @{handle}: {detail}")
+        return _clean_commit_message(result.get("reply") or "")
+
     def _record_turn(
         self,
         con,
@@ -1946,20 +2275,19 @@ class MasterService:
         text: str,
         *,
         source: str | None = None,
-        tools: list[str] | None = None,
         tokens: int | None = None,
         at: str | None = None,
     ) -> None:
+        # Tool calls stay live-only and are not stored with the turn.
         con.execute(
             "INSERT INTO owned_turns (handle, at, role, source, text, tools, tokens) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, NULL, ?)",
             (
                 handle,
                 at or self.board._now_iso(),
                 role,
                 source,
                 text,
-                json.dumps(tools) if tools else None,
                 tokens,
             ),
         )
@@ -2227,7 +2555,7 @@ class MasterService:
                     (handle, handle),
                 )
                 self._record_turn(
-                    con, handle, "assistant", reply, tools=result.get("tools"), tokens=tokens, at=now
+                    con, handle, "assistant", reply, tokens=tokens, at=now
                 )
 
             with self._lock:

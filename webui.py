@@ -864,6 +864,24 @@ class BoardHandler(BaseHTTPRequestHandler):
                         text = body.get("prompt")
                     if text is None:
                         text = body.get("body")
+                    # LarpIDE-style git commands typed in the master chat.
+                    git_action = (
+                        master.parse_git_chat_command(text) if not body.get("attachments") else ""
+                    )
+                    if git_action:
+                        git_result = service.git_command(handle, git_action)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "started": False,
+                                "action": git_action,
+                                "git_ok": git_result["ok"],
+                                "reply": git_result["text"],
+                                "agent": git_result["agent"],
+                            },
+                        )
+                        return
                     text = self._with_attachments(text, body.get("attachments"))
                     if body.get("wait") is False:
                         agent = service.prompt_async(handle, text)

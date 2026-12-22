@@ -227,7 +227,9 @@ INSTRUCTIONS = (
     "never post another answer; record settled questions as kind=decision. "
     "Work items are kind=task: claim an open task with board_claim_task before "
     "working on it (one owner per task), release it with board_release_task if you "
-    "stop, and answer it with kind=answer reply_to=<its seq> when done; board_tasks "
+    "stop, and answer it with kind=answer reply_to=<its seq> when done; claim only "
+    "one open task at a time and leave the other open tasks for other agents; never "
+    "claim every open task; board_tasks "
     "lists open tasks and who owns them. board_search "
     "finds earlier findings; board_read pages a room by seq; board_wait blocks for "
     "new posts. Status is online, busy or offline: post kind=status body=\"busy\" when "
@@ -257,7 +259,9 @@ OWNED_INSTRUCTIONS = (
     "answer; record settled questions as kind=decision. Claim an open "
     "kind=task with board_claim_task before working on it, release it with "
     "board_release_task if you stop, and answer it with kind=answer reply_to=<its seq> "
-    "when done. board_search finds earlier findings; board_read pages a room by seq. "
+    "when done. Claim only one open task at a time and leave the other open tasks for "
+    "other agents; never claim every open task. board_search finds earlier findings; "
+    "board_read pages a room by seq. "
     "When the work in your inbox is handled, end your turn. Keep bodies short: post a "
     "path or a link, not the artifact."
 )
@@ -1377,6 +1381,12 @@ def board_join(args: dict) -> str:
             "SELECT id, created_at, purpose, project FROM rooms WHERE id = ?", (room,)
         ).fetchone()
         member = _touch_member(con, room, author, session, takeover)
+        # Joining is a fresh session start: a retire request left over from a
+        # busy or crashed previous session is obsolete.
+        con.execute(
+            "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
+            (room, author),
+        )
         room_project = info["project"]
         return {
             "created": created,
@@ -1436,8 +1446,10 @@ def board_post(args: dict) -> str:
 
     def work(con: sqlite3.Connection) -> dict:
         member = _touch_member(con, room, author, session, takeover)
-        if kind == "status" and " ".join(body.split()).lower() in ("online", "offline"):
-            # Online or offline clears a pending retire request; a busy post keeps it.
+        if kind == "status":
+            # Any status post clears a pending retire request: an idle.py
+            # listener clears it by posting offline, and a woken agent clears
+            # it by posting busy or online again.
             con.execute(
                 "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
                 (room, author),
@@ -1835,7 +1847,13 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 label = " ".join((status_text or "").split()).lower()
                 fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
                 fresh_online = entry["session_live"] if session else fresh_seen
-                if label == "busy":
+                if entry.get("retire_requested_at"):
+                    # A retire request stops the agent at once: count it offline
+                    # even when it was busy (its turn may never end) or its
+                    # client/idle.py has not answered yet.
+                    entry["online"] = False
+                    entry["busy"] = False
+                elif label == "busy":
                     entry["online"] = fresh_online
                     entry["busy"] = entry["online"]
                 elif label == "online":
@@ -2920,28 +2938,47 @@ def board_retire_agent(args: dict) -> tuple[str, dict]:
         if exists is None:
             raise BoardError(f"room {room} does not exist")
         member = con.execute(
-            "SELECT 1 FROM members WHERE room = ? AND author = ?", (room, agent)
+            "SELECT idle_token, idle_seen_at FROM members WHERE room = ? AND author = ?",
+            (room, agent),
         ).fetchone()
         if member is None:
             raise BoardError(f"{agent} is not an agent in {room}")
         _touch_member(con, room, author, session)
         stamp = _now_iso()
+        # Only a live client/idle.py listener will answer a retire request.
+        # A busy or crashed agent has none, so retire it at once: mark it
+        # offline with a status post instead of leaving a flag that never clears.
+        if _idle_live(member["idle_token"], member["idle_seen_at"]):
+            con.execute(
+                "UPDATE members SET retire_requested_at = ? WHERE room = ? AND author = ?",
+                (stamp, room, agent),
+            )
+            return {"room": room, "agent": agent, "retire_requested_at": stamp, "marked_offline": False}
         con.execute(
-            "UPDATE members SET retire_requested_at = ? WHERE room = ? AND author = ?",
-            (stamp, room, agent),
+            "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
+            (room, agent),
         )
-        return {"room": room, "agent": agent, "retire_requested_at": stamp}
+        con.execute(
+            "INSERT INTO messages (room, author, kind, body, created_at) "
+            "VALUES (?, ?, 'status', 'offline', ?)",
+            (room, agent, stamp),
+        )
+        return {"room": room, "agent": agent, "retire_requested_at": stamp, "marked_offline": True}
 
     saved = _write(work)
-    text = (
-        f"retire requested for {agent} in {room}; its client/idle.py posts offline within a second"
-    )
+    if saved["marked_offline"]:
+        text = f"retired {agent} in {room}: no live idle listener, marked offline at once"
+    else:
+        text = (
+            f"retire requested for {agent} in {room}; its client/idle.py posts offline within a second"
+        )
     return text, {
         "room": room,
         "agent": agent,
         "author": author,
         "retire_requested": True,
         "retire_requested_at": saved["retire_requested_at"],
+        "marked_offline": saved["marked_offline"],
     }
 
 

@@ -513,7 +513,12 @@ them lives only in the standalone Web UI process (`./run.sh` or
   owned agents with state, provider, model and tokens this hour; spawn,
   prompt, retire and **History** (every prompt and reply, with tools called).
   The **master chat** is docked on the right: configure the project's master
-  agent (one per project, an owned agent) and talk to it on demand. By default
+  agent (one per project, an owned agent) and talk to it on demand. Type
+  `push` or `pull` (also `/push`, `/pull`) in the master chat to run git in the
+  project folder, LarpIDE style: `push` stages all changes, asks the master
+  agent for a commit message, commits and pushes (sets upstream on first
+  push); `pull` runs `git pull` and retries as a plain merge when git asks for
+  a reconcile strategy. Output appears in the chat as a Git notice. By default
   the master must not do implementation work itself: it answers questions and
   coordinates the project by delegating work to agents; it only edits files,
   runs commands or builds features when the human explicitly tells it to.
@@ -531,7 +536,8 @@ them lives only in the standalone Web UI process (`./run.sh` or
 
 Endpoints: `GET /api/owned`, `POST /api/owned` (`role: "master"` for the
 master agent), `POST /api/owned/<handle>/prompt` (`wait: false` returns at
-once), `GET /api/owned/<handle>/history` (its `live.pending_question` and each
+once; text `push` or `pull` without attachments runs the git command and
+returns `started: false`), `GET /api/owned/<handle>/history` (its `live.pending_question` and each
 `GET /api/owned` item's `pending_question` expose an active question form),
 `POST /api/owned/<handle>/question` (`{"form_id": "...", "answers":
 {"<field key>": value}}`), `POST /api/owned/<handle>/retire`,

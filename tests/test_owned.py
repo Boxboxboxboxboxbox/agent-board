@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1272,6 +1273,59 @@ class MasterChatHistoryTest(MasterServiceTestCase):
         self.assertEqual((tools[2]["kind"], tools[2]["label"]), ("command", "$ ls"))
         self.assertEqual((tools[3]["kind"], tools[3]["label"]), ("edit", "edit a.py"))
 
+    def test_history_drops_tool_calls_after_turn(self):
+        self.enable_fake()
+        live_seen = {}
+
+        class ToolsAgent:
+            agent_id = "fake-chat"
+
+            def send(self, prompt, *, model=None, on_delta=None):
+                return ToolsRun()
+
+        class ToolsRun:
+            id = "run-tools"
+            status = "finished"
+            total_tokens = 0
+
+            def messages(self):
+                yield StreamMessage(
+                    type="tool_call", name="Shell", call_id="c1", status="running", args={"command": "ls"}
+                )
+                live_seen["tools"] = service.live_tools(agent["handle"])
+                yield StreamMessage(
+                    type="tool_call",
+                    name="Shell",
+                    call_id="c1",
+                    status="completed",
+                    args={"command": "ls"},
+                    result={"content": "a\n"},
+                )
+                yield StreamMessage(type="assistant", text="done")
+                yield StreamMessage(type="status", status="finished")
+
+            def wait(self):
+                return RunResult(status="finished", usage=None)
+
+            def cancel(self):
+                return None
+
+            def text(self):
+                return "done"
+
+        class ToolsBackend(FakeBackend):
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None):
+                return ToolsAgent()
+
+        service = self.make_service(backend_factory=lambda provider, settings: ToolsBackend())
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        service.prompt(agent["handle"], "hello")
+        self.assertEqual([t["name"] for t in live_seen["tools"]], ["Shell"])
+        self.assertEqual(service.live_tools(agent["handle"]), [])
+        assistant = [t for t in service.history(agent["handle"]) if t["role"] == "assistant"]
+        self.assertEqual(assistant[-1]["text"], "done")
+        self.assertEqual(assistant[-1]["tools"], [])
+
     def test_consume_run_streams_live_thinking_and_shell_output(self):
         self.enable_fake()
         service = self.make_service()
@@ -1355,6 +1409,110 @@ class MasterChatHistoryTest(MasterServiceTestCase):
             self.assertEqual(status, 409, data)
             status, data = self.http_request(base, "GET", "/api/owned/nobody/history")
             self.assertEqual(status, 404, data)
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is required")
+class MasterGitChatTest(MasterServiceTestCase):
+    def _git(self, cwd, *args):
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_EDITOR": "true"},
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        return proc
+
+    def _setup_repo(self):
+        repo = self.home / "work"
+        repo.mkdir()
+        remote = self.home / "remote.git"
+        self._git(self.home, "init", "--bare", str(remote))
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "initial")
+        self._git(repo, "remote", "add", "origin", str(remote))
+        self._git(repo, "push", "-u", "origin", "main")
+        board.create_project({"id": "repo", "name": "Repo", "root_path": str(repo)})
+        board.board_join({"room": "repo-room", "author": "human", "project": "repo"})
+        return repo, remote
+
+    def test_parse_git_chat_command(self):
+        cases = {
+            "push": "push",
+            "  PULL ": "pull",
+            "/push": "push",
+            "/Pull": "pull",
+            "push it": "",
+            "": "",
+            "push\npull": "",
+        }
+        for text, want in cases.items():
+            self.assertEqual(ms.parse_git_chat_command(text), want, text)
+
+    def test_push_asks_agent_for_commit_message_commits_and_pushes(self):
+        self.write_providers('[providers.fake]\nreplies = ["Add greeting file"]\n')
+        self.enable_fake()
+        service = self.make_service()
+        repo, remote = self._setup_repo()
+        master = service.spawn("repo", "repo-room", "fake", "fake-model", role="master")
+        handle = master["handle"]
+        (repo / "greeting.txt").write_text("hi\n", encoding="utf-8")
+        result = service.git_command(handle, "push")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("commit: Add greeting file", result["text"])
+        self.assertIn("pushed", result["text"])
+        subject = self._git(repo, "log", "-1", "--pretty=%s").stdout.strip()
+        self.assertEqual(subject, "Add greeting file")
+        local = self._git(repo, "rev-parse", "HEAD").stdout.strip()
+        remote_head = self._git(self.home, "--git-dir", str(remote), "rev-parse", "main").stdout.strip()
+        self.assertEqual(local, remote_head)
+        history = service.history(handle)
+        self.assertEqual(history[-1]["source"], "git")
+        self.assertTrue(history[-1]["text"].startswith("$ git push"))
+        again = service.git_command(handle, "push")
+        self.assertTrue(again["ok"], again)
+        self.assertIn("nothing to commit", again["text"])
+
+    def test_pull_fetches_remote_commit(self):
+        self.write_providers('[providers.fake]\nreplies = ["unused"]\n')
+        self.enable_fake()
+        service = self.make_service()
+        repo, remote = self._setup_repo()
+        master = service.spawn("repo", "repo-room", "fake", "fake-model", role="master")
+        other = self.home / "other"
+        self._git(self.home, "clone", "-b", "main", str(remote), str(other))
+        self._git(other, "config", "user.email", "test@example.com")
+        self._git(other, "config", "user.name", "Test")
+        (other / "from-remote.txt").write_text("remote\n", encoding="utf-8")
+        self._git(other, "add", ".")
+        self._git(other, "commit", "-m", "remote change")
+        self._git(other, "push", "origin", "main")
+        result = service.git_command(master["handle"], "pull")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("pulled", result["text"])
+        self.assertTrue((repo / "from-remote.txt").is_file())
+
+    def test_prompt_endpoint_runs_git_command(self):
+        self.write_providers('[providers.fake]\nreplies = ["unused"]\n')
+        self.enable_fake()
+        service = ms.MasterService(board)
+        master = service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        handle = master["handle"]
+        with self.running_server(service=service) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{handle}/prompt", {"text": "pull", "wait": False}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["started"])
+            self.assertEqual(data["action"], "pull")
+            turns = service.history(handle)
+            self.assertEqual(turns[-1]["source"], "git")
+            self.assertIn("$ git pull", turns[-1]["text"])
 
 
 class WebApiTest(MasterServiceTestCase):

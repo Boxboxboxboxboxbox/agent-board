@@ -2139,13 +2139,13 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
             return;
           }
           const rect = event.currentTarget.getBoundingClientRect();
-          openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect });
+          openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect, toggleOpener: true });
         },
         onkeydown: (event) => {
           if (event.key === 'ArrowDown') {
             event.preventDefault();
             const rect = event.currentTarget.getBoundingClientRect();
-            openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect });
+            openMessageMenu(msg, rect.right, rect.bottom + 4, event.currentTarget, { alignRight: true, anchor: rect, toggleOpener: true });
           }
         },
       },
@@ -2336,7 +2336,7 @@ function renderAgents(room) {
     const ownedInfo = owned ? ownedView(owned) : null;
     const online = ownedInfo ? ownedInfo.online : agentOnline(agent);
     const busy = ownedInfo ? ownedInfo.busy : agentBusy(agent);
-    const retiring = Boolean(agent.retire_requested) && !owned;
+    const retiring = Boolean(agent.retire_requested) && !owned && (online || busy);
     const presence = ownedInfo
       ? { cls: ownedInfo.cls, label: ownedInfo.label }
       : {
@@ -2588,11 +2588,17 @@ async function retireAgent(author, roomId, button) {
   state.retiringAgent = true;
   setButtonBusy(button, true, 'Retiring…');
   try {
-    await api(`/api/rooms/${encodeURIComponent(room)}/agents/${encodeURIComponent(author)}/retire`, {
+    const result = await api(`/api/rooms/${encodeURIComponent(room)}/agents/${encodeURIComponent(author)}/retire`, {
       method: 'POST',
       body: { author: HUMAN, session: HUMAN_SESSION },
     });
-    showToast(`Asked @${author} to stop idling`, 'success');
+    const data = result && result.data ? result.data : result;
+    showToast(
+      data && data.marked_offline
+        ? `Retired @${author} — marked offline`
+        : `Asked @${author} to stop idling`,
+      'success'
+    );
     state.agentsSig = '';
     await refreshState({ silent: true });
   } catch (err) {
@@ -4385,7 +4391,7 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     `1. Start every turn with board_inbox(room="${room}", author="${author}"). Read new messages, open asks, open tasks, and file claims.`,
     `2. Before editing shared files, call board_claim(room="${room}", author="${author}", paths=[...], reason="..."). Call board_release when done.`,
     `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|task|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
-    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Address one agent with to="<author>".',
+    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. Address one agent with to="<author>".',
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
     '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
@@ -4441,7 +4447,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
     '- Post short findings, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
-    '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>.',
+    '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
     '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
     '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
@@ -4501,7 +4507,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -5248,7 +5254,7 @@ function buildComeBackOnlinePrompt(room) {
     '- Claim shared files with board_claim / claim before editing them, and release them with board_release / release when done.',
     '- Post short findings, decisions, and artifacts with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
-    '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done.',
+    '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
     "- Run the idle script without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout.",
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
@@ -5487,7 +5493,7 @@ function closeMessageMenu({ restoreFocus = false } = {}) {
   }
 }
 
-function openMessageMenu(msg, x, y, opener = null, { alignRight = false, anchor = null } = {}) {
+function openMessageMenu(msg, x, y, opener = null, { alignRight = false, anchor = null, toggleOpener = false } = {}) {
   if (!msg) return;
   closeMessageMenu();
   closeRoomMenu();
@@ -5495,7 +5501,7 @@ function openMessageMenu(msg, x, y, opener = null, { alignRight = false, anchor 
   const menu = $('#message-menu');
   if (!menu) return;
   const isHuman = msg.author === HUMAN;
-  state.messageMenu = { msg, opener: opener || null };
+  state.messageMenu = { msg, opener: opener || null, toggleOpener: toggleOpener ? opener || null : null };
   if (opener && opener.setAttribute) opener.setAttribute('aria-expanded', 'true');
   $('#message-menu-title').textContent = `Message #${msg.seq} · ${isHuman ? 'you' : msg.author}`;
   $('#message-menu-pin-label').textContent = msg.pinned ? 'Unpin' : 'Pin';
@@ -6608,7 +6614,7 @@ function renderSwarmAgents(agents, running, projectId) {
 
 // --------------------------------------------------------------------------- owned agents: chat and history
 
-const TURN_SOURCE_LABELS = { human: 'You', wake: 'Board wake-up', brief: 'Brief', intro: 'Board intro' };
+const TURN_SOURCE_LABELS = { human: 'You', wake: 'Board wake-up', brief: 'Brief', intro: 'Board intro', git: 'Git' };
 const CHAT_POLL_MS = 1500;
 
 function projectMaster(projectId) {
@@ -6670,7 +6676,6 @@ function chatTurnNode(turn, handle) {
   const who = role === 'user'
     ? (TURN_SOURCE_LABELS[turn.source] || 'Prompt')
     : role === 'error' ? 'Provider error' : `@${handle}`;
-  const events = toolEvents(turn.tools);
   return el(
     'article',
     { class: `chat-turn ${cls}`, dataset: { turn: String(turn.id) } },
@@ -6681,10 +6686,7 @@ function chatTurnNode(turn, handle) {
       el('time', { class: 'chat-turn-time', datetime: turn.at, title: fullTime(turn.at) }, relativeTime(turn.at)),
       turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
     ),
-    el('p', { class: 'chat-turn-body' }, turn.text || (role === 'assistant' ? '(no text reply)' : '')),
-    events.length
-      ? el('details', { class: 'chat-turn-tools' }, el('summary', {}, toolSummary(events)), toolListNode(events))
-      : null
+    el('p', { class: 'chat-turn-body' }, turn.text || (role === 'assistant' ? '(no text reply)' : ''))
   );
 }
 
@@ -6699,7 +6701,11 @@ function livePaneNode(kind, title, command, text) {
   const header = el(
     'div',
     { class: 'chat-live-header' },
-    el('span', { class: 'barber-pole chat-pane-barber', 'aria-hidden': 'true' }),
+    el(
+      'span',
+      { class: 'chat-pane-progress', role: 'progressbar', 'aria-label': `${title}…`, 'aria-busy': 'true' },
+      el('span', { class: 'chat-pane-progress-bar', 'aria-hidden': 'true' })
+    ),
     el(
       'div',
       { class: 'chat-live-head-row' },
@@ -7055,7 +7061,6 @@ function chatTurnSig(turn, handle) {
     turn.text || '',
     turn.at || '',
     turn.tokens || null,
-    toolEvents(turn.tools),
   ]);
 }
 
@@ -7317,6 +7322,14 @@ function stopMasterPoll() {
   state.masterPollTimer = null;
 }
 
+// LarpIDE style chat commands: a message that is only `push` or `pull`
+// (or /push, /pull) runs git in the project folder instead of the agent.
+function masterGitCommand(text, hasAttachments) {
+  if (hasAttachments) return '';
+  const raw = String(text || '').trim().toLowerCase().replace(/^\//, '').trim();
+  return raw === 'push' || raw === 'pull' ? raw : '';
+}
+
 async function handleMasterSend(event) {
   if (event) event.preventDefault();
   const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
@@ -7341,8 +7354,9 @@ async function handleMasterSend(event) {
   }
   const button = $('#master-send');
   const store = chatStore(master.handle);
+  const gitAction = masterGitCommand(text, attachments.length > 0);
   state.masterSending = true;
-  setButtonBusy(button, true, 'Sending…');
+  setButtonBusy(button, true, gitAction === 'push' ? 'Pushing…' : gitAction === 'pull' ? 'Pulling…' : 'Sending…');
   try {
     const result = await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/prompt`, {
       method: 'POST',
@@ -7351,11 +7365,18 @@ async function handleMasterSend(event) {
     if (input) input.value = '';
     if (extras) extras.reset();
     if (result && result.agent) store.agent = result.agent;
-    store.pending = true;
-    store.pendingAfter = store.lastId;
-    renderMasterLog({ forceScroll: true });
-    syncMasterStop(master);
-    pollMaster();
+    if (result && result.started === false) {
+      store.pending = false;
+      await pollMaster();
+      renderMasterLog({ forceScroll: true });
+      syncMasterStop(master);
+    } else {
+      store.pending = true;
+      store.pendingAfter = store.lastId;
+      renderMasterLog({ forceScroll: true });
+      syncMasterStop(master);
+      pollMaster();
+    }
   } catch (err) {
     if (errorEl) {
       errorEl.textContent = err.message || 'Could not send the message.';
@@ -9730,7 +9751,7 @@ function bindEvents() {
     if (!menu || menu.hidden) return;
     if (menu.contains(event.target)) return;
     const info = state.messageMenu;
-    if (info && info.opener && info.opener.contains && info.opener.contains(event.target)) return;
+    if (info && info.toggleOpener && info.toggleOpener.contains && info.toggleOpener.contains(event.target)) return;
     closeMessageMenu();
   });
   document.addEventListener('scroll', () => closeMessageMenu(), true);

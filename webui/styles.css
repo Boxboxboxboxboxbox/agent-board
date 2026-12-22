@@ -7315,22 +7315,6 @@ html[data-blur="off"] .brand-badge {
   color: var(--text-2);
 }
 
-.chat-turn-tools {
-  margin: 4px 0 0;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.chat-turn-tools > summary {
-  cursor: pointer;
-  width: fit-content;
-  user-select: none;
-}
-
-.chat-turn-tools > summary:hover {
-  color: var(--text-2);
-}
-
 .tool-list {
   display: flex;
   flex-direction: column;
@@ -7411,11 +7395,42 @@ html[data-blur="off"] .brand-badge {
   color: var(--text-2);
 }
 
-.chat-pane-barber.barber-pole {
+/* Thin indeterminate progress bar for live Thinking/Executing panes.
+   Styled after the LuaTools (Avalonia) progress bar: a dim rounded track
+   with a single accent pill that sweeps smoothly across it. */
+.chat-pane-progress {
+  position: relative;
+  display: block;
   width: 100%;
-  height: 4px;
-  border: 0;
+  height: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
   border-radius: 999px;
+}
+
+.chat-pane-progress-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 36%;
+  background: var(--accent);
+  border-radius: 999px;
+  animation: chat-pane-progress 1.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform;
+}
+
+@keyframes chat-pane-progress {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(278%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-pane-progress-bar {
+    animation: none;
+    left: 32%;
+    transform: none;
+  }
 }
 
 .chat-live-head-row {
@@ -7771,6 +7786,11 @@ html[data-blur="off"] .brand-badge {
 
 .master-error {
   margin: 0 12px 10px;
+}
+
+.master-git-hint {
+  margin: -2px 14px 10px;
+  font-size: 11px;
 }
 
 .history-modal .modal-card {
