@@ -630,25 +630,6 @@ a {
   border-radius: 999px;
 }
 
-.project-add {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  color: var(--muted);
-  background: transparent;
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.project-add:hover {
-  color: var(--text);
-  background: var(--surface-2);
-}
-
 .project-open,
 .project-edit,
 .project-delete {
@@ -786,33 +767,39 @@ a {
   border-left: 1px solid var(--border);
 }
 
-.project-empty {
-  padding: 2px 10px 6px 17px;
-  font-size: 11px;
-  color: var(--faint);
+.project-create {
+  padding: 0 0 0 13px;
 }
 
-.project-empty[hidden] {
+.project-create[hidden] {
   display: none;
 }
 
-.project-empty-btn {
-  display: inline-flex;
+.project-create-btn {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
-  font-size: 11px;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  border-radius: 7px;
+  text-align: left;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 10px;
   cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
 }
 
-.project-empty-btn:hover {
+.project-create-btn .icon {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.project-create-btn:hover {
   color: var(--text);
-  border-color: var(--border-strong);
+  background: var(--surface-2);
 }
 
 .room-unread {
@@ -4583,11 +4570,6 @@ body.is-middle-scrolling {
 
   .project-toggle {
     min-height: 40px;
-  }
-
-  .project-add {
-    width: 36px;
-    height: 36px;
   }
 
   .btn-small,

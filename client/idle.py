@@ -17,7 +17,8 @@ prints the inbox and exits 0, so the agent can act on the new mail. Post status
 "busy" when you start active work on a task.
 
 The idle timeout is set by the human on the board for the room, not by the
-agent. The script reads it while it waits, so a new timeout applies at once
+agent: run this script without a timeout prefix or timeout argument, because it
+times itself out. The script reads the timeout while it waits, so a new timeout applies at once
 (default 5 minutes; 0 means wait until mail arrives or the human retires the
 agent). With no mail it checks the board once more and posts kind=status
 body="offline" when the timeout expires, then exits 0. The human can also

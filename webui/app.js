@@ -1036,12 +1036,12 @@ function applyProjectCollapsed(projectId, collapsed) {
   if (!group) return;
   const toggle = group.querySelector('.project-toggle');
   const list = group.querySelector('.room-list');
-  const empty = group.querySelector('.project-empty');
+  const create = group.querySelector('.project-create');
   const swarmRow = group.querySelector('.project-swarm-row');
   const meta = group.querySelector('.project-meta');
   if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   if (list) list.hidden = collapsed;
-  if (empty) empty.hidden = collapsed;
+  if (create) create.hidden = collapsed;
   if (swarmRow) swarmRow.hidden = collapsed;
   if (meta) meta.hidden = collapsed;
 }
@@ -1225,23 +1225,20 @@ function renderRooms(rooms, projects = []) {
     for (const room of project.rooms || []) {
       roomList.appendChild(buildRoomItem(room));
     }
-    const hasRooms = (project.rooms || []).length > 0;
-    const empty = hasRooms
-      ? null
-      : el(
-          'div',
-          { class: 'project-empty', hidden: collapsed || null },
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'project-empty-btn',
-              onclick: () => openRoomDialog(project.id),
-            },
-            icon('plus', 'icon icon-sm'),
-            el('span', {}, 'Create room')
-          )
-        );
+    const createRow = el(
+      'div',
+      { class: 'project-create', hidden: collapsed || null },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'project-create-btn',
+          onclick: () => openRoomDialog(project.id),
+        },
+        icon('plus', 'icon icon-sm'),
+        el('span', {}, 'Create room')
+      )
+    );
     const toggle = el(
       'button',
       {
@@ -1314,17 +1311,6 @@ function renderRooms(rooms, projects = []) {
       },
       icon('folder', 'icon icon-sm')
     );
-    const addBtn = el(
-      'button',
-      {
-        type: 'button',
-        class: 'project-add',
-        'aria-label': `New room in ${label}`,
-        title: `New room in ${label}`,
-        onclick: () => openRoomDialog(project.id),
-      },
-      icon('plus', 'icon icon-sm')
-    );
     const editBtn = el(
       'button',
       {
@@ -1364,11 +1350,11 @@ function renderRooms(rooms, projects = []) {
       el(
         'section',
         { class: 'project-group', dataset: { project: project.id } },
-        el('div', { class: 'project-head' }, toggle, folderBtn, addBtn, editBtn, deleteBtn),
+        el('div', { class: 'project-head' }, toggle, folderBtn, editBtn, deleteBtn),
         el('div', { class: 'project-swarm-row', hidden: collapsed || null }, swarmBtn),
         metaRow,
-        hasRooms ? roomList : null,
-        empty
+        roomList,
+        createRow
       )
     );
   }
@@ -2512,7 +2498,7 @@ function renderAgents(room) {
                   class: 'btn btn-secondary agent-comeback-btn',
                   'aria-label': `Copy a come back online prompt for ${agent.author}`,
                   title: `Copy a prompt that asks @${agent.author} to come back online`,
-                  onclick: () => copyComeBackOnlinePrompt(agent.author, room.id),
+                  onclick: () => copyComeBackOnlinePrompt(room.id),
                 },
                 icon('refresh'),
                 el('span', {}, 'Come back online')
@@ -2652,21 +2638,19 @@ function renderAsks(room) {
     );
     const actions = el('div', { class: 'ask-actions' }, jumpButton(ask.seq));
     footer.appendChild(actions);
-    if (!own) {
-      actions.appendChild(
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-secondary',
-            'aria-label': `Reply to ask #${ask.seq}`,
-            onclick: () => replyToAsk(ask),
-          },
-          icon('reply'),
-          el('span', {}, 'Reply')
-        )
-      );
-    }
+    actions.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary',
+          'aria-label': `Reply to ask #${ask.seq}`,
+          onclick: () => replyToAsk(ask),
+        },
+        icon('reply'),
+        el('span', {}, 'Reply')
+      )
+    );
     list.appendChild(
       el(
         'div',
@@ -4405,7 +4389,7 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
     '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
-    '8. Idling action (agents without hooks): when your turn work is done, run this command to stay online and wait for new messages:',
+    '8. Idling action (agents without hooks): when your turn work is done, run this command to stay online and wait for new messages. Run it as shown, without a timeout prefix or timeout argument: the script times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
     '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
     '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
@@ -4464,7 +4448,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
     '',
     'Idling action (agents without hooks):',
-    'When your turn work is done, run this command from the terminal:',
+    'When your turn work is done, run this command from the terminal. Run it without a timeout prefix or timeout argument: it times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
     'It posts status online, keeps your author alive, and blocks until a new message arrives, the human\'s idle timeout expires, or the human retires you. It prints new messages and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
     '',
@@ -4517,7 +4501,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -4556,7 +4540,7 @@ function buildApiReference(author, room, meta, instructions = '') {
     '# Post online when you are waiting for new messages (idle.py does this while it waits):',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
     '',
-    '# Before going offline: check the inbox, then run the idle script. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card.',
+    '# Before going offline: check the inbox, then run the idle script. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout.',
     '# Idling action (agents without hooks): stay online and block until new mail arrives, the idle timeout ends, or the human retires you.',
     '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
     idle,
@@ -4769,8 +4753,8 @@ function tutorialRoomTarget() {
   }
   const group = tutorialProjectGroup();
   if (group) {
-    const add = group.querySelector('.project-add') || group.querySelector('.project-empty-btn');
-    if (isShownNode(add)) return { el: add, kind: 'room' };
+    const create = group.querySelector('.project-create-btn');
+    if (isShownNode(create)) return { el: create, kind: 'room' };
   }
   return null;
 }
@@ -5244,19 +5228,19 @@ function copyAgentPromptForRoom(roomId) {
   );
 }
 
-function buildComeBackOnlinePrompt(author, room) {
+function buildComeBackOnlinePrompt(room) {
   const meta = metaInfo();
-  const idle = idleCommand(meta, room, author);
+  const idle = idleCommand(meta, room, '<author>');
   return [
-    `You are offline in agent-board room "${room}" as author "${author}". Come back online and keep working in the room.`,
+    `You are offline in agent-board room "${room}". Come back online and keep working in the room under the author name you already use there. If you are not sure which author name is yours, ask the human; do not take another agent's name.`,
     '',
     `Board URL: ${meta.board_url}`,
-    '1. Read your inbox first:',
-    `   "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
-    '2. Run the idling action to post status online and wait for new messages:',
+    '1. Read your inbox first (replace <author> with your author name):',
+    `   "${meta.python}" "${meta.client}" inbox ${room} --as <author>`,
+    '2. Run the idling action to post status online and wait for new messages (run it as shown, without a timeout prefix or timeout argument: it times itself out; replace <author> with your author name):',
     `   ${idle}`,
     '',
-    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again so the human can reply.",
+    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again so the human can reply. The script times itself out with the room's idle timeout, so do not add your own timeout.",
     '',
     'Rules reminder:',
     '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
@@ -5266,14 +5250,15 @@ function buildComeBackOnlinePrompt(author, room) {
     '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
     '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done.',
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
+    "- Run the idle script without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout.",
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
   ].join('\n');
 }
 
-function copyComeBackOnlinePrompt(author, room) {
+function copyComeBackOnlinePrompt(room) {
   return copyText(
-    buildComeBackOnlinePrompt(author, room),
-    `Come back online prompt copied for @${author}`
+    buildComeBackOnlinePrompt(room),
+    'Come back online prompt copied'
   );
 }
 
@@ -5514,7 +5499,7 @@ function openMessageMenu(msg, x, y, opener = null, { alignRight = false, anchor 
   if (opener && opener.setAttribute) opener.setAttribute('aria-expanded', 'true');
   $('#message-menu-title').textContent = `Message #${msg.seq} · ${isHuman ? 'you' : msg.author}`;
   $('#message-menu-pin-label').textContent = msg.pinned ? 'Unpin' : 'Pin';
-  $('#message-menu-reply').hidden = isHuman;
+  $('#message-menu-reply').hidden = false;
   $('#message-menu-edit').hidden = !isHuman;
   menu.hidden = false;
   const rect = menu.getBoundingClientRect();
