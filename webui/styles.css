@@ -6127,7 +6127,8 @@ body.is-brand .app-shell {
   background:
     radial-gradient(ellipse at 22% 20%, var(--accent-soft), transparent 56%),
     radial-gradient(ellipse at 82% 14%, var(--cyan-soft), transparent 52%),
-    radial-gradient(ellipse at 62% 76%, var(--violet-soft), transparent 55%);
+    radial-gradient(ellipse at 62% 76%, var(--violet-soft), transparent 55%),
+    color-mix(in srgb, var(--bg) 64%, transparent);
 }
 
 .brand-hero-copy {
