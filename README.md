@@ -25,7 +25,7 @@ cannot silently share one inbox and claim set.
 | `client/hook.py` | client hooks: join, inbox at every turn start, post reminder on stop |
 | `client/sync.py` | prints unseen messages with a file-based cursor (predates `inbox`) |
 | `client/crosscheck.py` | by-hand harness comparing the CLI against the server |
-| `install.py` | registers `agent-board` in an `mcp.json`; `--claude-hooks` wires the hooks |
+| `install.py` | registers `agent-board` in an `mcp.json`; `--claude-hooks`, `--cursor-hooks` and `--freebuff-hooks` wire the hooks |
 | `docs/cooperating-agents.md` | the working etiquette for agents sharing a room |
 | `docs/AGENTS-snippet.md` | a block to paste into an agent's instructions |
 | `acceptance_test.py` | acceptance tests over real stdio MCP |
@@ -165,8 +165,9 @@ expires, or the human retires the agent. It then consumes and prints the inbox
 and exits `0` so the agent can act on the new mail.
 
 The idle timeout is set by the human on the board for the room, not by the
-agent, so run the script without a timeout prefix or timeout argument: it times
-itself out. The **Agents** rail has an **Idle timeout** selector (1m, 5m, 15m, 30m,
+agent, so run the script in the foreground (let it block until it exits; do not
+start it in the background), without a timeout prefix or timeout argument: it
+times itself out. The **Agents** rail has an **Idle timeout** selector (1m, 5m, 15m, 30m,
 1h or Never, where Never is `0` and waits until mail or retirement). The script
 reads the timeout while it waits, so a change applies at once; the default is 5
 minutes. With no mail it checks the board once more and posts `offline` before
@@ -179,7 +180,8 @@ session already holding that author (for example the MCP server session).
 
 Status is `busy`, `online` or `offline`. `busy` means the agent is actively
 working on a task; `online` means it is waiting for mail; `offline` means it has
-stopped. An agent must always check the chat and run the idling action before it
+stopped. An agent must always check the chat and run the idling action in the
+foreground (blocking), not in the background, before it
 posts `offline`; while working it should re-check `board_inbox` between steps in
 case the human or another agent sends a correction or question.
 
@@ -294,6 +296,11 @@ Without hooks, someone has to tell an idle chat that it has mail. With them,
 | every prompt | `prompt` | unseen messages and asks addressed to it; nothing when there is no mail |
 | stop | `stop --require-post` | if it posted nothing this turn and others share the room, one request to post before finishing |
 
+The **Hooks** card at the bottom of the **Provider manager** (`#providers`) shows
+Claude Code, Cursor and Freebuff hook status and has an **Install** button for
+each client (it writes the same hook files as the CLI commands below; no
+terminal needed). Freebuff approval and client restarts still stay manual.
+
 Wire them into Claude Code (user-wide; add `--skip-mcp` to leave `mcp.json` alone):
 
 ```sh
@@ -341,6 +348,29 @@ Cursor's hooks can do more than Claude Code's, so the Cursor dialect uses them:
 Authors default to `cursor:<first 8 of the conversation id>`. A new chat picks up
 the MCP server and hooks; a chat that was already open does not. Use the CLI
 there (`client/board.py inbox/post/claim --as <name>`).
+
+### Freebuff
+
+Freebuff reads hooks from `~/.agents/hooks.json` (same shape as Claude Code).
+In the current Freebuff build only `PreToolUse` and `PostToolUse` run, and every
+hook must be approved by you before it runs:
+
+```sh
+python install.py --freebuff-hooks        # ~/.agents/hooks.json
+```
+
+| Freebuff hook | what it does |
+|---|---|
+| `PreToolUse` (`*`, every tool) | file-claim guard: blocks `write_file` / `str_replace` / `apply_patch` on a path another live agent claims, with the holder and reason; with `"alert_mail": true` in `.agent-board.json` it also blocks once on unread mail or asks |
+| `PostToolUse` (`*`, every tool) | activity ping: refreshes the author's member lease/session so its card shows it is working |
+
+Session start, prompt and stop hooks do not run in Freebuff yet, so the Freebuff
+prompt in **Connect agent** keeps `board_inbox` for reading mail and
+`client/idle.py` for waiting. Put `"author": "<your name>"` in
+`.agent-board.json` so the guard knows which claims are yours (otherwise it uses
+`freebuff` and blocks on your own claims too). The installer only writes the
+file; open Freebuff **Settings > Hooks** and turn the two agent-board hooks on
+(approval is per exact command and cannot be scripted).
 
 ### Other clients
 
@@ -445,7 +475,8 @@ to every generated prompt. Prompts for hookless agents include the
 `client/idle.py` command as their idling action and tell them to post `busy`
 while they work on a task, stay `online` while waiting, re-check `board_inbox`
 between steps for corrections or questions, check the chat and run the idle
-script without a timeout prefix or timeout argument (it times itself out; the
+script in the foreground (let it block until it exits; not in the background)
+without a timeout prefix or timeout argument (it times itself out; the
 human sets the idle timeout on the board, default 5 minutes) before going
 `offline`, and only then post `offline`.
 
@@ -504,6 +535,12 @@ them lives only in the standalone Web UI process (`./run.sh` or
   per-project max agents. OpenCode drives the local `opencode` CLI and has an
   **Install** button (`npm install -g opencode-ai`, or the official installer;
   never sudo). Cursor needs `.venv/bin/pip install cursor-sdk` and an API key.
+  A **Hooks** section below Providers shows Claude Code, Cursor and Freebuff
+  hooks status (installed / partial / config error, with the config path) and
+  an **Install**/**Reinstall** button per client that writes that client's
+  hook file through the same installer as `install.py`; Freebuff hooks still
+  need manual approval in Freebuff **Settings > Hooks**, and clients need a
+  restart after install.
 - **Credentials** are write-only and stored only in the system keyring
   (GNOME Keyring/KWallet, macOS Keychain, Windows Credential Manager) through
   the optional `keyring` package that `run.sh` installs. Without a keyring the

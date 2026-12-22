@@ -15,7 +15,18 @@ Wire it to the hooks of an agent client. Two dialects are built in:
     hook.py prompt                       # room from AGENT_BOARD_ROOM or .agent-board.json
     hook.py stop --require-post --client cursor
 
-Dialect: --client cursor, or detected from the event's cursor_version field.
+Freebuff hooks run only PreToolUse and PostToolUse, receive JSON on stdin
+(hook_event_name, tool_name, tool_input, cwd) and act only on the exit code
+(stdout is ignored): exit 0 passes, exit 2 blocks the tool and shows stderr.
+    hook.py tool --client freebuff --guard   # PreToolUse: block edits to another
+                                            # agent's claimed file, optionally
+                                            # alert on new mail (alert_mail)
+    hook.py tool --client freebuff --touch   # PostToolUse: refresh your lease
+Freebuff passes no session id and strips custom env, so its author comes from
+--author, then "author" in .agent-board.json, then "freebuff".
+
+Dialect: --client cursor, --client freebuff, or detected from the event's
+cursor_version field.
 Room: --room, else AGENT_BOARD_ROOM, else "room" in the nearest .agent-board.json
 (searched upward from the event's cwd / first workspace root).
 Project: --project, else AGENT_BOARD_PROJECT, else "project" in the nearest
@@ -64,16 +75,22 @@ def read_event() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def find_config(start: Path) -> dict:
+def find_config_root(start: Path) -> Path | None:
     for folder in [start, *start.parents]:
-        candidate = folder / CONFIG_NAME
-        if candidate.is_file():
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return {}
-            return data if isinstance(data, dict) else {}
-    return {}
+        if (folder / CONFIG_NAME).is_file():
+            return folder
+    return None
+
+
+def find_config(start: Path) -> dict:
+    root = find_config_root(start)
+    if root is None:
+        return {}
+    try:
+        data = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def event_cwd(event: dict) -> Path:
@@ -121,6 +138,8 @@ def resolve(
         author = env_handle
     elif owned and owned.get("handle"):
         author = str(owned["handle"])
+    elif args.client == "freebuff" and isinstance(config.get("author"), str) and config["author"].strip():
+        author = config["author"].strip()
     else:
         author = os.environ.get("AGENT_BOARD_AUTHOR")
     if not author:
@@ -389,6 +408,198 @@ def stop_message_project(
     return reason
 
 
+FREEBUFF_WRITE_TOOLS = {
+    "write",
+    "edit",
+    "multiedit",
+    "write_file",
+    "str_replace",
+    "apply_patch",
+    "edit_file",
+    "create_file",
+    "delete_file",
+}
+FREEBUFF_BLOCK_CHARS = 3500
+
+
+def freebuff_path_candidates(tool_input: dict, cwd: Path, root: Path) -> list[tuple[str, set[str]]]:
+    """Normalised board paths for the file(s) a write/edit tool call touches."""
+    raws: list[str] = []
+
+    def add(value) -> None:
+        if isinstance(value, str) and value.strip() and value.strip() not in raws:
+            raws.append(value.strip())
+
+    add(tool_input.get("file_path"))
+    add(tool_input.get("path"))
+    values = tool_input.get("file_paths")
+    if isinstance(values, list):
+        for item in values:
+            add(item)
+    operation = tool_input.get("operation")
+    for item in operation if isinstance(operation, list) else [operation]:
+        if isinstance(item, dict):
+            add(item.get("path"))
+            add(item.get("file_path"))
+    out: list[tuple[str, set[str]]] = []
+    for raw in raws:
+        variants: set[str] = set()
+        path = Path(raw).expanduser()
+        try:
+            if path.is_absolute():
+                for base in (cwd, root):
+                    try:
+                        variants.add(server._normalise_path(str(path.resolve().relative_to(base.resolve()))))
+                    except (ValueError, OSError):
+                        pass
+                variants.add(server._normalise_path(str(path)))
+            else:
+                variants.add(server._normalise_path(raw))
+                try:
+                    rel = (cwd / path).resolve().relative_to(root.resolve())
+                    variants.add(server._normalise_path(str(rel)))
+                except (ValueError, OSError):
+                    pass
+        except (OSError, ValueError):
+            continue
+        if variants:
+            out.append((raw, variants))
+    return out
+
+
+def freebuff_claim_conflicts(project: str, author: str, candidates: list[tuple[str, set[str]]]):
+    def work(con):
+        rows = server._active_claims(con, project)
+        conflicts = []
+        for raw, variants in candidates:
+            for claim in rows:
+                if claim["author"] == author:
+                    continue
+                if any(server._paths_overlap(variant, claim["path"]) for variant in variants):
+                    conflicts.append((raw, claim))
+                    break
+        return conflicts
+
+    return server._read(work) or []
+
+
+def freebuff_unread(room: str | None, project: str | None, author: str) -> dict:
+    """Unread messages and new asks for an author, only in rooms they are a member of."""
+
+    def work(con):
+        if room:
+            rooms = [room] if con.execute(
+                "SELECT 1 FROM members WHERE room = ? AND author = ?", (room, author)
+            ).fetchone() else []
+        elif project:
+            rooms = [
+                row["room"]
+                for row in con.execute(
+                    "SELECT mb.room FROM members mb JOIN rooms r ON r.id = mb.room "
+                    "WHERE r.project = ? AND mb.author = ?",
+                    (project, author),
+                )
+            ]
+        else:
+            rooms = []
+        unread = 0
+        asks = 0
+        for name in rooms:
+            member = con.execute(
+                "SELECT cursor FROM members WHERE room = ? AND author = ?", (name, author)
+            ).fetchone()
+            cursor = member["cursor"] if member else 0
+            unread += server._unread(con, name, author, cursor)
+            asks += sum(
+                1 for row in server._open_asks_for(con, name, author) if row["seq"] > cursor
+            )
+        return {"unread": unread, "new_asks": asks}
+
+    return server._read(work) or {"unread": 0, "new_asks": 0}
+
+
+def freebuff_touch(room: str | None, project: str | None, author: str) -> int:
+    """Refresh seen_at for an existing member (never creates an author)."""
+    try:
+        server.init_db()
+
+        def work(con):
+            now = server._now_iso()
+            if room:
+                rooms = [room]
+            elif project:
+                rooms = [
+                    row["id"]
+                    for row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
+                ]
+            else:
+                rooms = []
+            touched = 0
+            for name in rooms:
+                cur = con.execute(
+                    "UPDATE members SET seen_at = ? WHERE room = ? AND author = ?",
+                    (now, name, author),
+                )
+                touched += cur.rowcount
+            return touched
+
+        server._write(work)
+    except Exception:
+        import traceback
+
+        server.log("freebuff touch failed:\n" + traceback.format_exc())
+    return 0
+
+
+def freebuff_tool_guard(
+    args, event: dict, config: dict, room: str | None, project: str | None, author: str
+) -> int:
+    """PreToolUse guard for Freebuff: exit 2 with a reason, else silent exit 0."""
+    reasons: list[str] = []
+    try:
+        server.init_db()
+        cwd = event_cwd(event)
+        root = find_config_root(cwd) or cwd
+        if room and not project:
+            def room_project(con):
+                row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
+                return row["project"] if row else None
+
+            project = server._read(room_project)
+        tool = str(event.get("tool_name") or "")
+        if project and tool.lower() in FREEBUFF_WRITE_TOOLS:
+            tool_input = event.get("tool_input")
+            if isinstance(tool_input, dict):
+                candidates = freebuff_path_candidates(tool_input, cwd, root)
+                if candidates:
+                    for raw, claim in freebuff_claim_conflicts(project, author, candidates):
+                        reason = f' ({claim["reason"]})' if claim.get("reason") else ""
+                        reasons.append(
+                            f'agent-board: blocked {tool} on {raw}: another agent holds a live claim '
+                            f'(@{claim["author"]}{reason}), expires {claim.get("expires_at", "?")}. '
+                            'Ask the holder with board_post kind=ask, work on another path, or retry '
+                            'after they board_release.'
+                        )
+        if config.get("alert_mail"):
+            counts = freebuff_unread(room, project, author)
+            if counts["unread"] or counts["new_asks"]:
+                where = f"#{room}" if room else f'project "{project}"'
+                reasons.append(
+                    f'agent-board: you (@{author}) have {counts["unread"]} unread message(s) and '
+                    f'{counts["new_asks"]} new ask(s) addressed to you in {where}. Run board_inbox '
+                    f'(author "{author}") and answer or act on the mail, then retry this tool.'
+                )
+    except Exception:
+        import traceback
+
+        server.log("freebuff guard failed:\n" + traceback.format_exc())
+        return 0
+    if reasons:
+        print("\n".join(reasons)[:FREEBUFF_BLOCK_CHARS], file=sys.stderr)
+        return 2
+    return 0
+
+
 def emit_context(text: str, event: str, cursor: bool, as_json: bool) -> None:
     if not text:
         return
@@ -408,7 +619,11 @@ def main(argv=None) -> int:
     parser.add_argument("--project", default=None)
     parser.add_argument("--author", default=None)
     parser.add_argument("--session", default=None, help="session id (default: AGENT_BOARD_SESSION or hook state)")
-    parser.add_argument("--client", default=None, help="claude or cursor (default: detect, else claude)")
+    parser.add_argument("--client", default=None, help="claude, cursor or freebuff (default: detect, else claude)")
+    parser.add_argument("--guard", action="store_true",
+                        help="freebuff PreToolUse: block edits to claimed files and alert on mail")
+    parser.add_argument("--touch", action="store_true",
+                        help="freebuff PostToolUse: refresh the member lease, no output")
     parser.add_argument("--require-post", action="store_true",
                         help="stop: continue once when the agent posted nothing this turn")
     parser.add_argument("--json", action="store_true",
@@ -429,6 +644,13 @@ def main(argv=None) -> int:
     author = server._normalise_author(author)
     server.init_db()
     session = resolve_session(args, author)
+
+    if args.client == "freebuff" and args.event == "tool":
+        if args.touch:
+            return freebuff_touch(room, project, author)
+        if args.guard:
+            return freebuff_tool_guard(args, event, config, room, project, author)
+        return 0
 
     if args.event == "session-start":
         if room:

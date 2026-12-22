@@ -117,6 +117,14 @@ def load_master_service():
     return master_service
 
 
+def load_hook_installer():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import install  # noqa: PLC0415
+
+    return install
+
+
 def open_folder(path: Path) -> str:
     """Open a folder in the OS file manager and return the opener name."""
     if sys.platform.startswith("win"):
@@ -929,6 +937,39 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, **info})
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if parts == ["api", "hooks"]:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            installer = load_hook_installer()
+            hooks = [installer.hook_status(client) for client in installer.HOOK_CLIENTS]
+            self._send_json(HTTPStatus.OK, {"ok": True, "hooks": hooks})
+            return
+
+        if len(parts) == 4 and parts[:2] == ["api", "hooks"] and parts[3] == "install":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            installer = load_hook_installer()
+            client = parts[2].strip().lower()
+            if client not in installer.HOOK_CLIENTS:
+                raise ApiError(HTTPStatus.NOT_FOUND, "unknown hook client")
+            try:
+                result = installer.install_hooks(client)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+            if not result.get("ok"):
+                status = HTTPStatus.BAD_REQUEST if result.get("code") == 2 else HTTPStatus.INTERNAL_SERVER_ERROR
+                raise ApiError(status, result.get("output") or f"Could not install {client} hooks")
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "client": client,
+                    "output": result.get("output", ""),
+                    "hook": result.get("status"),
+                },
+            )
+            return
 
         if len(parts) >= 3 and parts[0] == "api" and parts[1] == "providers":
             master = load_master_service()

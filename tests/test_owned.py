@@ -2862,5 +2862,218 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
             self.assertTrue(data["ok"])
         self.assertEqual(service._get_agent(handle)["state"], "idle")
 
+
+class FreebuffHookTest(MasterServiceTestCase):
+    """Freebuff PreToolUse guard and PostToolUse touch hooks in client/hook.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        board.board_join({"room": "room1", "author": "me", "project": "proj"})
+        board.board_join({"room": "room1", "author": "other", "project": "proj"})
+        self.write_config({"room": "room1", "project": "proj", "author": "me"})
+
+    def write_config(self, config):
+        (self.repo / ".agent-board.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def run_hook(self, args, event, cwd=None):
+        env = dict(os.environ)
+        env["AGENT_BOARD_HOME"] = str(self.home)
+        for name in (
+            "AGENT_BOARD_DB",
+            "AGENT_BOARD_AUTHOR",
+            "AGENT_BOARD_ROOM",
+            "AGENT_BOARD_PROJECT",
+            "AGENT_BOARD_SESSION",
+            "AGENT_BOARD_HANDLE",
+        ):
+            env.pop(name, None)
+        return subprocess.run(
+            [sys.executable, str(ROOT / "client" / "hook.py"), *args],
+            input=json.dumps(event),
+            text=True,
+            capture_output=True,
+            cwd=str(cwd or self.repo),
+            env=env,
+            timeout=30,
+        )
+
+    def edit_event(self, path, tool="Write"):
+        return {
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {"path": path, "file_path": path},
+            "cwd": str(self.repo),
+        }
+
+    def test_guard_blocks_edits_to_another_agents_claim(self):
+        board.board_claim(
+            {"room": "room1", "author": "other", "paths": ["src/a.py"], "reason": "refactor"}
+        )
+        blocked = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/a.py"))
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertEqual(blocked.stdout, "")
+        self.assertIn("@other", blocked.stderr)
+        self.assertIn("refactor", blocked.stderr)
+        self.assertIn("src/a.py", blocked.stderr)
+        # An absolute path inside the repo maps to the same claim.
+        absolute = self.run_hook(
+            ["tool", "--client", "freebuff", "--guard"],
+            self.edit_event(str(self.repo / "src" / "a.py")),
+        )
+        self.assertEqual(absolute.returncode, 2, absolute.stderr)
+        # apply_patch carries the path in operation.path.
+        patch = self.run_hook(
+            ["tool", "--client", "freebuff", "--guard"],
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {"operation": {"path": "src/a.py"}, "file_path": "src/a.py"},
+                "cwd": str(self.repo),
+            },
+        )
+        self.assertEqual(patch.returncode, 2, patch.stderr)
+        # The holder's own edit, reads, and unclaimed paths pass silently.
+        outside = Path(tempfile.gettempdir())
+        for args, event, cwd in (
+            (["tool", "--client", "freebuff", "--guard", "--author", "other"], self.edit_event("src/a.py"), None),
+            (["tool", "--client", "freebuff", "--guard"], self.edit_event("src/a.py", tool="Read"), None),
+            (["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"), None),
+            (
+                ["tool", "--client", "freebuff", "--guard"],
+                {**self.edit_event("src/a.py"), "cwd": str(outside)},
+                outside,
+            ),
+        ):
+            result = self.run_hook(args, event, cwd=cwd)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "")
+
+    def test_guard_mail_alert_only_when_configured_and_member_has_mail(self):
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "ping"})
+        quiet = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((quiet.returncode, quiet.stdout, quiet.stderr), (0, "", ""))
+        self.write_config(
+            {"room": "room1", "project": "proj", "author": "me", "alert_mail": True}
+        )
+        alerted = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual(alerted.returncode, 2, alerted.stderr)
+        self.assertEqual(alerted.stdout, "")
+        self.assertIn("@me", alerted.stderr)
+        self.assertIn("unread", alerted.stderr)
+        self.assertIn("board_inbox", alerted.stderr)
+        # An author with no membership in the room does not get unread counts.
+        board.board_join({"room": "room1", "author": "me", "project": "proj"})
+        board.board_inbox({"room": "room1", "author": "me"})
+        clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+
+    def test_touch_refreshes_only_existing_members(self):
+        old = "2000-01-01T00:00:00Z"
+        board._write(
+            lambda con: con.execute(
+                "UPDATE members SET seen_at = ? WHERE room = 'room1' AND author = 'me'", (old,)
+            )
+        )
+        before_messages = board._read(
+            lambda con: con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        )
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Write", "tool_input": {}}
+        touched = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((touched.returncode, touched.stdout, touched.stderr), (0, "", ""))
+        seen = board._read(
+            lambda con: con.execute(
+                "SELECT seen_at FROM members WHERE room = 'room1' AND author = 'me'"
+            ).fetchone()["seen_at"]
+        )
+        self.assertGreater(seen, old)
+        # The hook never creates members or posts messages.
+        self.write_config({"room": "room1", "project": "proj", "author": "stranger"})
+        stranger = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((stranger.returncode, stranger.stdout, stranger.stderr), (0, "", ""))
+        self.assertFalse(
+            board._read(
+                lambda con: con.execute(
+                    "SELECT 1 FROM members WHERE room = 'room1' AND author = 'stranger'"
+                ).fetchone()
+            )
+        )
+        after_messages = board._read(
+            lambda con: con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        )
+        self.assertEqual(before_messages, after_messages)
+
+    def test_freebuff_author_resolution(self):
+        from client import hook
+
+        args = types.SimpleNamespace(room=None, project=None, author=None, client="freebuff")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            room, author, config, project = hook.resolve(
+                args, {"hook_event_name": "PreToolUse", "cwd": str(self.repo)}
+            )
+        self.assertEqual((room, author, project), ("room1", "me", "proj"))
+        self.write_config({"room": "room1", "project": "proj"})
+        with mock.patch.dict(os.environ, {}, clear=True):
+            _room, author, _config, _project = hook.resolve(
+                args, {"hook_event_name": "PreToolUse", "cwd": str(self.repo)}
+            )
+        self.assertEqual(author, "freebuff")
+
+
+class HooksHttpTest(MasterServiceTestCase):
+    """Hooks section API: status per client and install buttons."""
+
+    def test_hooks_status_and_install_endpoints(self):
+        userhome = self.home / "userhome"
+        userhome.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(userhome)}):
+            with self.running_server(with_master=True) as (base, httpd):
+                status, data = self.http_request(base, "GET", "/api/hooks")
+                self.assertEqual(status, 200, data)
+                self.assertEqual(
+                    [h["client"] for h in data["hooks"]],
+                    ["claude", "cursor", "freebuff"],
+                )
+                self.assertTrue(all(h["installed"] is False for h in data["hooks"]))
+                self.assertTrue(data["hooks"][2]["requires_approval"])
+                self.assertFalse(data["hooks"][0]["requires_approval"])
+
+                for client, events in (
+                    ("claude", ["SessionStart", "Stop", "UserPromptSubmit"]),
+                    ("cursor", ["beforeSubmitPrompt", "postToolUse", "sessionStart", "stop"]),
+                    ("freebuff", ["PostToolUse", "PreToolUse"]),
+                ):
+                    status, data = self.http_request(
+                        base, "POST", f"/api/hooks/{client}/install", {}
+                    )
+                    self.assertEqual(status, 200, data)
+                    self.assertTrue(data["ok"])
+                    self.assertTrue(data["hook"]["installed"], data)
+                    self.assertEqual(sorted(data["hook"]["events"]), events)
+                    self.assertTrue(data["hook"]["path"].startswith(str(userhome)), data)
+                    self.assertTrue(Path(data["hook"]["path"]).exists())
+
+                status, data = self.http_request(base, "GET", "/api/hooks")
+                self.assertEqual(status, 200, data)
+                self.assertTrue(all(h["installed"] for h in data["hooks"]))
+
+                # Invalid JSON is reported per client and refuses install.
+                (userhome / ".claude" / "settings.json").write_text("{bad", encoding="utf-8")
+                status, data = self.http_request(base, "GET", "/api/hooks")
+                self.assertEqual(status, 200, data)
+                claude = data["hooks"][0]
+                self.assertFalse(claude["installed"])
+                self.assertIn("JSON", claude["error"])
+                status, data = self.http_request(
+                    base, "POST", "/api/hooks/claude/install", {}
+                )
+                self.assertEqual(status, 400, data)
+                self.assertIn("not valid JSON", data["error"])
+                status, data = self.http_request(base, "POST", "/api/hooks/nope/install", {})
+                self.assertEqual(status, 404, data)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

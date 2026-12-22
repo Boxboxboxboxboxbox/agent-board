@@ -2232,12 +2232,50 @@ select {
 }
 
 .is-middle-scrolling {
-  cursor: grabbing !important;
   user-select: none;
 }
 
 body.is-middle-scrolling {
   user-select: none;
+}
+
+/* Classic middle-click autoscroll target: round badge with up/down arrows and
+   a center dot at the click point. The active direction turns accent colored. */
+.middle-scroll-orb {
+  position: fixed;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin: -20px 0 0 -20px;
+  pointer-events: none;
+  user-select: none;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35), 0 0 0 3px var(--accent-soft);
+  opacity: 0.96;
+}
+
+.middle-scroll-orb svg {
+  display: block;
+  width: 24px;
+  height: 24px;
+}
+
+.middle-scroll-arrow {
+  fill: var(--muted);
+  transition: fill 0.1s ease;
+}
+
+.middle-scroll-dot {
+  fill: var(--text);
+}
+
+.middle-scroll-orb.is-up .middle-scroll-arrow.is-up,
+.middle-scroll-orb.is-down .middle-scroll-arrow.is-down {
+  fill: var(--accent);
 }
 
 .jump-bottom-btn {
@@ -5175,8 +5213,107 @@ body.is-middle-scrolling {
 }
 
 .providers-list-error[hidden],
-.providers-limits-error[hidden] {
+.providers-limits-error[hidden],
+.hooks-error[hidden] {
   display: none !important;
+}
+
+.hooks-panel {
+  flex: none;
+}
+
+.hooks-panel .hooks-hint {
+  padding: 0 14px 6px;
+  margin: 0;
+}
+
+.hooks-panel .hooks-error {
+  padding: 0 14px 10px;
+}
+
+.hooks-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 11px;
+  padding: 4px 14px 14px;
+}
+
+.hooks-list > .provider-empty {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 1180px) {
+  .hooks-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .hooks-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.hook-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.hook-row.is-inactive {
+  border-style: dashed;
+}
+
+.hook-row.is-busy {
+  opacity: 0.78;
+}
+
+.hook-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hook-status.is-ready {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.hook-status.is-missing {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border: 1px solid rgba(252, 211, 77, 0.36);
+}
+
+.hook-status.is-partial {
+  color: var(--text-2);
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+.hook-status.is-error {
+  color: var(--red, #f87171);
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.36);
+}
+
+.hook-detail,
+.hook-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.hook-detail {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
 }
 
 .provider-empty {

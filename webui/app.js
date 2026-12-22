@@ -150,6 +150,10 @@ const state = {
   providersDirty: false,
   providerModels: {},
   providerModelCustom: {},
+  hooks: null,
+  hooksError: '',
+  hooksLoading: false,
+  hooksBusy: '',
   deleteRoomId: '',
   deleteRoomOpener: null,
   deletingRoom: false,
@@ -1686,31 +1690,119 @@ function scrollFeedToBottom() {
   updateJumpBottomButton(scroller);
 }
 
+// Classic middle-click autoscroll (Windows style): a middle click puts a round
+// up/down orb at the pointer; moving away from it scrolls continuously, faster
+// the farther the pointer is from the anchor. Any click, wheel, Esc or blur ends it.
+const MIDDLE_SCROLL_DEAD_ZONE = 8;
+const MIDDLE_SCROLL_MAX_SPEED = 46; // CSS px per 60fps frame
+let middleScroll = null;
+let middleScrollGlobals = false;
+
+function middleScrollSpeed(deltaY) {
+  const distance = Math.abs(deltaY) - MIDDLE_SCROLL_DEAD_ZONE;
+  if (distance <= 0) return 0;
+  const speed = Math.min(MIDDLE_SCROLL_MAX_SPEED, 1.5 + (distance * distance) / 520);
+  return deltaY < 0 ? -speed : speed;
+}
+
+function createMiddleScrollOrb(x, y) {
+  const orb = document.createElement('div');
+  orb.className = 'middle-scroll-orb';
+  orb.setAttribute('aria-hidden', 'true');
+  orb.style.left = `${x}px`;
+  orb.style.top = `${y}px`;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  const make = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    return node;
+  };
+  svg.appendChild(make('polygon', { points: '12,3.5 7,9 17,9', class: 'middle-scroll-arrow is-up' }));
+  svg.appendChild(make('circle', { cx: '12', cy: '12', r: '2.2', class: 'middle-scroll-dot' }));
+  svg.appendChild(make('polygon', { points: '12,20.5 7,15 17,15', class: 'middle-scroll-arrow is-down' }));
+  orb.appendChild(svg);
+  document.body.appendChild(orb);
+  return orb;
+}
+
+function stopMiddleScroll() {
+  const active = middleScroll;
+  if (!active) return;
+  middleScroll = null;
+  if (active.raf) cancelAnimationFrame(active.raf);
+  if (active.orb && active.orb.parentNode) active.orb.parentNode.removeChild(active.orb);
+  active.container.classList.remove('is-middle-scrolling');
+  document.body.classList.remove('is-middle-scrolling');
+}
+
+function middleScrollStep(ts) {
+  const active = middleScroll;
+  if (!active) return;
+  const container = active.container;
+  const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+  const speed = middleScrollSpeed(active.pointerY - active.anchorY);
+  const dt = active.lastTs ? Math.min(64, Math.max(0, ts - active.lastTs)) : 16.7;
+  active.lastTs = ts;
+  if (speed !== 0) {
+    const next = Math.max(0, Math.min(maxTop, active.pos + speed * (dt / 16.7)));
+    active.pos = next;
+    const rounded = Math.round(next);
+    if (container.scrollTop !== rounded) container.scrollTop = rounded;
+  } else {
+    active.pos = container.scrollTop;
+  }
+  const atTop = container.scrollTop <= 0;
+  const atBottom = container.scrollTop >= maxTop - 1;
+  active.orb.classList.toggle('is-up', speed < 0 && !atTop);
+  active.orb.classList.toggle('is-down', speed > 0 && !atBottom);
+  active.raf = requestAnimationFrame(middleScrollStep);
+}
+
+function bindMiddleScrollGlobals() {
+  if (middleScrollGlobals) return;
+  middleScrollGlobals = true;
+  window.addEventListener('mousemove', (event) => {
+    if (middleScroll) middleScroll.pointerY = event.clientY;
+  });
+  // Capture: any press ends the current autoscroll first. A middle press on a
+  // scroll container then starts a fresh one from the container's own listener.
+  window.addEventListener('mousedown', () => stopMiddleScroll(), true);
+  window.addEventListener('wheel', () => stopMiddleScroll(), { passive: true, capture: true });
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') stopMiddleScroll();
+  }, true);
+  window.addEventListener('blur', () => stopMiddleScroll());
+  window.addEventListener('resize', () => stopMiddleScroll());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopMiddleScroll();
+  });
+}
+
 function enableMiddleMouseScroll(container) {
   if (!container || container.dataset.middleScrollBound === '1') return;
   container.dataset.middleScrollBound = '1';
-  let drag = null;
+  bindMiddleScrollGlobals();
   container.addEventListener('mousedown', (event) => {
     if (event.button !== 1) return;
     if (event.target.closest && event.target.closest('button, a, input, textarea, select, summary, [contenteditable="true"]')) return;
     event.preventDefault();
-    drag = { startY: event.clientY, startTop: container.scrollTop };
+    stopMiddleScroll();
+    const orb = createMiddleScrollOrb(event.clientX, event.clientY);
     container.classList.add('is-middle-scrolling');
     document.body.classList.add('is-middle-scrolling');
+    middleScroll = {
+      container,
+      orb,
+      anchorY: event.clientY,
+      pointerY: event.clientY,
+      pos: container.scrollTop,
+      lastTs: 0,
+      raf: 0,
+    };
+    middleScroll.raf = requestAnimationFrame(middleScrollStep);
   });
-  window.addEventListener('mousemove', (event) => {
-    if (!drag) return;
-    event.preventDefault();
-    container.scrollTop = drag.startTop - (event.clientY - drag.startY) * 1.5;
-  });
-  const stop = () => {
-    if (!drag) return;
-    drag = null;
-    container.classList.remove('is-middle-scrolling');
-    document.body.classList.remove('is-middle-scrolling');
-  };
-  window.addEventListener('mouseup', () => stop());
-  window.addEventListener('blur', stop);
   container.addEventListener('auxclick', (event) => {
     if (event.button === 1) event.preventDefault();
   });
@@ -4394,8 +4486,8 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. Address one agent with to="<author>".',
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
-    '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
-    '8. Idling action (agents without hooks): when your turn work is done, run this command to stay online and wait for new messages. Run it as shown, without a timeout prefix or timeout argument: the script times itself out with the room\'s idle timeout, so do not add your own timeout:',
+    '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
+    '8. Idling action (agents without hooks): when your turn work is done, run this command in the foreground (blocking) to stay online and wait for new messages; do not run it in the background. Run it as shown, without a timeout prefix or timeout argument: the script times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
     '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
     '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
@@ -4441,6 +4533,9 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
     '3. To register the MCP server in an MCP-capable client:',
     `   cd "${meta.root}" && "${py}" "${meta.install}" --config ~/.agents/mcp.json`,
+    '4. Optional Freebuff hooks (file-claim guard + activity ping):',
+    `   cd "${meta.root}" && "${py}" "${meta.install}" --freebuff-hooks`,
+    '   This writes ~/.agents/hooks.json (PreToolUse guard, PostToolUse ping). Turn the agent-board hooks on in Freebuff Settings > Hooks; Freebuff does not run a hook until you approve it, and approval cannot be scripted.',
     '',
     'Working rules:',
     '- Start every turn with board_inbox / inbox. Read new messages, open asks, open tasks, and file claims.',
@@ -4450,11 +4545,12 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
     '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
-    '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below so the human can reply. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
+    '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
+    '- Run the idle script in the foreground (the command blocks until it exits), not in the background.',
     '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
     '',
     'Idling action (agents without hooks):',
-    'When your turn work is done, run this command from the terminal. Run it without a timeout prefix or timeout argument: it times itself out with the room\'s idle timeout, so do not add your own timeout:',
+    'When your turn work is done, run this command from the terminal in the foreground: let it block until it exits, do not start it in the background. Run it without a timeout prefix or timeout argument: it times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
     'It posts status online, keeps your author alive, and blocks until a new message arrives, the human\'s idle timeout expires, or the human retires you. It prints new messages and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
     '',
@@ -4507,7 +4603,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -4546,8 +4642,8 @@ function buildApiReference(author, room, meta, instructions = '') {
     '# Post online when you are waiting for new messages (idle.py does this while it waits):',
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
     '',
-    '# Before going offline: check the inbox, then run the idle script. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout.',
-    '# Idling action (agents without hooks): stay online and block until new mail arrives, the idle timeout ends, or the human retires you.',
+    '# Before going offline: check the inbox, then run the idle script in the foreground (blocking), not in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout.',
+    '# Idling action (agents without hooks): run it in the foreground (blocking), not in the background; it stays online and blocks until new mail arrives, the idle timeout ends, or the human retires you.',
     '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
     idle,
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
@@ -5243,10 +5339,10 @@ function buildComeBackOnlinePrompt(room) {
     `Board URL: ${meta.board_url}`,
     '1. Read your inbox first (replace <author> with your author name):',
     `   "${meta.python}" "${meta.client}" inbox ${room} --as <author>`,
-    '2. Run the idling action to post status online and wait for new messages (run it as shown, without a timeout prefix or timeout argument: it times itself out; replace <author> with your author name):',
+    '2. Run the idling action in the foreground to post status online and wait for new messages (let it block until it exits, do not start it in the background; run it as shown, without a timeout prefix or timeout argument: it times itself out; replace <author> with your author name):',
     `   ${idle}`,
     '',
-    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again so the human can reply. The script times itself out with the room's idle timeout, so do not add your own timeout.",
+    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again in the foreground so the human can reply. Do not start the idle script in the background. The script times itself out with the room's idle timeout, so do not add your own timeout.",
     '',
     'Rules reminder:',
     '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
@@ -5256,7 +5352,7 @@ function buildComeBackOnlinePrompt(room) {
     '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
     '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
-    "- Run the idle script without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout.",
+    "- Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout.",
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
   ].join('\n');
 }
@@ -5884,6 +5980,7 @@ function openProvidersView({ returnTo = '', focus = true } = {}) {
   if (state.data) render();
   else renderProvidersPage();
   if (!wasOpen || !state.limits || !state.owned) loadProvidersSettings();
+  if (!wasOpen || !state.hooks) loadHooks();
   if (focus) {
     const main = $('#main');
     if (main) main.focus({ preventScroll: true });
@@ -8218,6 +8315,152 @@ function renderProvidersPage() {
     });
   }
   if (!state.providersDirty) renderProvidersSettings();
+  renderHooksSection();
+}
+
+const HOOK_CLIENT_ORDER = ['claude', 'cursor', 'freebuff'];
+
+async function loadHooks() {
+  if (state.hooksLoading) return;
+  state.hooksLoading = true;
+  const errorEl = $('#hooks-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  try {
+    const payload = await ownedApi('/api/hooks');
+    state.hooks = Array.isArray(payload && payload.hooks) ? payload.hooks : [];
+    state.hooksError = '';
+  } catch (err) {
+    state.hooksError = (err && err.message) || 'Could not load hook status.';
+  } finally {
+    state.hooksLoading = false;
+  }
+  renderHooksSection();
+}
+
+function renderHooksSection() {
+  const list = $('#hooks-list');
+  if (!list) return;
+  const errorEl = $('#hooks-error');
+  if (errorEl) {
+    const message = state.hooksError || '';
+    errorEl.textContent = message;
+    errorEl.hidden = !message;
+  }
+  if (!state.hooks) {
+    clear(list);
+    list.appendChild(
+      el('div', { class: 'rail-empty provider-empty' }, state.hooksError ? 'Hook status unavailable.' : 'Loading hooks…')
+    );
+    return;
+  }
+  const byClient = new Map();
+  for (const hook of state.hooks) {
+    if (hook && hook.client) byClient.set(String(hook.client).toLowerCase(), hook);
+  }
+  const ordered = [];
+  for (const id of HOOK_CLIENT_ORDER) {
+    if (byClient.has(id)) ordered.push(byClient.get(id));
+  }
+  for (const [id, hook] of byClient) {
+    if (!HOOK_CLIENT_ORDER.includes(id)) ordered.push(hook);
+  }
+  clear(list);
+  if (!ordered.length) {
+    list.appendChild(el('div', { class: 'rail-empty provider-empty' }, 'No hook clients reported.'));
+    return;
+  }
+  for (const hook of ordered) {
+    const client = String(hook.client || '').toLowerCase();
+    const label = hook.label || client;
+    const busy = state.hooksBusy === client;
+    const installed = Boolean(hook.installed);
+    const partial = Boolean(hook.partial);
+    const statusText = hook.error ? 'Config error' : installed ? 'Installed' : partial ? 'Partial install' : 'Not installed';
+    const statusClass = hook.error ? 'is-error' : installed ? 'is-ready' : partial ? 'is-partial' : 'is-missing';
+    const events = Array.isArray(hook.events) ? hook.events : [];
+    const missing = Array.isArray(hook.missing) ? hook.missing : [];
+    const detail = hook.error
+      ? hook.error
+      : installed
+        ? `Hooks: ${events.join(', ')} · ${hook.path}`
+        : partial
+          ? `Found ${events.join(', ') || 'none'}; missing ${missing.join(', ')} · ${hook.path}`
+          : `Writes ${hook.path}`;
+    const note = hook.requires_approval
+      ? 'Approve the agent-board hooks in Freebuff Settings > Hooks after installing; Freebuff runs nothing until you approve each command.'
+      : hook.hint || `Restart ${label} after installing.`;
+    const button = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-secondary btn-small hook-install-btn',
+        dataset: { hookClient: client },
+        title: `${installed || partial ? 'Reinstall' : 'Install'} ${label} hooks`,
+        disabled: busy,
+      },
+      busy ? 'Installing…' : installed || partial ? 'Reinstall' : 'Install'
+    );
+    list.appendChild(
+      el(
+        'div',
+        { class: `hook-row${installed ? '' : ' is-inactive'}${busy ? ' is-busy' : ''}`, dataset: { hookClient: client } },
+        el(
+          'div',
+          { class: 'hook-row-head' },
+          el(
+            'div',
+            { class: 'provider-title hook-title' },
+            el('span', { class: 'provider-name' }, label),
+            el('span', { class: `provider-config hook-status ${statusClass}` }, statusText)
+          ),
+          button
+        ),
+        el('p', { class: 'hint hook-detail' }, detail),
+        el('p', { class: 'hint hook-note' }, note),
+        el('p', { class: 'form-error hook-row-error', role: 'alert', hidden: true })
+      )
+    );
+  }
+}
+
+async function installHooks(client) {
+  if (!client || state.hooksBusy) return;
+  state.hooksBusy = client;
+  renderHooksSection();
+  try {
+    const payload = await ownedApi(`/api/hooks/${encodeURIComponent(client)}/install`, {
+      method: 'POST',
+      body: {},
+    });
+    const hook = payload && payload.hook;
+    if (hook && Array.isArray(state.hooks)) {
+      state.hooks = state.hooks.map((item) =>
+        String((item && item.client) || '').toLowerCase() === client ? hook : item
+      );
+    } else {
+      state.hooks = null;
+    }
+    state.hooksBusy = '';
+    if (hook) renderHooksSection();
+    else loadHooks();
+    const label = (hook && hook.label) || client;
+    const message = hook && hook.requires_approval
+      ? `${label} hooks written — approve them in Freebuff Settings > Hooks`
+      : `${label} hooks installed — restart ${label}`;
+    showToast(message, 'success');
+  } catch (err) {
+    state.hooksBusy = '';
+    renderHooksSection();
+    const row = document.querySelector(`.hook-row[data-hook-client="${CSS.escape(client)}"] .hook-row-error`);
+    if (row) {
+      row.textContent = (err && err.message) || 'Could not install hooks.';
+      row.hidden = false;
+    }
+    showToast((err && err.message) || 'Could not install hooks.', 'error');
+  }
 }
 
 function ensureProviderLimit(id) {
@@ -9358,6 +9601,17 @@ function bindSwarmEvents() {
     },
     true
   );
+
+  const hooksList = $('#hooks-list');
+  if (hooksList) {
+    hooksList.addEventListener('click', (event) => {
+      const button = event.target.closest && event.target.closest('.hook-install-btn');
+      if (!button) return;
+      installHooks(button.dataset.hookClient || '');
+    });
+  }
+  const hooksRefresh = $('#hooks-refresh-btn');
+  if (hooksRefresh) hooksRefresh.addEventListener('click', () => loadHooks());
 
   const providerList = $('#provider-settings-list');
   if (providerList) {
@@ -10551,7 +10805,10 @@ function init() {
   bindSwarmEvents();
   bindTutorialEvents();
   updateOnboardPreview();
-  if (state.providersOpen) loadProvidersSettings();
+  if (state.providersOpen) {
+    loadProvidersSettings();
+    loadHooks();
+  }
   refreshState({ silent: false });
   window.setInterval(() => {
     if (!document.hidden) refreshState({ silent: true });

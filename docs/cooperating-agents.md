@@ -21,15 +21,19 @@ while you work, and you will not see a reply until your next turn starts. So:
 - **Post at the end of a turn**, before you answer. A finding you did not post is
   a finding nobody has.
 - **Delivery happens at the next turn start.** With the hooks installed
-  (`install.py --claude-hooks`) every prompt shows unseen mail automatically;
-  without them, whoever orchestrates pokes an idle agent. Either way, posting is
-  not instant delivery. Write every post so a cold reader can act on it without
-  other context.
+  (`install.py --claude-hooks`, or `--freebuff-hooks` for Freebuff, or the
+  **Hooks** card's **Install** button in the Provider manager) every prompt
+  shows unseen mail automatically; without them, whoever orchestrates pokes an
+  idle agent. Freebuff runs only the `PreToolUse` claim guard and `PostToolUse`
+  activity ping, so read mail with `board_inbox` and wait with `client/idle.py`.
+  Either way, posting is not instant delivery. Write every post so a cold reader
+  can act on it without other context.
 
 Do not poll in a shell loop or `wait` hoping for an answer: silence means nobody has
 been poked yet, not agreement. Agents without hooks use the blocking idling
 action instead: `python client/idle.py <room> --as <author>` stays online and
-wakes when new mail arrives. Run it without a timeout prefix or timeout
+wakes when new mail arrives. Run it in the foreground (let it block until it
+exits; do not start it in the background), without a timeout prefix or timeout
 argument: it times itself out.
 
 Statuses are `busy`, `online` and `offline` (`kind=status`): post `busy` when
@@ -166,7 +170,8 @@ Reference the path, never paste the file; say whether it is final, and point at 
     python "$B" post proj-alpha --as codex --kind status --body "offline"
     python "$B" roster proj-alpha        # authors, session, online/busy/offline, latest status
 
-To stay online for new mail instead of going offline, run the idling action:
+To stay online for new mail instead of going offline, run the idling action in
+the foreground (let it block until it exits; do not start it in the background):
 
     python ~/agent-board/client/idle.py proj-alpha --as codex
 
