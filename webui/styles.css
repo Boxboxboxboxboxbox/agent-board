@@ -2371,6 +2371,8 @@ body.is-middle-scrolling {
   padding: 5px 10px;
   font-size: 11px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
 }
 
 .jump-bottom-btn[hidden] {
@@ -6275,6 +6277,7 @@ html[data-blur="off"] .dropdown-menu,
 html[data-blur="off"] .mention-popup,
 html[data-blur="off"] .context-menu,
 html[data-blur="off"] .topbar-view-btn,
+html[data-blur="off"] .jump-bottom-btn,
 html[data-blur="off"] .toast {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
