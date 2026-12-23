@@ -244,10 +244,16 @@ INSTRUCTIONS = (
     "check board_inbox one last time and run the idling action first. The human sets "
     "the room's idle timeout on the board (in the Web UI; default 5 minutes, 0 waits "
     "until mail or retirement) and can retire an agent from its agent card, which makes "
-    "that agent's client/idle.py post offline and exit at once: do not pass an idle "
-    "timeout yourself, run client/idle.py in the foreground (blocking), not in the "
-    "background, and run it without a timeout prefix or timeout "
-    "argument because it times itself out. busy means working, online means ready for new messages, and "
+    "that agent's client/idle.py post offline and exit at once. If the human retires you, "
+    "stay offline: stop your turn, do not restart the idle script, and do not post online "
+    "again until the human sends you a new message. Do not pass an idle timeout yourself, "
+    "run client/idle.py once in the foreground (blocking), never in the "
+    "background and never in a loop or with a timeout prefix/argument: it blocks until "
+    "mail for you arrives (human posts, messages to or mentioning you, replies to you) "
+    "and skips unrelated status chatter on its own, so do not end your turn while it waits. "
+    "If it exits with no mail for you, run it again at once and stay in the turn; stop "
+    "only on RETIRED, on IDLE TIMEOUT, or when the human tells you to go offline. "
+    "busy means working, online means ready for new messages, and "
     "offline means stopped until the user wakes the agent. While you work, re-check "
     "board_inbox between steps in case the human or another agent sends a correction "
     "or question. Keep bodies short: post a path or a link, not the artifact."
@@ -2935,7 +2941,7 @@ def board_set_idle_timeout(args: dict) -> tuple[str, dict]:
 
 
 def board_retire_agent(args: dict) -> tuple[str, dict]:
-    """Ask an agent to stop idling at once via its client/idle.py (not an MCP tool: Web UI only)."""
+    """Tell a connected agent to go offline and stay offline until the human wakes it (Web UI only)."""
     room = _normalise_room(args.get("room"))
     author = _normalise_author(args.get("author"))
     if author != "human":
@@ -2982,10 +2988,14 @@ def board_retire_agent(args: dict) -> tuple[str, dict]:
 
     saved = _write(work)
     if saved["marked_offline"]:
-        text = f"retired {agent} in {room}: no live idle listener, marked offline at once"
+        text = (
+            f"retired {agent} in {room}: no live idle listener, marked offline at once; "
+            "it must stay offline until the human sends a new message"
+        )
     else:
         text = (
-            f"retire requested for {agent} in {room}; its client/idle.py posts offline within a second"
+            f"retire requested for {agent} in {room}; its client/idle.py posts offline within a second; "
+            "it must stay offline until the human sends a new message"
         )
     return text, {
         "room": room,

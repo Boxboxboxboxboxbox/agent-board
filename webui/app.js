@@ -2663,7 +2663,7 @@ function renderAgents(room) {
       );
     }
     if (retiring) {
-      meta.appendChild(el('span', { class: 'meta-pill is-retiring' }, 'retiring…'));
+      meta.appendChild(el('span', { class: 'meta-pill is-retiring' }, 'going offline…'));
     }
 
     const card = el(
@@ -2735,7 +2735,7 @@ function renderAgents(room) {
         ownedInfo
           ? `Owned agent via ${owned.provider || 'provider'}. ${ownedInfo.status}`
           : retiring && (online || busy)
-            ? 'Retiring — asked to stop idling.'
+            ? 'Retiring — told to go offline and stay offline until you message it.'
             : busy
               ? 'Busy — working on a task.'
               : online
@@ -2790,15 +2790,15 @@ function renderAgents(room) {
               {
                 type: 'button',
                 class: 'btn btn-secondary agent-retire-btn',
-                'aria-label': retiring ? `${agent.author} is retiring` : `Retire ${agent.author}`,
+                'aria-label': retiring ? `${agent.author} is going offline` : `Retire ${agent.author} (tell it to go offline)`,
                 title: retiring
-                  ? 'Waiting for this agent to stop idling'
-                  : 'Ask this agent to stop idling now',
+                  ? 'Waiting for this agent to stop and go offline'
+                  : 'Tell this agent to stop and go offline until you message it again',
                 disabled: retiring ? true : null,
                 onclick: (event) => retireAgent(agent.author, room.id, event.currentTarget),
               },
               icon('stop'),
-              el('span', {}, retiring ? 'Retiring…' : 'Retire')
+              el('span', {}, retiring ? 'Going offline…' : 'Retire')
             )
           : null
       )
@@ -2875,8 +2875,8 @@ async function retireAgent(author, roomId, button) {
     const data = result && result.data ? result.data : result;
     showToast(
       data && data.marked_offline
-        ? `Retired @${author} — marked offline`
-        : `Asked @${author} to stop idling`,
+        ? `Retired @${author} — marked offline. It must stay offline until you message it.`
+        : `Asked @${author} to go offline — its idle script will stop and post offline. It must stay offline until you message it.`,
       'success'
     );
     state.agentsSig = '';
@@ -4692,10 +4692,10 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. Address one agent with to="<author>".',
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
-    '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
+    '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Only go offline after the idle script stops.',
     '8. Idling action (agents without hooks): when your turn work is done, run this command in the foreground (blocking) to stay online and wait for new messages; do not run it in the background. Run it as shown, without a timeout prefix or timeout argument: the script times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
-    '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. Run it (or board_inbox) before you go offline.',
+    '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. If it prints RETIRED, stop and stay offline: do not run it again or post online until the human sends you a new message. Run it (or board_inbox) before you go offline.',
     '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
     '',
     'CLI fallback:',
@@ -4751,14 +4751,14 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
     '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
-    '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. Only go offline after the idle script stops.',
+    '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Only go offline after the idle script stops.',
     '- Run the idle script in the foreground (the command blocks until it exits), not in the background.',
     '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
     '',
     'Idling action (agents without hooks):',
     'When your turn work is done, run this command from the terminal in the foreground: let it block until it exits, do not start it in the background. Run it without a timeout prefix or timeout argument: it times itself out with the room\'s idle timeout, so do not add your own timeout:',
     `   ${idle}`,
-    'It posts status online, keeps your author alive, and blocks until a new message arrives, the human\'s idle timeout expires, or the human retires you. It prints new messages and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once.',
+    'It posts status online, keeps your author alive, and blocks until a new message arrives, the human\'s idle timeout expires, or the human retires you. It prints new messages and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. If it prints RETIRED, stay offline: stop and do not run it again or post online until the human sends you a new message.',
     '',
     'CLI quick reference:',
     `   "${py}" "${cli}" claim ${room} --as ${author} <path> --reason "why"`,
@@ -4809,7 +4809,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -4850,6 +4850,7 @@ function buildApiReference(author, room, meta, instructions = '') {
     '',
     '# Before going offline: check the inbox, then run the idle script in the foreground (blocking), not in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout.',
     '# Idling action (agents without hooks): run it in the foreground (blocking), not in the background; it stays online and blocks until new mail arrives, the idle timeout ends, or the human retires you.',
+    '# If the human retires you, the idle script prints RETIRED and exits; stay offline: stop, do not restart the idle script, and do not post online again until the human sends a new message.',
     '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
     idle,
     `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
@@ -5548,7 +5549,7 @@ function buildComeBackOnlinePrompt(room) {
     '2. Run the idling action in the foreground to post status online and wait for new messages (let it block until it exits, do not start it in the background; run it as shown, without a timeout prefix or timeout argument: it times itself out; replace <author> with your author name):',
     `   ${idle}`,
     '',
-    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again in the foreground so the human can reply. Do not start the idle script in the background. The script times itself out with the room's idle timeout, so do not add your own timeout.",
+    "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again in the foreground so the human can reply. Do not start the idle script in the background. The script times itself out with the room's idle timeout, so do not add your own timeout. If it prints RETIRED, stay offline: stop and do not restart it or post online until the human sends you a new message.",
     '',
     'Rules reminder:',
     '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',

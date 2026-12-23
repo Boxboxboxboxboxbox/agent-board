@@ -490,6 +490,66 @@ class PresenceTest(MasterServiceTestCase):
         entry = self._wait_for_online("idler-2", False, timeout=3.0)
         self.assertEqual(entry["state"], "offline")
 
+    def test_idle_script_skips_unrelated_chatter_and_wakes_on_mail_for_author(self):
+        proc = self._start_idle("idler-3", 0)
+        self._wait_for_online("idler-3", True)
+        board.board_post({"room": "room1", "author": "other", "kind": "status", "body": "online"})
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "my own task"})
+        board.board_post(
+            {"room": "room1", "author": "human", "kind": "task", "body": "for someone else", "to": "other"}
+        )
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll(), "idle.py must not wake for chatter not addressed to the idler")
+        board.board_post(
+            {"room": "room1", "author": "human", "kind": "note", "body": "hello idler-3", "to": "idler-3"}
+        )
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("hello idler-3", out)
+        self.assertIn("unrelated message(s)", err)
+
+    def test_idle_script_wakes_on_mention_without_to(self):
+        proc = self._start_idle("idler-4", 0)
+        self._wait_for_online("idler-4", True)
+        board.board_post(
+            {"room": "room1", "author": "other", "kind": "note", "body": "@idler-4 please check"}
+        )
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("@idler-4 please check", out)
+
+    def test_idle_script_wakes_on_reply_to_own_message(self):
+        board.board_join({"room": "room1", "author": "idler-5"})
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = ? WHERE id = 'room1'", (0,)
+            )
+        )
+        _, posted = board.board_post(
+            {"room": "room1", "author": "idler-5", "kind": "ask", "body": "anyone there?"}
+        )
+        proc = self._start_idle("idler-5", 0)
+        self._wait_for_online("idler-5", True)
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "other",
+                "kind": "answer",
+                "body": "yes, here",
+                "reply_to": posted["seq"],
+            }
+        )
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("yes, here", out)
+
+    def test_idle_timeout_prints_clear_notice(self):
+        proc = self._start_idle("idler-6", 1)
+        self._wait_for_online("idler-6", True)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("IDLE TIMEOUT: no message for idler-6", out)
+
 
 class ProvidersFileTest(MasterServiceTestCase):
     def test_missing_file_means_no_credentials(self):
