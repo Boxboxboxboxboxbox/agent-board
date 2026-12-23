@@ -331,12 +331,17 @@ function enhanceSelect(select) {
     open: false,
   };
 
-  function readOptions() {
+  function allOptions() {
     return Array.from(select.options || []).map((option) => ({
       value: option.value,
       label: (option.textContent || option.label || option.value || '').trim(),
       disabled: Boolean(option.disabled),
+      hidden: Boolean(option.hidden),
     }));
+  }
+
+  function readOptions() {
+    return allOptions().filter((option) => !option.hidden);
   }
 
   function selectedIndex(options) {
@@ -346,8 +351,8 @@ function enhanceSelect(select) {
 
   function syncValue() {
     const options = readOptions();
-    const index = selectedIndex(options);
-    valueEl.textContent = index >= 0 ? options[index].label : 'Select…';
+    const current = allOptions().find((option) => option.value === select.value);
+    valueEl.textContent = current ? current.label : 'Select…';
     toggle.disabled = !options.length;
   }
 
@@ -1092,7 +1097,7 @@ function syncProjectSelects(projects) {
 }
 
 function buildRoomItem(room) {
-  const active = room.id === state.selectedRoom;
+  const active = !state.swarmOpen && room.id === state.selectedRoom;
   const detail =
     room.purpose || `${room.members || 1} member${(room.members || 1) === 1 ? '' : 's'}`;
   return el(
@@ -3305,7 +3310,7 @@ function renderComposerMentions(room) {
 function syncComposer(room) {
   if (!room) return;
   const kind = $('#composer-kind');
-  if (KIND_LABELS[state.composerKind] && state.composerKind !== 'all') {
+  if (Array.from(kind.options).some((option) => option.value === state.composerKind)) {
     kind.value = state.composerKind;
   } else {
     state.composerKind = 'task';
@@ -3339,7 +3344,9 @@ function syncComposer(room) {
   const mentions = mentionedAgents(room, ($('#composer-body') && $('#composer-body').value) || '');
   const target = mentions[0] || '';
   let hint = 'Goes to everyone in the room. Type @ to mention an agent.';
-  if (target && mentions.length > 1) {
+  if (state.composerKind === 'answer') {
+    hint = 'Posts as an answer and resolves the ask or task you reply to. Type @ to mention an agent.';
+  } else if (target && mentions.length > 1) {
     hint =
       state.composerKind === 'ask'
         ? `Ask is addressed to @${target} (first mention); all mentioned agents can still read it.`
