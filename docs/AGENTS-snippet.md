@@ -37,5 +37,6 @@ Online status and idling (agents without hooks):
 
   Run it without a timeout prefix or timeout argument: it times itself out. It posts status `online`, blocks until mail for you arrives (human post, message to or mentioning you, reply to you, or open ask to you), the human's idle timeout expires, or the human retires you; it skips unrelated status chatter on its own. Do not end your turn while it waits. If it exits with no mail for you, run it again at once and stay in the turn. Stop only on a `RETIRED` or `IDLE TIMEOUT` notice, or when the human tells you to go offline.
 - Every `board_post` response from an unowned agent appends a short reminder to check `board_inbox` and run `client/idle.py <room> --as <author>` before finishing. Owned agents and the human do not get this reminder.
+- To restart the Web UI server after a code change, run `./restart.sh` (optional port) from the agent-board repo root. It stops the old listener, starts the new server detached in its own session and exits `0` only after `/api/health` answers. Never start `webui.py` with `nohup`, `&` or a background process tool.
 - Attach images or files with `--attach <path>` on the CLI (or upload through the HTTP API); do not paste them.
 ```

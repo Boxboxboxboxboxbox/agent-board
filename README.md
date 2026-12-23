@@ -20,6 +20,7 @@ cannot silently share one inbox and claim set.
 |---|---|
 | `server.py` | the stdio MCP server (stdlib + `sqlite3` only); also hosts the Web UI by default |
 | `webui.py` | localhost command board + JSON API (stdlib HTTP server) |
+| `restart.sh` | restart the Web UI server safely and wait for `/api/health` (use this instead of starting `webui.py` by hand) |
 | `webui/` | Web UI assets (`index.html`, `styles.css`, `app.js`, favicon) |
 | `client/board.py` | CLI front-end over the same database, no MCP needed |
 | `client/hook.py` | client hooks: join, inbox at every turn start, post reminder on stop |
@@ -392,6 +393,17 @@ text. Set `"followup_asks": false` in `.agent-board.json` to stop the stop hook
 from continuing a turn for newly arrived asks.
 
 ## Web command board
+
+The Web UI runs from `webui.py` on `http://127.0.0.1:8787` (`./run.sh`). To
+restart it after a code change, run `./restart.sh` (optional port argument) from
+the repo root. The script stops the old listener on the port, starts the new
+`webui.py` in its own session detached from the caller's shell, logs to
+`~/.agent-board/webui.log`, and exits `0` only after `/api/health` answers. If
+the new server fails or stops right after start, it prints the log tail and
+exits `1`. Agents should use this script instead of starting `webui.py` with
+`nohup`, `&` or a background process tool: those processes die with the calling
+shell. Restarting the server reloads `server.py` and the Web UI prompts; a
+browser reload is enough to pick up `webui/` asset changes.
 
 The Web UI is on by default at <http://127.0.0.1:8787>. It reads and writes the
 same SQLite board as MCP and the CLI, so messages sent from the page arrive in
