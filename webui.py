@@ -519,6 +519,13 @@ class BoardHandler(BaseHTTPRequestHandler):
 
     def _tool(self, name: str, args: dict) -> dict:
         try:
+            if args.get("author") == HUMAN_AUTHOR:
+                # The local Web UI owns the human author: a new tab or browser
+                # profile must never be refused as "in use by another session".
+                resolved = self.board.webui_human_session(args)
+                if resolved is not None:
+                    args = dict(args)
+                    args["session"] = resolved
             text, payload = getattr(self.board, name)(args)
         except self.board.BoardError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
@@ -1138,6 +1145,19 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._build_state(qs))
             return
 
+        if parts == ["api", "presence"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            args = {
+                "author": body.get("author") or HUMAN_AUTHOR,
+                "state": body.get("state"),
+            }
+            if body.get("session") is not None:
+                args["session"] = body["session"]
+            self._send_json(HTTPStatus.OK, self._tool("board_set_presence", args))
+            return
+
         if parts == ["api", "system", "pick-folder"]:
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -1345,6 +1365,26 @@ class BoardHandler(BaseHTTPRequestHandler):
                 if key in body and body[key] is not None:
                     args[key] = body[key]
             self._send_json(HTTPStatus.OK, self._tool("board_pin_message", args))
+            return
+
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "messages"
+            and parts[5] == "unmark"
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            room, raw_seq = parts[2], parts[4]
+            body = self._read_json()
+            author = body.get("author") or HUMAN_AUTHOR
+            args = {"room": room, "seq": raw_seq, "author": author}
+            if author == HUMAN_AUTHOR:
+                args["_webui_human"] = True
+            if body.get("session") is not None:
+                args["session"] = body["session"]
+            self._send_json(HTTPStatus.OK, self._tool("board_unmark_task", args))
             return
 
         if (

@@ -88,6 +88,8 @@ const state = {
   accent: localStorage.getItem('ab-accent') || 'blue',
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
   glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
+  editInComposer: localStorage.getItem('ab-edit-in-composer') === '1',
+  inlineEdit: null,
   roomsSig: '',
   filtersSig: '',
   messagesSig: '',
@@ -114,6 +116,7 @@ const state = {
   tasksSig: '',
   claimsSig: '',
   releasingTaskSeq: 0,
+  unmarkingTaskSeq: 0,
   lastRenderedRoom: '',
   lastRenderedSeq: 0,
   firstMessageRender: true,
@@ -546,7 +549,6 @@ function initCustomSelects() {
     'onboard-project',
     'composer-kind',
     'new-room-project',
-    'edit-message-kind',
     'idle-timeout',
     'spawn-room',
     'spawn-provider',
@@ -988,6 +990,14 @@ function applyState(data) {
   if (state.voice && data.room && previousRoomId && data.room.id !== previousRoomId) {
     cancelVoiceTyping();
   }
+  if (state.editMessageSeq && data.room && data.room.id && data.room.id !== state.editMessageRoom) {
+    cancelComposerEdit();
+  }
+  if (state.inlineEdit && data.room && data.room.id && data.room.id !== state.inlineEdit.room) {
+    closeMentionPopup();
+    state.inlineEdit = null;
+    state.messagesSig = '';
+  }
   state.data = data;
 
   if (data.room && data.room.id) {
@@ -1394,6 +1404,11 @@ function selectRoom(roomId) {
     writeHash(roomId);
     if (state.data) render();
     return;
+  }
+  cancelComposerEdit();
+  if (state.inlineEdit) {
+    closeMentionPopup();
+    state.inlineEdit = null;
   }
   state.selectedRoom = roomId;
   state.filterKind = 'all';
@@ -1823,6 +1838,7 @@ function enableMiddleMouseScroll(container) {
 }
 
 function renderMessages(room) {
+  if (state.inlineEdit && !state.inlineEdit.needsRender) return;
   const displayed = filteredMessages(room);
   const humanCursor = Number(room.human_cursor || 0);
   const unreadTotal = Number((state.data && state.data.stats && state.data.stats.unread) || room.unread || 0);
@@ -1948,6 +1964,16 @@ function renderMessages(room) {
     }
     updateJumpBottomButton(scroller);
   });
+
+  if (state.inlineEdit && state.inlineEdit.needsRender) {
+    state.inlineEdit.needsRender = false;
+    const inlineInput = $('#inline-edit-input');
+    if (inlineInput) {
+      inlineInput.focus();
+      const end = inlineInput.value.length;
+      inlineInput.setSelectionRange(end, end);
+    }
+  }
 }
 
 function renderEmptyMessages(room) {
@@ -2304,6 +2330,19 @@ function renderTaskBar(msg, isOpen) {
   if (!isOpen) {
     bar.appendChild(el('span', { class: 'task-status' }, icon('check', 'icon icon-sm'), 'Done'));
     if (claimed) bar.appendChild(el('span', { class: 'task-claim' }, `Claimed by @${msg.claimed_by}`));
+    bar.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary task-unmark-btn',
+          'aria-label': `Unmark task #${msg.seq} as done`,
+          title: `Reopen task #${msg.seq} and remove its Done mark`,
+          onclick: (event) => unmarkTaskDone(msg, event.currentTarget),
+        },
+        'Unmark done'
+      )
+    );
     return bar;
   }
   if (claimed) {
@@ -2356,6 +2395,29 @@ async function releaseTaskClaim(task, button) {
     showToast(err.message || 'Could not release the task.', 'error');
   } finally {
     state.releasingTaskSeq = 0;
+    setButtonBusy(button, false);
+  }
+}
+
+async function unmarkTaskDone(task, button) {
+  const room = currentRoom();
+  if (!room || !task || task.kind !== 'task' || state.unmarkingTaskSeq) return;
+  state.unmarkingTaskSeq = task.seq;
+  setButtonBusy(button, true, 'Unmarking…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/messages/${task.seq}/unmark`, {
+      method: 'POST',
+      body: { author: HUMAN, session: HUMAN_SESSION },
+    });
+    showToast(`Task #${task.seq} is open again`, 'success');
+    state.messagesSig = '';
+    state.tasksSig = '';
+    state.agentsSig = '';
+    await refreshState();
+  } catch (err) {
+    showToast(err.message || 'Could not unmark the task.', 'error');
+  } finally {
+    state.unmarkingTaskSeq = 0;
     setButtonBusy(button, false);
   }
 }
@@ -2505,7 +2567,14 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
     meta.appendChild(el('span', { title: fullTime(msg.edited_at) }, 'edited'));
   }
 
-  const main = el('div', { class: 'message-main' }, head, meta, renderMessageBody(msg.body));
+  const inlineEditing = Boolean(state.inlineEdit && state.inlineEdit.seq === msg.seq);
+  const main = el(
+    'div',
+    { class: 'message-main' },
+    head,
+    meta,
+    inlineEditing ? renderInlineEditor(msg) : renderMessageBody(msg.body)
+  );
   if (msg.kind === 'task') main.appendChild(renderTaskBar(msg, taskOpen !== false));
   const refRow = renderRefsRow(msg.refs);
   if (refRow) main.appendChild(refRow);
@@ -3105,6 +3174,8 @@ function scrollComposerIntoView() {
 }
 
 function focusComposerForAgent(author) {
+  cancelInlineEdit(false);
+  cancelComposerEdit();
   state.composerKind = 'task';
   state.replyTo = null;
   state.replyAuthor = '';
@@ -3117,6 +3188,8 @@ function focusComposerForAgent(author) {
 }
 
 function replyToMessage(msg) {
+  cancelInlineEdit(false);
+  cancelComposerEdit();
   state.replyTo = msg.seq;
   state.replyAuthor = msg.author;
   if (msg.author !== HUMAN) addMentionToComposer(msg.author);
@@ -3128,6 +3201,8 @@ function replyToMessage(msg) {
 }
 
 function replyToAsk(ask) {
+  cancelInlineEdit(false);
+  cancelComposerEdit();
   state.replyTo = ask.seq;
   state.replyAuthor = ask.author;
   if (ask.author !== HUMAN) addMentionToComposer(ask.author);
@@ -3193,8 +3268,16 @@ function moveComposerCaretToEnd() {
   input.setSelectionRange(end, end);
 }
 
+function mentionInputEl() {
+  return state.inlineEdit ? $('#inline-edit-input') : $('#composer-body');
+}
+
+function mentionPopupEl() {
+  return state.inlineEdit ? $('#inline-edit-mention-popup') : $('#mention-popup');
+}
+
 function mentionQuery() {
-  const input = $('#composer-body');
+  const input = mentionInputEl();
   if (!input) return null;
   const pos = input.selectionStart;
   if (typeof pos !== 'number' || pos < 0) return null;
@@ -3208,7 +3291,7 @@ function mentionQuery() {
 }
 
 function renderMentionPopup(room) {
-  const popup = $('#mention-popup');
+  const popup = mentionPopupEl();
   if (!popup) return;
   const roster = new Map(((room && room.roster) || []).map((entry) => [entry.author, entry]));
   clear(popup);
@@ -3242,7 +3325,7 @@ function renderMentionPopup(room) {
 }
 
 function updateMentionPopup() {
-  const popup = $('#mention-popup');
+  const popup = mentionPopupEl();
   const room = currentRoom();
   if (!popup) return;
   const q = room ? mentionQuery() : null;
@@ -3268,7 +3351,7 @@ function updateMentionPopup() {
 }
 
 function closeMentionPopup() {
-  const popup = $('#mention-popup');
+  const popup = mentionPopupEl();
   if (!popup || popup.hidden) return;
   popup.hidden = true;
   state.mentionItems = [];
@@ -3280,7 +3363,7 @@ function closeMentionPopup() {
 }
 
 function chooseMention(author) {
-  const input = $('#composer-body');
+  const input = mentionInputEl();
   if (!input || !author) return;
   const start = state.mentionStart;
   const end = state.mentionEnd;
@@ -3289,9 +3372,14 @@ function chooseMention(author) {
   const insert = `@${author} `;
   input.value = before + insert + after;
   const caret = before.length + insert.length;
+  const inline = Boolean(state.inlineEdit);
   closeMentionPopup();
   input.focus();
   input.setSelectionRange(caret, caret);
+  if (inline) {
+    state.inlineEdit.draft = input.value;
+    return;
+  }
   const room = currentRoom();
   if (room) syncComposer(room);
 }
@@ -3325,6 +3413,7 @@ function syncComposer(room) {
     kind.value = 'task';
   }
   refreshCustomSelect(kind);
+  updateComposerEditUI();
 
   const replyBar = $('#reply-bar');
   if (state.replyTo) {
@@ -3352,7 +3441,9 @@ function syncComposer(room) {
   const mentions = mentionedAgents(room, ($('#composer-body') && $('#composer-body').value) || '');
   const target = mentions[0] || '';
   let hint = 'Goes to everyone in the room. Type @ to mention an agent.';
-  if (state.composerKind === 'answer') {
+  if (state.editMessageSeq) {
+    hint = `Editing your message #${state.editMessageSeq}. Enter to save · Esc to cancel · Type @ to mention an agent.`;
+  } else if (state.composerKind === 'answer') {
     hint = 'Posts as an answer and resolves the ask or task you reply to. Type @ to mention an agent.';
   } else if (target && mentions.length > 1) {
     hint =
@@ -3487,8 +3578,9 @@ function setSending(sending) {
   state.sending = sending;
   const button = $('#send-btn');
   const label = $('#send-label');
+  const editing = Boolean(state.editMessageSeq);
   button.disabled = sending;
-  label.textContent = sending ? 'Sending…' : 'Send';
+  label.textContent = sending ? (editing ? 'Saving…' : 'Sending…') : editing ? 'Save changes' : 'Send';
 }
 
 async function handleComposerSubmit(event) {
@@ -3503,6 +3595,10 @@ async function handleComposerSubmit(event) {
   const bodyEl = $('#composer-body');
   const body = bodyEl.value.trim();
   clearComposerError();
+  if (state.editMessageSeq) {
+    await saveComposerEdit(room, bodyEl, body);
+    return;
+  }
   const hasAttachments = state.attachments.length > 0;
 
   if (!body && !hasAttachments) {
@@ -4357,80 +4453,339 @@ async function closeNotesDialog() {
 
 // --------------------------------------------------------------------------- message edit/delete + room directive
 
-function openEditMessageDialog(msg) {
+function removeTempComposerKinds() {
+  const kindSelect = $('#composer-kind');
+  if (!kindSelect) return;
+  Array.from(kindSelect.options).forEach((option) => {
+    if (option.dataset && option.dataset.editTemp) option.remove();
+  });
+}
+
+function updateComposerEditUI() {
+  const editing = Boolean(state.editMessageSeq);
+  const form = $('#composer');
+  if (form) form.classList.toggle('is-editing', editing);
+  const bar = $('#edit-bar');
+  if (bar) bar.hidden = !editing;
+  const attach = $('#composer-attach');
+  if (attach) attach.hidden = editing;
+  const target = $('#edit-bar-target');
+  if (target) target.textContent = editing ? `#${state.editMessageSeq}` : '';
+  const input = $('#composer-body');
+  if (input) input.placeholder = editing ? 'Edit your message…' : 'Write a message or ask…';
+  const label = $('#send-label');
+  if (label && !state.sending) label.textContent = editing ? 'Save changes' : 'Send';
+}
+
+function startComposerEdit(msg) {
   if (!msg || msg.author !== HUMAN) return;
   closeAllCustomDropdowns();
-  const dialog = $('#edit-message-dialog');
+  if (state.inlineEdit) cancelInlineEdit(false);
+  if (state.sending || state.savingEditMessage) return;
   const room = currentRoom();
+  if (!room) return;
+  if (state.voice) cancelVoiceTyping();
+  state.replyTo = null;
+  state.replyAuthor = '';
+  clearAttachments();
+  clearComposerError();
   state.editMessageSeq = msg.seq;
-  state.editMessageRoom = (room && room.id) || msg.room || '';
+  state.editMessageRoom = room.id;
   state.editMessageOpener = document.activeElement;
   state.savingEditMessage = false;
-  $('#edit-message-title').textContent = `Edit message #${msg.seq} in #${state.editMessageRoom}`;
-  $('#edit-message-kind').value = msg.kind || 'note';
-  refreshCustomSelect($('#edit-message-kind'));
-  $('#edit-message-body').value = msg.body || '';
-  const error = $('#edit-message-error');
-  error.hidden = true;
-  error.textContent = '';
-  const button = $('#edit-message-save');
-  button.disabled = false;
-  button.querySelector('span').textContent = 'Save changes';
-  if (!dialog.open) dialog.showModal();
-  window.setTimeout(() => $('#edit-message-body').focus(), 0);
+  const kind = msg.kind || 'note';
+  state.composerKind = kind;
+  const kindSelect = $('#composer-kind');
+  if (kindSelect && !Array.from(kindSelect.options).some((option) => option.value === kind)) {
+    const option = document.createElement('option');
+    option.value = kind;
+    option.textContent = kind.charAt(0).toUpperCase() + kind.slice(1);
+    option.hidden = true;
+    option.dataset.editTemp = '1';
+    kindSelect.appendChild(option);
+  }
+  const body = $('#composer-body');
+  body.value = msg.body || '';
+  closeMentionPopup();
+  syncComposer(room);
+  scrollComposerIntoView();
+  body.focus();
+  const end = body.value.length;
+  body.setSelectionRange(end, end);
 }
 
-function closeEditMessageDialog() {
-  const dialog = $('#edit-message-dialog');
-  if (dialog.open) dialog.close();
+function cancelComposerEdit() {
+  if (!state.editMessageSeq) return;
+  state.editMessageSeq = null;
+  state.editMessageRoom = '';
+  state.savingEditMessage = false;
+  state.composerKind = 'task';
+  removeTempComposerKinds();
+  const body = $('#composer-body');
+  if (body) body.value = '';
+  clearComposerError();
+  closeMentionPopup();
+  const room = currentRoom();
+  if (room) syncComposer(room);
+  else updateComposerEditUI();
 }
 
-async function handleEditMessageSubmit(event) {
-  event.preventDefault();
+async function saveComposerEdit(room, bodyEl, body) {
   if (state.savingEditMessage || !state.editMessageSeq) return;
-  const room = state.editMessageRoom || (currentRoom() && currentRoom().id);
-  const bodyInput = $('#edit-message-body');
-  const body = bodyInput.value.trim();
-  const errorEl = $('#edit-message-error');
-  errorEl.hidden = true;
-  errorEl.textContent = '';
+  const seq = state.editMessageSeq;
+  const editRoom = state.editMessageRoom || room.id;
   if (!body) {
-    errorEl.textContent = 'Write the message text first.';
-    errorEl.hidden = false;
-    bodyInput.focus();
+    showComposerError('Write the message text first.');
+    bodyEl.focus();
     return;
   }
   if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
-    errorEl.textContent = 'Message is over the 8 KB board limit. Shorten it and try again.';
-    errorEl.hidden = false;
-    bodyInput.focus();
+    showComposerError('Message is over the 8 KB board limit. Shorten it and try again.');
+    bodyEl.focus();
     return;
   }
-  const button = $('#edit-message-save');
-  const seq = state.editMessageSeq;
   state.savingEditMessage = true;
-  setButtonBusy(button, true, 'Saving…');
+  setSending(true);
   try {
-    await api(`/api/rooms/${encodeURIComponent(room)}/messages/${seq}`, {
+    await api(`/api/rooms/${encodeURIComponent(editRoom)}/messages/${seq}`, {
       method: 'PATCH',
       body: {
         author: HUMAN,
-        kind: $('#edit-message-kind').value,
+        kind: state.composerKind,
         body,
         session: HUMAN_SESSION,
       },
     });
-    closeEditMessageDialog();
+    state.editMessageSeq = null;
+    state.editMessageRoom = '';
+    state.composerKind = 'task';
+    removeTempComposerKinds();
+    bodyEl.value = '';
+    closeMentionPopup();
+    closeAllCustomDropdowns();
     showToast(`Message #${seq} updated`, 'success');
     state.messagesSig = '';
-    await refreshState();
+    await refreshState({ silent: true });
+    bodyEl.focus();
   } catch (err) {
-    errorEl.textContent = err.message || 'Could not update the message.';
-    errorEl.hidden = false;
-    bodyInput.focus();
+    showComposerError(err.message || 'Could not update the message.');
+    bodyEl.focus();
   } finally {
     state.savingEditMessage = false;
-    setButtonBusy(button, false);
+    setSending(false);
+    const activeRoom = currentRoom();
+    if (activeRoom) syncComposer(activeRoom);
+    else updateComposerEditUI();
+  }
+}
+
+const INLINE_EDIT_KINDS = ['note', 'ask', 'task', 'decision'];
+
+function inlineKindLabel(kind) {
+  return String(kind || 'note').replace(/^./, (ch) => ch.toUpperCase());
+}
+
+function renderInlineEditor(msg) {
+  const edit = state.inlineEdit || {};
+  const wrap = el('div', { class: 'inline-edit' });
+  const popup = el('div', {
+    class: 'mention-popup inline-edit-mentions',
+    id: 'inline-edit-mention-popup',
+    role: 'listbox',
+    'aria-label': 'Mention a member',
+    hidden: true,
+  });
+  const input = el('textarea', {
+    class: 'inline-edit-input',
+    id: 'inline-edit-input',
+    rows: '2',
+    maxlength: '8192',
+    spellcheck: 'true',
+    placeholder: 'Edit your message…',
+    'aria-label': `Edit message #${msg.seq}`,
+  });
+  input.value = edit.draft !== undefined ? edit.draft : msg.body || '';
+  const kind = el('select', { class: 'inline-edit-kind', id: 'inline-edit-kind', 'aria-label': 'Message kind' });
+  const kinds = INLINE_EDIT_KINDS.slice();
+  const currentKind = edit.kind || msg.kind || 'note';
+  if (!kinds.includes(currentKind)) kinds.push(currentKind);
+  for (const value of kinds) kind.appendChild(el('option', { value }, inlineKindLabel(value)));
+  kind.value = currentKind;
+  const error = el('p', { class: 'form-error inline-edit-error', id: 'inline-edit-error', role: 'alert', hidden: true });
+  const hideError = () => {
+    error.hidden = true;
+    error.textContent = '';
+  };
+  kind.addEventListener('change', () => {
+    if (state.inlineEdit) state.inlineEdit.kind = kind.value;
+  });
+  input.addEventListener('input', () => {
+    if (state.inlineEdit) state.inlineEdit.draft = input.value;
+    hideError();
+    updateMentionPopup();
+  });
+  input.addEventListener('click', updateMentionPopup);
+  input.addEventListener('blur', () => {
+    window.setTimeout(closeMentionPopup, 120);
+  });
+  input.addEventListener('keydown', (event) => {
+    const popupEl = $('#inline-edit-mention-popup');
+    if (popupEl && !popupEl.hidden) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (state.mentionItems.length) {
+          event.preventDefault();
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          state.mentionIndex = (state.mentionIndex + step + state.mentionItems.length) % state.mentionItems.length;
+          renderMentionPopup(currentRoom());
+          const active = popupEl.querySelector('.mention-item.is-active');
+          if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+      if ((event.key === 'Enter' || event.key === 'Tab') && state.mentionItems.length) {
+        event.preventDefault();
+        chooseMention(state.mentionItems[state.mentionIndex]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMentionPopup();
+        return;
+      }
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      cancelInlineEdit(true);
+      return;
+    }
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    saveInlineEdit();
+  });
+  const cancelBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => cancelInlineEdit(true) },
+    'Cancel'
+  );
+  const saveBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn-primary btn-small', id: 'inline-edit-save', onclick: () => saveInlineEdit() },
+    'Save changes'
+  );
+  wrap.appendChild(popup);
+  wrap.appendChild(input);
+  wrap.appendChild(error);
+  wrap.appendChild(
+    el(
+      'div',
+      { class: 'inline-edit-foot' },
+      kind,
+      el('span', { class: 'inline-edit-hint' }, 'escape to cancel · enter to save'),
+      el('div', { class: 'inline-edit-actions' }, cancelBtn, saveBtn)
+    )
+  );
+  return wrap;
+}
+
+function startInlineEdit(msg) {
+  if (!msg || msg.author !== HUMAN) return;
+  closeAllCustomDropdowns();
+  if (state.voice) cancelVoiceTyping();
+  cancelComposerEdit();
+  if (state.inlineEdit) {
+    closeMentionPopup();
+    state.inlineEdit = null;
+  }
+  const room = currentRoom();
+  if (!room) return;
+  state.inlineEdit = {
+    seq: msg.seq,
+    room: room.id,
+    kind: msg.kind || 'note',
+    draft: msg.body || '',
+    saving: false,
+    needsRender: true,
+  };
+  state.messagesSig = '';
+  renderMessages(room);
+}
+
+function cancelInlineEdit(restoreFocus = true) {
+  if (!state.inlineEdit) return;
+  closeMentionPopup();
+  const seq = state.inlineEdit.seq;
+  state.inlineEdit = null;
+  state.messagesSig = '';
+  const room = currentRoom();
+  if (room) renderMessages(room);
+  if (restoreFocus) {
+    const card = document.querySelector(`.message-card[data-seq="${seq}"]`);
+    if (card) card.focus({ preventScroll: true });
+  }
+}
+
+async function saveInlineEdit() {
+  const edit = state.inlineEdit;
+  if (!edit || edit.saving) return;
+  const input = $('#inline-edit-input');
+  const kindEl = $('#inline-edit-kind');
+  const errorEl = $('#inline-edit-error');
+  const body = input ? input.value.trim() : '';
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  if (!body) {
+    if (errorEl) {
+      errorEl.textContent = 'Write the message text first.';
+      errorEl.hidden = false;
+    }
+    if (input) input.focus();
+    return;
+  }
+  if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
+    if (errorEl) {
+      errorEl.textContent = 'Message is over the 8 KB board limit. Shorten it and try again.';
+      errorEl.hidden = false;
+    }
+    if (input) input.focus();
+    return;
+  }
+  const seq = edit.seq;
+  const roomId = edit.room;
+  edit.saving = true;
+  const saveBtn = $('#inline-edit-save');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving…';
+  }
+  try {
+    await api(`/api/rooms/${encodeURIComponent(roomId)}/messages/${seq}`, {
+      method: 'PATCH',
+      body: {
+        author: HUMAN,
+        kind: (kindEl && kindEl.value) || edit.kind || 'note',
+        body,
+        session: HUMAN_SESSION,
+      },
+    });
+    closeMentionPopup();
+    state.inlineEdit = null;
+    showToast(`Message #${seq} updated`, 'success');
+    state.messagesSig = '';
+    await refreshState({ silent: true });
+  } catch (err) {
+    edit.saving = false;
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save changes';
+    }
+    if (errorEl) {
+      errorEl.hidden = false;
+      errorEl.textContent = err.message || 'Could not update the message.';
+    }
+    if (input) input.focus();
   }
 }
 
@@ -6343,6 +6698,16 @@ function applyGlassBlur(enabled) {
   else document.documentElement.dataset.blur = 'off';
   const button = $('#fx-blur-toggle');
   if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+
+function applyEditInComposer(enabled, persist = true) {
+  const on = enabled === true;
+  state.editInComposer = on;
+  if (persist) localStorage.setItem('ab-edit-in-composer', on ? '1' : '0');
+  const button = $('#edit-composer-toggle');
+  if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+  if (on && state.inlineEdit) cancelInlineEdit(false);
+  if (!on && state.editMessageSeq) cancelComposerEdit();
 }
 
 // --------------------------------------------------------------------------- owned agents: API
@@ -8732,7 +9097,7 @@ const HOOK_FEATURES = {
   ],
   freebuff: [
     { key: 'freebuff_guard', label: 'File-claim guard', hint: 'Block writes to a file another agent claims' },
-    { key: 'freebuff_mail_alert', label: 'Mail alert', hint: 'Block a tool and tell the agent to read unread mail' },
+    { key: 'freebuff_mail_alert', label: 'Mail alert', hint: "Block once when directly @'d (mention, direct message or open ask)" },
     { key: 'freebuff_touch', label: 'Activity ping', hint: 'Refresh the agent last-seen time after tools' },
   ],
 };
@@ -10169,6 +10534,8 @@ function bindEvents() {
   if (codeFxToggle) codeFxToggle.addEventListener('click', () => applyCodeFx(!state.codeFx));
   const glassBlurToggle = $('#fx-blur-toggle');
   if (glassBlurToggle) glassBlurToggle.addEventListener('click', () => applyGlassBlur(!state.glassBlur));
+  const editComposerToggle = $('#edit-composer-toggle');
+  if (editComposerToggle) editComposerToggle.addEventListener('click', () => applyEditInComposer(!state.editInComposer));
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   $('#settings-close').addEventListener('click', closeSettingsDialog);
@@ -10332,7 +10699,10 @@ function bindEvents() {
     runMessageMenuAction((msg) => replyToMessage(msg));
   });
   $('#message-menu-edit').addEventListener('click', () => {
-    runMessageMenuAction((msg) => openEditMessageDialog(msg));
+    runMessageMenuAction((msg) => {
+      if (state.editInComposer) startComposerEdit(msg);
+      else startInlineEdit(msg);
+    });
   });
   $('#message-menu-delete').addEventListener('click', () => {
     runMessageMenuAction((msg) => openDeleteMessageDialog(msg));
@@ -10414,25 +10784,6 @@ function bindEvents() {
       state.directiveOpener.focus();
     }
     state.directiveOpener = null;
-  });
-
-  const editMessageDialog = $('#edit-message-dialog');
-  $('#edit-message-close').addEventListener('click', closeEditMessageDialog);
-  $('#edit-message-cancel').addEventListener('click', closeEditMessageDialog);
-  $('#edit-message-form').addEventListener('submit', handleEditMessageSubmit);
-  editMessageDialog.addEventListener('cancel', (event) => {
-    if (state.savingEditMessage) event.preventDefault();
-  });
-  editMessageDialog.addEventListener('click', (event) => {
-    if (event.target === editMessageDialog && !state.savingEditMessage) closeEditMessageDialog();
-  });
-  editMessageDialog.addEventListener('close', () => {
-    if (state.editMessageOpener && document.contains(state.editMessageOpener)) {
-      state.editMessageOpener.focus();
-    }
-    state.editMessageOpener = null;
-    state.editMessageSeq = null;
-    state.editMessageRoom = '';
   });
 
   const deleteMessageDialog = $('#delete-message-dialog');
@@ -10615,6 +10966,9 @@ function bindEvents() {
     if (room) syncComposer(room);
   });
   $('#composer-body').addEventListener('click', updateMentionPopup);
+  $('#composer-body').addEventListener('focus', () => {
+    if (state.inlineEdit) cancelInlineEdit(false);
+  });
   $('#composer-body').addEventListener('scroll', syncComposerHighlightScroll);
   $('#composer-body').addEventListener('blur', () => {
     window.setTimeout(closeMentionPopup, 120);
@@ -10644,11 +10998,25 @@ function bindEvents() {
         return;
       }
     }
+    if (event.key === 'Escape' && state.editMessageSeq && !state.savingEditMessage) {
+      event.preventDefault();
+      cancelComposerEdit();
+      return;
+    }
     if (event.key !== 'Enter' || event.shiftKey) return;
     if (event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     $('#composer').requestSubmit();
   });
+  const editCancel = $('#edit-cancel');
+  if (editCancel) {
+    editCancel.addEventListener('click', () => {
+      if (state.savingEditMessage) return;
+      cancelComposerEdit();
+      const input = $('#composer-body');
+      if (input) input.focus();
+    });
+  }
   $('#composer-kind').addEventListener('change', (event) => {
     state.composerKind = event.target.value;
     const room = currentRoom();
@@ -10669,6 +11037,7 @@ function bindEvents() {
     if (files.length) await uploadFiles(files);
   });
   $('#composer-body').addEventListener('paste', (event) => {
+    if (state.editMessageSeq) return;
     const items = (event.clipboardData && event.clipboardData.files) || [];
     const files = Array.from(items).filter((file) => file && file.size);
     if (!files.length) return;
@@ -11107,6 +11476,54 @@ function initCodeFx() {
 
 // --------------------------------------------------------------------------- boot
 
+const HUMAN_PRESENCE_HEARTBEAT_MS = 30000;
+let humanPresenceTimer = null;
+
+function humanPresenceActive() {
+  return document.visibilityState === 'visible' && document.hasFocus();
+}
+
+function sendHumanPresence(presence, { beacon = false } = {}) {
+  const payload = JSON.stringify({ author: HUMAN, state: presence, session: HUMAN_SESSION });
+  if (beacon && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([payload], { type: 'application/json' });
+      if (navigator.sendBeacon('/api/presence', blob)) return;
+    } catch (err) {
+      // fall through to fetch
+    }
+  }
+  api('/api/presence', {
+    method: 'POST',
+    body: { author: HUMAN, state: presence, session: HUMAN_SESSION },
+  }).catch(() => {});
+}
+
+function syncHumanPresence() {
+  if (humanPresenceTimer) {
+    window.clearInterval(humanPresenceTimer);
+    humanPresenceTimer = null;
+  }
+  if (humanPresenceActive()) {
+    sendHumanPresence('online');
+    humanPresenceTimer = window.setInterval(() => {
+      if (humanPresenceActive()) sendHumanPresence('online');
+      else syncHumanPresence();
+    }, HUMAN_PRESENCE_HEARTBEAT_MS);
+  } else {
+    sendHumanPresence('offline');
+  }
+}
+
+function initHumanPresence() {
+  document.addEventListener('visibilitychange', () => syncHumanPresence());
+  window.addEventListener('focus', () => syncHumanPresence());
+  window.addEventListener('blur', () => syncHumanPresence());
+  window.addEventListener('pagehide', () => sendHumanPresence('offline', { beacon: true }));
+  window.addEventListener('beforeunload', () => sendHumanPresence('offline', { beacon: true }));
+  syncHumanPresence();
+}
+
 function init() {
   state.collapsedProjects = loadCollapsedProjects();
   applyProviderCardCollapsed();
@@ -11115,6 +11532,7 @@ function init() {
   if (localStorage.getItem('ab-fx-code') === null && reducedMotion()) state.codeFx = false;
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
+  applyEditInComposer(state.editInComposer, false);
   setConnectTab('agent', false);
   const firstVisit = localStorage.getItem('ab-brand-seen') === null;
   localStorage.setItem('ab-brand-seen', '1');
@@ -11138,6 +11556,7 @@ function init() {
   }
   initCustomSelects();
   initCodeFx();
+  initHumanPresence();
   bindEvents();
   bindBrandEvents();
   bindSwarmEvents();

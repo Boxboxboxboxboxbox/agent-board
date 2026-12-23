@@ -187,8 +187,10 @@ MIGRATIONS = (
     ("members", "retire_requested_at", "TEXT"),
     ("messages", "claimed_by", "TEXT"),
     ("messages", "claimed_at", "TEXT"),
+    ("messages", "reopened_seq", "INTEGER"),
     ("members", "idle_token", "TEXT"),
     ("members", "idle_seen_at", "TEXT"),
+    ("members", "presence", "TEXT"),
 )
 
 # an ask is open when no kind=answer message in the same room points at it
@@ -207,11 +209,13 @@ OPEN_ASKS_PROJECT_WHERE = """
   )
 """
 
-# a task is open until an answer replies to it; its owner lives on the message row
+# a task is open until an answer replies to it; its owner lives on the message row.
+# reopened_seq marks an unmark: answers at or before that seq no longer close it.
 OPEN_TASKS_WHERE = """
   m.room = ? AND m.kind = 'task' AND NOT EXISTS (
     SELECT 1 FROM messages a
     WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
+      AND a.seq > COALESCE(m.reopened_seq, 0)
   )
 """
 
@@ -219,6 +223,7 @@ OPEN_TASKS_PROJECT_WHERE = """
   r.project = ? AND m.kind = 'task' AND NOT EXISTS (
     SELECT 1 FROM messages a
     WHERE a.room = m.room AND a.reply_to = m.seq AND a.kind = 'answer'
+      AND a.seq > COALESCE(m.reopened_seq, 0)
   )
 """
 
@@ -1814,6 +1819,53 @@ def board_release_task(args: dict) -> tuple[str, dict]:
     return text, payload
 
 
+def board_unmark_task(args: dict) -> tuple[str, dict]:
+    """The human or the project's master agent reopens a done task (removes Done)."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    trusted = args.get("_webui_human") is True
+
+    def work(con: sqlite3.Connection) -> dict:
+        if not _can_delete_any_message(con, room, author):
+            raise BoardError("only the human or the project's master agent can unmark a task")
+        row = _task_row(con, room, seq)
+        _touch_member(con, room, author, session, takeover=trusted and author == "human")
+        previous = int(row.get("reopened_seq") or 0)
+        answer = con.execute(
+            "SELECT 1 FROM messages WHERE room = ? AND reply_to = ? AND kind = 'answer' "
+            "AND seq > ?",
+            (room, seq, previous),
+        ).fetchone()
+        if answer is None:
+            return {"row": row, "was_done": False}
+        latest = con.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room = ?", (room,)
+        ).fetchone()[0]
+        con.execute(
+            "UPDATE messages SET reopened_seq = ?, claimed_by = NULL, claimed_at = NULL "
+            "WHERE room = ? AND seq = ?",
+            (int(latest), room, seq),
+        )
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return {"row": dict(updated), "was_done": True}
+
+    facts = _write(work)
+    row = facts["row"]
+    payload = {
+        "room": room,
+        "seq": seq,
+        "unmarked": facts["was_done"],
+        "task": _message_payload(row),
+    }
+    if not facts["was_done"]:
+        text = f"task [{seq}] in {room} is already open"
+    else:
+        text = f"unmarked task [{seq}] in {room} as {author}; it is open again"
+    return text, payload
+
+
 def board_roster(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
 
@@ -1826,7 +1878,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
         ):
             authors[row["author"]] = {**dict(row), "cursor": None}
         for row in con.execute(
-            "SELECT author, seen_at, cursor, session, retire_requested_at, idle_token, idle_seen_at "
+            "SELECT author, seen_at, cursor, session, retire_requested_at, idle_token, idle_seen_at, presence "
             "FROM members WHERE room = ?",
             (room,),
         ):
@@ -1837,6 +1889,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["retire_requested_at"] = row["retire_requested_at"]
             entry["idle_token"] = row["idle_token"]
             entry["idle_seen_at"] = row["idle_seen_at"]
+            entry["presence"] = row["presence"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
         owned_map = {
@@ -1903,7 +1956,13 @@ def board_roster(args: dict) -> tuple[str, dict]:
             idle_live = _idle_live(entry.get("idle_token"), entry.get("idle_seen_at"), idle_cutoff)
             entry["idle_live"] = idle_live
             owned_info = entry.get("owned_info")
-            if owned_info:
+            if entry["author"] == "human":
+                # The human's browser tab reports presence: online only while
+                # the board tab is visible and focused, offline on hidden/blur.
+                entry["owned"] = False
+                entry["online"] = bool(entry.get("presence") == "online" and entry["session_live"])
+                entry["busy"] = False
+            elif owned_info:
                 owned_state = str(owned_info.get("state") or "stopped")
                 entry["owned"] = True
                 entry["owned_state"] = owned_state
@@ -1978,6 +2037,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "session_state": row.get("session_state", "none"),
                 "session_live": bool(row.get("session_live")),
                 "idle_live": bool(row.get("idle_live")),
+                "presence": row.get("presence"),
                 "owned": bool(row.get("owned")),
                 "owned_state": row.get("owned_state"),
                 "owned_provider": row.get("owned_provider"),
@@ -2934,6 +2994,69 @@ def board_idle_presence(args: dict) -> tuple[str, dict]:
     return text, saved
 
 
+def webui_human_session(args: dict) -> str | None:
+    """Let the local Web UI own the human author, even across browser sessions.
+
+    The Web UI is the human's own UI. When the page sends a session id, move
+    every human member row to it (a new tab or browser profile must not lock
+    the human out of their own board). When the page sends no session, return
+    the live human session so later checks pass.
+    """
+    session = _session_arg(args)
+
+    def work(con: sqlite3.Connection) -> str | None:
+        if session is not None:
+            con.execute(
+                "UPDATE members SET session = ? WHERE author = 'human' "
+                "AND (session IS NULL OR session != ?)",
+                (session, session),
+            )
+            return session
+        rows = _live_holder_rows(con, "human")
+        if rows:
+            rows.sort(key=lambda row: row["seen_at"] or "", reverse=True)
+            return rows[0]["session"]
+        return None
+
+    return _write(work)
+
+
+def board_set_presence(args: dict) -> tuple[str, dict]:
+    """Set the human's browser tab presence (online while visible and focused)."""
+    author = _normalise_author(args.get("author") or "human")
+    if author != "human":
+        raise BoardError("only the human has browser presence")
+    state = str(args.get("state") or "").strip().lower()
+    if state not in ("online", "offline"):
+        raise BoardError('state must be "online" or "offline"')
+    session = _session_arg(args)
+
+    def work(con: sqlite3.Connection) -> dict:
+        rows = con.execute("SELECT room FROM members WHERE author = 'human'").fetchall()
+        if not rows:
+            raise BoardError("author human is not a member of any room yet")
+        now = _now_iso()
+        if state == "online":
+            if session is not None:
+                con.execute(
+                    "UPDATE members SET session = ?, seen_at = ?, presence = 'online' "
+                    "WHERE author = 'human'",
+                    (session, now),
+                )
+            else:
+                con.execute(
+                    "UPDATE members SET seen_at = ?, presence = 'online' WHERE author = 'human'",
+                    (now,),
+                )
+        else:
+            con.execute("UPDATE members SET presence = 'offline' WHERE author = 'human'")
+        return {"author": "human", "state": state, "seen_at": now}
+
+    saved = _write(work)
+    text = f"human browser presence is {saved['state']}"
+    return text, saved
+
+
 def board_idle_release(args: dict) -> tuple[str, dict]:
     """Clear an idle.py listener registration if the token still matches (not an MCP tool)."""
     room = _normalise_room(args.get("room"))
@@ -3076,6 +3199,7 @@ _ENV_AUTHOR_TOOLS = {
     "board_wait",
     "board_claim_task",
     "board_release_task",
+    "board_unmark_task",
     "board_claim",
     "board_release",
     "board_update_room",
@@ -3092,6 +3216,7 @@ _ENV_ROOM_TOOLS = {
     "board_roster",
     "board_claim_task",
     "board_release_task",
+    "board_unmark_task",
     "board_claim",
     "board_release",
     "board_update_room",
@@ -3135,6 +3260,7 @@ def call_tool(name, args) -> tuple[str, dict | None]:
         "board_tasks": board_tasks,
         "board_claim_task": board_claim_task,
         "board_release_task": board_release_task,
+        "board_unmark_task": board_unmark_task,
         "board_roster": board_roster,
         "board_search": board_search,
         "board_claim": board_claim,
@@ -3506,6 +3632,24 @@ TOOLS = [
                 "kind": {"type": "string", "enum": list(KINDS)},
                 "body": {"type": "string", "description": "New text, at most 8 KB."},
                 "author": {"type": "string", "description": "Must be human."},
+                "session": {"type": "string", "description": "Session id holding the author name."},
+            },
+            "required": ["room", "seq", "author"],
+        },
+    },
+    {
+        "name": "board_unmark_task",
+        "description": (
+            "The human or the project's master agent unmarks a done task (removes the Done "
+            "mark and reopens it, clearing any claim). Answers posted before the unmark no "
+            "longer close the task; a new answer closes it again. Other authors are refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer"},
+                "author": {"type": "string", "description": "human or the project's master agent handle."},
                 "session": {"type": "string", "description": "Session id holding the author name."},
             },
             "required": ["room", "seq", "author"],

@@ -20,7 +20,8 @@ Freebuff hooks run only PreToolUse and PostToolUse, receive JSON on stdin
 (stdout is ignored): exit 0 passes, exit 2 blocks the tool and shows stderr.
     hook.py tool --client freebuff --guard   # PreToolUse: block edits to another
                                             # agent's claimed file, optionally
-                                            # alert on new mail (alert_mail)
+                                            # alert once when @mentioned or addressed
+                                            # directly (alert_mail)
     hook.py tool --client freebuff --touch   # PostToolUse: refresh your lease
 Freebuff passes no session id and strips custom env, so its author comes from
 --author, then "author" in .agent-board.json, then "freebuff".
@@ -46,6 +47,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -56,6 +58,7 @@ import server  # noqa: E402  (the MCP server module: one implementation of the b
 
 CONFIG_NAME = ".agent-board.json"
 SESSION_STATE_NAME = "hook-sessions.json"
+ALERTS_STATE_NAME = "hook-alerts.json"
 MAX_FOLLOWUPS = 3
 CLAUDE_EVENTS = {
     "session-start": "SessionStart",
@@ -191,6 +194,48 @@ def save_session_state(sessions: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def _alert_state_path() -> Path:
+    return server.DB_PATH.parent / ALERTS_STATE_NAME
+
+
+def load_alert_state() -> dict:
+    try:
+        data = json.loads(_alert_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    alerts = data.get("alerts") if isinstance(data, dict) else None
+    if not isinstance(alerts, dict):
+        return {}
+    return {
+        key: value
+        for key, value in alerts.items()
+        if isinstance(key, str) and isinstance(value, str) and value.strip()
+    }
+
+
+def save_alert_state(alerts: dict) -> bool:
+    path = _alert_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"alerts": alerts}, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def mail_alert_is_new(author: str, signature: str) -> bool:
+    """True once per unread batch: the alert must never block every tool call."""
+    alerts = load_alert_state()
+    if alerts.get(author) == signature:
+        return False
+    alerts[author] = signature
+    # If the state cannot be saved, do not block: a stuck alert is worse than a
+    # missed reminder.
+    return save_alert_state(alerts)
 
 
 def resolve_session(args, author: str) -> str:
@@ -483,8 +528,13 @@ def freebuff_claim_conflicts(project: str, author: str, candidates: list[tuple[s
     return server._read(work) or []
 
 
+def _mentions_author(text: str, author: str) -> bool:
+    pattern = r"(?<![A-Za-z0-9_-])@" + re.escape(author) + r"(?![A-Za-z0-9_-])"
+    return re.search(pattern, text or "", re.IGNORECASE) is not None
+
+
 def freebuff_unread(room: str | None, project: str | None, author: str) -> dict:
-    """Unread messages and new asks for an author, only in rooms they are a member of."""
+    """Unread mail that directly addresses an author: @mention, to_author, or open ask."""
 
     def work(con):
         if room:
@@ -504,18 +554,30 @@ def freebuff_unread(room: str | None, project: str | None, author: str) -> dict:
             rooms = []
         unread = 0
         asks = 0
+        latest = 0
         for name in rooms:
             member = con.execute(
                 "SELECT cursor FROM members WHERE room = ? AND author = ?", (name, author)
             ).fetchone()
             cursor = member["cursor"] if member else 0
-            unread += server._unread(con, name, author, cursor)
-            asks += sum(
-                1 for row in server._open_asks_for(con, name, author) if row["seq"] > cursor
-            )
-        return {"unread": unread, "new_asks": asks}
+            rows = con.execute(
+                "SELECT seq, to_author, body FROM messages "
+                "WHERE room = ? AND seq > ? AND author != ? ORDER BY seq",
+                (name, cursor, author),
+            ).fetchall()
+            for row in rows:
+                to = str(row["to_author"] or "").strip()
+                addressed = bool(to) and to.lower() == author.lower()
+                if addressed or _mentions_author(row["body"] or "", author):
+                    unread += 1
+                    latest = max(latest, int(row["seq"] or 0))
+            for ask in server._open_asks_for(con, name, author):
+                if ask["seq"] > cursor:
+                    asks += 1
+                    latest = max(latest, int(ask["seq"] or 0))
+        return {"unread": unread, "new_asks": asks, "latest_seq": latest}
 
-    return server._read(work) or {"unread": 0, "new_asks": 0}
+    return server._read(work) or {"unread": 0, "new_asks": 0, "latest_seq": 0}
 
 
 def freebuff_touch(room: str | None, project: str | None, author: str) -> int:
@@ -590,11 +652,19 @@ def freebuff_tool_guard(
             counts = freebuff_unread(room, project, author)
             if counts["unread"] or counts["new_asks"]:
                 where = f"#{room}" if room else f'project "{project}"'
-                reasons.append(
-                    f'agent-board: you (@{author}) have {counts["unread"]} unread message(s) and '
-                    f'{counts["new_asks"]} new ask(s) addressed to you in {where}. Run board_inbox '
-                    f'(author "{author}") and answer or act on the mail, then retry this tool.'
+                signature = (
+                    f"{where}:{counts['unread']}:{counts['new_asks']}:"
+                    f"{counts.get('latest_seq', 0)}"
                 )
+                # Block only the first tool call of an unread batch. The next
+                # call is allowed so the agent can always read its inbox.
+                if mail_alert_is_new(author, signature):
+                    reasons.append(
+                        f'agent-board: you (@{author}) were mentioned or directly addressed in {where} '
+                        f'({counts["unread"]} message(s), {counts["new_asks"]} open ask(s)). Run '
+                        f'board_inbox (author "{author}") and answer or act on the mail. This '
+                        'reminder blocks once per new mention batch; the next tool call is allowed.'
+                    )
     except Exception:
         import traceback
 

@@ -1651,6 +1651,87 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertEqual(data["data"]["purpose"], "new directive")
 
+    def test_unmark_task_reopens_it_for_human_and_master(self):
+        board.board_join({"room": "room1", "author": "worker-1", "project": "proj"})
+        board.board_join({"room": "room1", "author": "master-1", "project": "proj"})
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                "state, spawned_by, created_at) VALUES ('master-1', 'proj', 'room1', "
+                "'master', 'fake', 'fake-model', 'idle', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        _, posted = board.board_post(
+            {"room": "room1", "author": "human", "kind": "task", "body": "fix it"}
+        )
+        seq = posted["seq"]
+        _, claim = board.board_claim_task(
+            {"room": "room1", "author": "worker-1", "seq": seq}
+        )
+        self.assertTrue(claim["claimed"])
+        board.board_post(
+            {"room": "room1", "author": "worker-1", "kind": "answer", "reply_to": seq, "body": "done"}
+        )
+        _, open_tasks = board.board_tasks({"room": "room1"})
+        self.assertEqual(open_tasks["tasks"], [])
+        # A worker cannot unmark a task.
+        with self.assertRaises(board.BoardError):
+            board.board_unmark_task({"room": "room1", "author": "worker-1", "seq": seq})
+        # The project's master agent can unmark it: Done is removed and the claim cleared.
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": "master-1"}):
+            text, unmarked = board.board_unmark_task(
+                {"room": "room1", "author": "master-1", "seq": seq}
+            )
+        self.assertIn("unmarked task", text)
+        self.assertTrue(unmarked["unmarked"])
+        self.assertIsNone(unmarked["task"]["claimed_by"])
+        _, open_tasks = board.board_tasks({"room": "room1"})
+        self.assertEqual([t["seq"] for t in open_tasks["tasks"]], [seq])
+        # A new answer after the unmark closes the task again.
+        board.board_claim_task({"room": "room1", "author": "worker-1", "seq": seq})
+        board.board_post(
+            {"room": "room1", "author": "worker-1", "kind": "answer", "reply_to": seq, "body": "fixed"}
+        )
+        _, open_tasks = board.board_tasks({"room": "room1"})
+        self.assertEqual(open_tasks["tasks"], [])
+        # Unmarking an open task changes nothing.
+        _, posted2 = board.board_post(
+            {"room": "room1", "author": "human", "kind": "task", "body": "second"}
+        )
+        text, already = board.board_unmark_task(
+            {"room": "room1", "author": "human", "seq": posted2["seq"]}
+        )
+        self.assertIn("already open", text)
+        self.assertFalse(already["unmarked"])
+        # Web UI endpoint: a worker is refused, the human can unmark.
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(
+                base,
+                "POST",
+                f"/api/rooms/room1/messages/{seq}/unmark",
+                {"author": "worker-1", "session": "web-test"},
+            )
+            self.assertEqual(status, 400, data)
+            # The trusted Web UI human works even when another browser session holds human.
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE members SET session = 'other-live', seen_at = ? "
+                    "WHERE author = 'human' AND room = 'room1'",
+                    (board._now_iso(),),
+                )
+            )
+            status, data = self.http_request(
+                base,
+                "POST",
+                f"/api/rooms/room1/messages/{seq}/unmark",
+                {"author": "human", "session": "stale-session"},
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["data"]["unmarked"])
+            _, open_tasks = board.board_tasks({"room": "room1"})
+            self.assertIn(seq, [t["seq"] for t in open_tasks["tasks"]])
+
     def test_owned_endpoints_lifecycle(self):
         self.write_providers('[providers.fake]\nreplies = ["brief reply", "api reply"]\ntotal_tokens = [20, 31]\n')
         self.enable_fake(max_agents=3, per_project=2)
@@ -3093,17 +3174,31 @@ class FreebuffHookTest(MasterServiceTestCase):
         self.write_config(
             {"room": "room1", "project": "proj", "author": "me", "alert_mail": True}
         )
+        # Ordinary unread mail that does not mention or address me stays quiet.
+        plain = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((plain.returncode, plain.stdout, plain.stderr), (0, "", ""))
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "@me ping"})
         alerted = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
         self.assertEqual(alerted.returncode, 2, alerted.stderr)
         self.assertEqual(alerted.stdout, "")
         self.assertIn("@me", alerted.stderr)
-        self.assertIn("unread", alerted.stderr)
+        self.assertIn("mentioned", alerted.stderr)
         self.assertIn("board_inbox", alerted.stderr)
+        # The same unread batch never blocks two calls in a row (no lockout).
+        retry = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((retry.returncode, retry.stdout, retry.stderr), (0, "", ""))
         # An author with no membership in the room does not get unread counts.
         board.board_join({"room": "room1", "author": "me", "project": "proj"})
         board.board_inbox({"room": "room1", "author": "me"})
         clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
         self.assertEqual(clean.returncode, 0, clean.stderr)
+        # A new @mention alerts once again.
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "@me second"})
+        again = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual(again.returncode, 2, again.stderr)
+        board.board_inbox({"room": "room1", "author": "me"})
+        clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((clean.returncode, clean.stdout, clean.stderr), (0, "", ""))
 
     def test_hook_feature_switches_gate_guard_alert_and_touch(self):
         board.board_claim(
@@ -3120,9 +3215,16 @@ class FreebuffHookTest(MasterServiceTestCase):
         # Mail alert on via the GUI setting (no alert_mail key in the file).
         board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "ping"})
         board.update_hook_features({"freebuff_mail_alert": True})
+        # Plain unread mail does not block; a direct @mention does.
+        quiet_plain = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((quiet_plain.returncode, quiet_plain.stdout, quiet_plain.stderr), (0, "", ""))
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "@me ping"})
         alerted = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
         self.assertEqual(alerted.returncode, 2, alerted.stderr)
-        self.assertIn("unread", alerted.stderr)
+        self.assertIn("mentioned", alerted.stderr)
+        # A second call in the same unread batch is allowed (no lockout).
+        retry = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((retry.returncode, retry.stdout, retry.stderr), (0, "", ""))
         board.board_inbox({"room": "room1", "author": "me"})
         clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
         self.assertEqual((clean.returncode, clean.stdout, clean.stderr), (0, "", ""))

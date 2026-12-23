@@ -311,6 +311,16 @@
               </button>
             </div>
             <form class="composer" id="composer" novalidate>
+              <div class="reply-bar edit-bar" id="edit-bar" hidden>
+                <svg class="icon icon-sm reply-bar-icon" aria-hidden="true"><use href="#i-edit"></use></svg>
+                <div class="reply-bar-text">
+                  <span class="reply-bar-title">Editing message <strong id="edit-bar-target"></strong></span>
+                  <span class="reply-bar-preview" id="edit-bar-preview">Enter to save · Esc to cancel · Type @ to mention an agent</span>
+                </div>
+                <button type="button" class="reply-close" id="edit-cancel" aria-label="Cancel edit" title="Cancel edit (Esc)">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>
+                </button>
+              </div>
               <div class="reply-bar" id="reply-bar" hidden>
                 <svg class="icon icon-sm reply-bar-icon" aria-hidden="true"><use href="#i-reply"></use></svg>
                 <div class="reply-bar-text">
@@ -1156,9 +1166,23 @@
           </div>
           <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
         </div>
-        <p class="settings-providers-note">
-          <button class="inline-link" id="settings-open-providers-btn" type="button">Open the Provider manager</button>
-        </p>
+        <div class="field">
+          <label>Message editing</label>
+          <div class="effect-toggles">
+            <button class="effect-toggle" id="edit-composer-toggle" type="button" role="switch" aria-checked="false">
+              <span class="effect-toggle-copy">
+                <span class="effect-toggle-title">Edit in composer</span>
+                <span class="effect-toggle-desc">Edit your messages in the message box at the bottom. Off: edit them in place in the message list, like Discord.</span>
+              </span>
+              <span class="switch" aria-hidden="true"></span>
+            </button>
+          </div>
+          <p class="hint">In-place editing keeps the @ mention menu. Turn this on to edit in the composer instead.</p>
+        </div>
+        <button class="btn btn-secondary btn-block" id="settings-open-providers-btn" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+          <span>Manage providers</span>
+        </button>
         <div class="field">
           <label>Board server</label>
           <button class="btn btn-danger" id="shutdown-btn" type="button">
@@ -1199,47 +1223,6 @@
           <button class="btn btn-primary" id="directive-save" type="submit">
             <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
             <span>Save directive</span>
-          </button>
-        </div>
-      </form>
-    </div>
-  </dialog>
-
-  <dialog class="modal modal-small" id="edit-message-dialog" aria-labelledby="edit-message-title">
-    <div class="modal-card">
-      <header class="modal-head">
-        <div>
-          <div class="eyebrow">Amend message</div>
-          <h2 id="edit-message-title">Edit message</h2>
-          <p>You can amend only your own messages. The message shows an edited mark.</p>
-        </div>
-        <button class="icon-btn" id="edit-message-close" type="button" aria-label="Close edit message dialog">
-          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
-        </button>
-      </header>
-      <form class="modal-body stack-form" id="edit-message-form" novalidate>
-        <div class="field">
-          <label for="edit-message-kind">Kind</label>
-          <select id="edit-message-kind">
-            <option value="note">Note</option>
-            <option value="ask">Ask</option>
-            <option value="task">Task</option>
-            <option value="decision">Decision</option>
-            <option value="answer" hidden>Answer</option>
-            <option value="status" hidden>Status</option>
-            <option value="artifact" hidden>Artifact</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="edit-message-body">Message</label>
-          <textarea id="edit-message-body" rows="4" maxlength="8192" spellcheck="true"></textarea>
-        </div>
-        <p class="form-error" id="edit-message-error" role="alert" hidden></p>
-        <div class="modal-actions">
-          <button class="btn btn-ghost" id="edit-message-cancel" type="button">Cancel</button>
-          <button class="btn btn-primary" id="edit-message-save" type="submit">
-            <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
-            <span>Save changes</span>
           </button>
         </div>
       </form>
