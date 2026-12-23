@@ -1581,6 +1581,44 @@ class MasterGitChatTest(MasterServiceTestCase):
 
 
 class WebApiTest(MasterServiceTestCase):
+    def test_hook_features_endpoint(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/hooks/features")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["features"]["freebuff_mail_alert"])
+            self.assertTrue(data["features"]["freebuff_guard"])
+            status, data = self.http_request(
+                base, "PATCH", "/api/hooks/features", {"features": {"freebuff_mail_alert": True}}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["features"]["freebuff_mail_alert"])
+            status, data = self.http_request(base, "GET", "/api/hooks/features")
+            self.assertTrue(data["features"]["freebuff_mail_alert"])
+            status, data = self.http_request(
+                base, "PATCH", "/api/hooks/features", {"features": {"unknown": True}}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "PATCH", "/api/hooks/features", {"features": {"freebuff_guard": "yes"}}
+            )
+            self.assertEqual(status, 400, data)
+
+    def test_health_and_state_report_stale_server(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/health")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["restart_needed"], data)
+            self.assertEqual(data["stale_files"], [])
+            with mock.patch.object(webui, "SERVER_STARTED_AT", 0.0):
+                status, data = self.http_request(base, "GET", "/api/health")
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["restart_needed"], data)
+                self.assertEqual(sorted(data["stale_files"]), ["server.py", "webui.py"])
+                status, data = self.http_request(base, "GET", "/api/state")
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["restart_needed"], data)
+                self.assertEqual(sorted(data["stale_files"]), ["server.py", "webui.py"])
+
     def test_webui_directive_edits_work_without_live_human_session(self):
         stale = board._now_iso(-board.SESSION_LEASE_S - 60)
 
@@ -3066,6 +3104,59 @@ class FreebuffHookTest(MasterServiceTestCase):
         board.board_inbox({"room": "room1", "author": "me"})
         clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
         self.assertEqual(clean.returncode, 0, clean.stderr)
+
+    def test_hook_feature_switches_gate_guard_alert_and_touch(self):
+        board.board_claim(
+            {"room": "room1", "author": "other", "paths": ["src/a.py"], "reason": "refactor"}
+        )
+        # Guard off: an edit to another agent's claim passes.
+        board.update_hook_features({"freebuff_guard": False})
+        allowed = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/a.py"))
+        self.assertEqual((allowed.returncode, allowed.stdout, allowed.stderr), (0, "", ""))
+        # Guard back on: the claim blocks again.
+        board.update_hook_features({"freebuff_guard": True})
+        blocked = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/a.py"))
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        # Mail alert on via the GUI setting (no alert_mail key in the file).
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "ping"})
+        board.update_hook_features({"freebuff_mail_alert": True})
+        alerted = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual(alerted.returncode, 2, alerted.stderr)
+        self.assertIn("unread", alerted.stderr)
+        board.board_inbox({"room": "room1", "author": "me"})
+        clean = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((clean.returncode, clean.stdout, clean.stderr), (0, "", ""))
+        # An explicit alert_mail: false in the file overrides the GUI switch.
+        board.board_post({"room": "room1", "author": "other", "kind": "note", "body": "again"})
+        self.write_config({"room": "room1", "project": "proj", "author": "me", "alert_mail": False})
+        quiet = self.run_hook(["tool", "--client", "freebuff", "--guard"], self.edit_event("src/b.py"))
+        self.assertEqual((quiet.returncode, quiet.stdout, quiet.stderr), (0, "", ""))
+        # Activity ping off: the member lease is not refreshed.
+        old = "2000-01-01T00:00:00Z"
+        board._write(
+            lambda con: con.execute(
+                "UPDATE members SET seen_at = ? WHERE room = 'room1' AND author = 'me'", (old,)
+            )
+        )
+        board.update_hook_features({"freebuff_touch": False})
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Write", "tool_input": {}}
+        off = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((off.returncode, off.stdout, off.stderr), (0, "", ""))
+        seen = board._read(
+            lambda con: con.execute(
+                "SELECT seen_at FROM members WHERE room = 'room1' AND author = 'me'"
+            ).fetchone()["seen_at"]
+        )
+        self.assertEqual(seen, old)
+        board.update_hook_features({"freebuff_touch": True})
+        on = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((on.returncode, on.stdout, on.stderr), (0, "", ""))
+        seen = board._read(
+            lambda con: con.execute(
+                "SELECT seen_at FROM members WHERE room = 'room1' AND author = 'me'"
+            ).fetchone()["seen_at"]
+        )
+        self.assertGreater(seen, old)
 
     def test_touch_refreshes_only_existing_members(self):
         old = "2000-01-01T00:00:00Z"

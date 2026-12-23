@@ -138,6 +138,10 @@
         <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
         <span id="offline-text">Cannot reach the local board server. Retrying…</span>
       </div>
+      <div class="stale-banner" id="stale-server-banner" role="status" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <span id="stale-server-text">Server code changed since this server started. Run ./restart.sh to load it.</span>
+      </div>
 
       <header class="topbar">
         <div class="topbar-left">
@@ -610,7 +614,7 @@
             </div>
             <button class="btn btn-ghost btn-small" id="hooks-refresh-btn" type="button" title="Refresh hook status">Refresh</button>
           </div>
-          <p class="hint hooks-hint">Hooks run board actions inside your agent client. Claude Code and Cursor deliver mail and refresh presence; Freebuff gets a file-claim guard and activity ping. Installing writes the client's hooks file; restart the client after install.</p>
+          <p class="hint hooks-hint">Hooks run board actions inside your agent client. Claude Code and Cursor deliver mail and refresh presence; Freebuff gets a file-claim guard and activity ping. Installing writes the client's hooks file; restart the client after install. Each feature can be switched on or off below without reinstalling.</p>
           <div class="hooks-list" id="hooks-list"></div>
           <p class="form-error hooks-error" id="hooks-error" role="alert" hidden></p>
         </section>

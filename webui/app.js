@@ -152,6 +152,8 @@ const state = {
   providerModels: {},
   providerModelCustom: {},
   hooks: null,
+  hooksFeatures: null,
+  hooksFeatureBusy: '',
   hooksError: '',
   hooksLoading: false,
   hooksBusy: '',
@@ -858,6 +860,17 @@ function announce(message) {
   }, 30);
 }
 
+function setRestartNeeded(needed, files) {
+  const banner = $('#stale-server-banner');
+  if (!banner) return;
+  banner.hidden = !needed;
+  const text = $('#stale-server-text');
+  if (text) {
+    const names = Array.isArray(files) && files.length ? `: ${files.join(', ')}` : '';
+    text.textContent = `Server code changed since this server started${names}. Run ./restart.sh to load it.`;
+  }
+}
+
 function setOffline(offline) {
   state.offline = offline;
   $('#board-status').classList.toggle('is-offline', offline);
@@ -994,6 +1007,7 @@ function applyState(data) {
     expandProject(data.room.project);
   }
 
+  setRestartNeeded(Boolean(data.restart_needed), data.stale_files);
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
   if (state.tutorialOpen) renderTutorial();
@@ -1229,7 +1243,7 @@ function renderRooms(rooms, projects = []) {
   for (const project of projectGroups) {
     const collapsed = state.collapsedProjects.has(project.id);
     const label = project.name || project.id;
-    const meta = [project.root_path, project.purpose].filter(Boolean).join(' · ');
+    const meta = project.purpose || '';
     const roomsId = `project-rooms-${project.id}`;
     const roomList = el('ul', { class: 'room-list', id: roomsId, hidden: collapsed || null });
     for (const room of project.rooms || []) {
@@ -1347,13 +1361,7 @@ function renderRooms(rooms, projects = []) {
       ? el(
           'div',
           { class: 'project-meta', title: meta, hidden: collapsed || null },
-          project.root_path
-            ? el('span', { class: 'project-root' }, project.root_path)
-            : null,
-          project.root_path && project.purpose
-            ? el('span', { class: 'project-meta-sep', 'aria-hidden': 'true' }, '·')
-            : null,
-          project.purpose ? el('span', { class: 'project-purpose' }, project.purpose) : null
+          el('span', { class: 'project-purpose' }, meta)
         )
       : null;
     list.appendChild(
@@ -8589,6 +8597,7 @@ async function loadHooks() {
   try {
     const payload = await ownedApi('/api/hooks');
     state.hooks = Array.isArray(payload && payload.hooks) ? payload.hooks : [];
+    state.hooksFeatures = (payload && payload.features) || null;
     state.hooksError = '';
   } catch (err) {
     state.hooksError = (err && err.message) || 'Could not load hook status.';
@@ -8661,26 +8670,90 @@ function renderHooksSection() {
       },
       busy ? 'Installing…' : installed || partial ? 'Reinstall' : 'Install'
     );
-    list.appendChild(
+    const row = el(
+      'div',
+      { class: `hook-row${installed ? '' : ' is-inactive'}${busy ? ' is-busy' : ''}`, dataset: { hookClient: client } },
       el(
         'div',
-        { class: `hook-row${installed ? '' : ' is-inactive'}${busy ? ' is-busy' : ''}`, dataset: { hookClient: client } },
+        { class: 'hook-row-head' },
         el(
           'div',
-          { class: 'hook-row-head' },
-          el(
-            'div',
-            { class: 'provider-title hook-title' },
-            el('span', { class: 'provider-name' }, label),
-            el('span', { class: `provider-config hook-status ${statusClass}` }, statusText)
-          ),
-          button
+          { class: 'provider-title hook-title' },
+          el('span', { class: 'provider-name' }, label),
+          el('span', { class: `provider-config hook-status ${statusClass}` }, statusText)
         ),
-        el('p', { class: 'hint hook-detail' }, detail),
-        el('p', { class: 'hint hook-note' }, note),
-        el('p', { class: 'form-error hook-row-error', role: 'alert', hidden: true })
-      )
+        button
+      ),
+      el('p', { class: 'hint hook-detail' }, detail),
+      el('p', { class: 'hint hook-note' }, note),
+      el('p', { class: 'form-error hook-row-error', role: 'alert', hidden: true })
     );
+    const featureDefs = HOOK_FEATURES[client] || [];
+    if (featureDefs.length && state.hooksFeatures) {
+      const wrap = el('div', { class: 'hook-features' });
+      for (const def of featureDefs) {
+        const input = el('input', {
+          type: 'checkbox',
+          class: 'hook-switch',
+          role: 'switch',
+          'aria-label': `${label}: ${def.label}`,
+        });
+        input.checked = Boolean(state.hooksFeatures[def.key]);
+        input.disabled = Boolean(state.hooksFeatureBusy);
+        input.addEventListener('change', () => toggleHookFeature(def.key, input.checked));
+        wrap.appendChild(
+          el(
+            'label',
+            { class: 'hook-feature', title: def.hint },
+            input,
+            el(
+              'span',
+              { class: 'hook-feature-text' },
+              el('span', { class: 'hook-feature-label' }, def.label),
+              el('span', { class: 'hook-feature-hint' }, def.hint)
+            )
+          )
+        );
+      }
+      row.appendChild(wrap);
+    }
+    list.appendChild(row);
+  }
+}
+
+const HOOK_FEATURES = {
+  claude: [
+    { key: 'claude_mail', label: 'Mail delivery', hint: 'Show new mail at turn start and after tools' },
+    { key: 'claude_stop', label: 'Stop follow-up', hint: 'Continue once for new asks or a missing post' },
+  ],
+  cursor: [
+    { key: 'cursor_mail', label: 'Mail delivery', hint: 'Show new mail at turn start and after tools' },
+    { key: 'cursor_stop', label: 'Stop follow-up', hint: 'Continue once for new asks or a missing post' },
+  ],
+  freebuff: [
+    { key: 'freebuff_guard', label: 'File-claim guard', hint: 'Block writes to a file another agent claims' },
+    { key: 'freebuff_mail_alert', label: 'Mail alert', hint: 'Block a tool and tell the agent to read unread mail' },
+    { key: 'freebuff_touch', label: 'Activity ping', hint: 'Refresh the agent last-seen time after tools' },
+  ],
+};
+
+async function toggleHookFeature(key, value) {
+  if (!key || state.hooksFeatureBusy) return;
+  state.hooksFeatureBusy = key;
+  renderHooksSection();
+  try {
+    const payload = await ownedApi('/api/hooks/features', {
+      method: 'PATCH',
+      body: { features: { [key]: value } },
+    });
+    if (payload && payload.features) state.hooksFeatures = payload.features;
+    state.hooksFeatureBusy = '';
+    renderHooksSection();
+    showToast(`${value ? 'Enabled' : 'Disabled'} hook feature`, 'success');
+  } catch (err) {
+    state.hooksFeatureBusy = '';
+    renderHooksSection();
+    showToast((err && err.message) || 'Could not update hook feature.', 'error');
   }
 }
 

@@ -303,6 +303,62 @@ class BoardError(Exception):
     """A caller mistake, reported back to the agent verbatim."""
 
 
+HOOK_FEATURE_DEFAULTS = {
+    "claude_mail": True,
+    "claude_stop": True,
+    "cursor_mail": True,
+    "cursor_stop": True,
+    "freebuff_guard": True,
+    "freebuff_mail_alert": False,
+    "freebuff_touch": True,
+}
+
+
+def read_hook_features(con: sqlite3.Connection | None = None) -> dict:
+    """Hook feature switches set from the Web UI and stored in settings."""
+    def load(conn):
+        features = dict(HOOK_FEATURE_DEFAULTS)
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'hook_features'"
+        ).fetchone()
+        if row is not None:
+            try:
+                stored = json.loads(row["value"])
+            except (TypeError, ValueError):
+                stored = {}
+            if isinstance(stored, dict):
+                for key in features:
+                    if key in stored:
+                        features[key] = bool(stored[key])
+        return features
+
+    return load(con) if con is not None else _read(load)
+
+
+def update_hook_features(patch: dict) -> dict:
+    """Apply a partial hook feature patch (booleans only) and return all features."""
+    if not isinstance(patch, dict):
+        raise BoardError("features must be a JSON object")
+    unknown = [key for key in patch if key not in HOOK_FEATURE_DEFAULTS]
+    if unknown:
+        raise BoardError(f"unknown hook feature: {sorted(unknown)[0]}")
+    current = read_hook_features()
+    for key, value in patch.items():
+        if not isinstance(value, bool):
+            raise BoardError(f"hook feature {key} must be true or false")
+        current[key] = value
+
+    def work(con):
+        con.execute(
+            "INSERT INTO settings (key, value) VALUES ('hook_features', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(current),),
+        )
+        return current
+
+    return _write(work)
+
+
 # --------------------------------------------------------------------------- log
 
 def log(message: str) -> None:

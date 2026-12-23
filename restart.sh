@@ -6,6 +6,7 @@
 #
 #   ./restart.sh                 restart on the default port (8787)
 #   ./restart.sh 9000            restart on another port
+#   ./restart.sh --status        show health and whether server.py/webui.py changed since start
 #   AGENT_BOARD_PORT=9000 ./restart.sh
 #
 # The old listener on the port is stopped (TERM, then KILL after 10s), the new
@@ -19,6 +20,11 @@ cd "$ROOT"
 PYTHON="$ROOT/.venv/bin/python"
 [ -x "$PYTHON" ] || PYTHON="python3"
 HOST="${AGENT_BOARD_HOST:-127.0.0.1}"
+MODE="restart"
+if [ "${1:-}" = "--status" ]; then
+    MODE="status"
+    shift
+fi
 PORT="${1:-${AGENT_BOARD_PORT:-8787}}"
 STATE_DIR="${AGENT_BOARD_HOME:-$HOME/.agent-board}"
 LOG="$STATE_DIR/webui.log"
@@ -28,6 +34,28 @@ HEALTH_URL="$URL/api/health"
 case "$HOST" in
     0.0.0.0|"::") HEALTH_URL="http://127.0.0.1:$PORT/api/health" ;;
 esac
+if [ "$MODE" = "status" ]; then
+    payload="$(curl -fsS -m 2 "$HEALTH_URL" 2>/dev/null || true)"
+    if [ -z "$payload" ]; then
+        echo "status: $URL is not reachable" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$payload" | grep -q '"name": *"agent-board"'; then
+        echo "status: $HEALTH_URL did not answer as agent-board" >&2
+        exit 1
+    fi
+    printf '%s' "$payload" | "$PYTHON" -c '
+import json, sys
+data = json.load(sys.stdin)
+files = data.get("stale_files") or []
+if data.get("restart_needed"):
+    print("status: running at %s, RESTART NEEDED (%s changed since start); run ./restart.sh" % (data.get("url", "?"), ", ".join(files) or "server files"))
+else:
+    print("status: running at %s, up to date" % data.get("url", "?"))
+'
+    exit 0
+fi
+
 mkdir -p "$STATE_DIR"
 
 listener_pids() {

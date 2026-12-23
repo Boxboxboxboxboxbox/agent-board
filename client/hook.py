@@ -552,7 +552,13 @@ def freebuff_touch(room: str | None, project: str | None, author: str) -> int:
 
 
 def freebuff_tool_guard(
-    args, event: dict, config: dict, room: str | None, project: str | None, author: str
+    args,
+    event: dict,
+    room: str | None,
+    project: str | None,
+    author: str,
+    guard: bool = True,
+    alert: bool = False,
 ) -> int:
     """PreToolUse guard for Freebuff: exit 2 with a reason, else silent exit 0."""
     reasons: list[str] = []
@@ -567,7 +573,7 @@ def freebuff_tool_guard(
 
             project = server._read(room_project)
         tool = str(event.get("tool_name") or "")
-        if project and tool.lower() in FREEBUFF_WRITE_TOOLS:
+        if guard and project and tool.lower() in FREEBUFF_WRITE_TOOLS:
             tool_input = event.get("tool_input")
             if isinstance(tool_input, dict):
                 candidates = freebuff_path_candidates(tool_input, cwd, root)
@@ -580,7 +586,7 @@ def freebuff_tool_guard(
                             'Ask the holder with board_post kind=ask, work on another path, or retry '
                             'after they board_release.'
                         )
-        if config.get("alert_mail"):
+        if alert:
             counts = freebuff_unread(room, project, author)
             if counts["unread"] or counts["new_asks"]:
                 where = f"#{room}" if room else f'project "{project}"'
@@ -644,13 +650,34 @@ def main(argv=None) -> int:
     author = server._normalise_author(author)
     server.init_db()
     session = resolve_session(args, author)
+    features = server.read_hook_features()
 
     if args.client == "freebuff" and args.event == "tool":
         if args.touch:
+            if not features.get("freebuff_touch", True):
+                return 0
             return freebuff_touch(room, project, author)
         if args.guard:
-            return freebuff_tool_guard(args, event, config, room, project, author)
+            guard = bool(features.get("freebuff_guard", True))
+            alert = (
+                bool(config.get("alert_mail"))
+                if "alert_mail" in config
+                else bool(features.get("freebuff_mail_alert", False))
+            )
+            if not guard and not alert:
+                return 0
+            return freebuff_tool_guard(
+                args, event, room, project, author, guard=guard, alert=alert
+            )
         return 0
+
+    if args.client in ("claude", "cursor"):
+        if args.event == "stop":
+            if not features.get(f"{args.client}_stop", True):
+                return 0
+        elif args.event in ("session-start", "prompt", "tool"):
+            if not features.get(f"{args.client}_mail", True):
+                return 0
 
     if args.event == "session-start":
         if room:

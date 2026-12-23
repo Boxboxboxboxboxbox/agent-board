@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import uuid
 from http import HTTPStatus
@@ -41,6 +42,21 @@ MAX_BODY = 64 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024
 UPLOAD_DIRNAME = "uploads"
 HUMAN_AUTHOR = "human"
+STALE_SOURCES = ("server.py", "webui.py")
+SERVER_STARTED_AT = time.time()
+
+
+def restart_status() -> dict:
+    """Report server source files changed after this process started."""
+    stale = []
+    for name in STALE_SOURCES:
+        try:
+            mtime = (HERE / name).stat().st_mtime
+        except OSError:
+            continue
+        if mtime > SERVER_STARTED_AT + 0.5:
+            stale.append(name)
+    return {"needed": bool(stale), "files": stale}
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -813,6 +829,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             port = self.server.server_address[1]
             board = self.board
+            restart = restart_status()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -822,6 +839,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "url": board_url(port=port),
                     "db": str(board.DB_PATH),
                     "meta": _json_meta(board, port),
+                    "restart_needed": restart["needed"],
+                    "stale_files": restart["files"],
                 },
             )
             return
@@ -999,8 +1018,33 @@ class BoardHandler(BaseHTTPRequestHandler):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             installer = load_hook_installer()
             hooks = [installer.hook_status(client) for client in installer.HOOK_CLIENTS]
-            self._send_json(HTTPStatus.OK, {"ok": True, "hooks": hooks})
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "hooks": hooks, "features": self.board.read_hook_features()},
+            )
             return
+
+        if parts == ["api", "hooks", "features"]:
+            if method == "GET":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "features": self.board.read_hook_features(),
+                        "defaults": self.board.HOOK_FEATURE_DEFAULTS,
+                    },
+                )
+                return
+            if method == "PATCH":
+                body = self._read_json()
+                patch = body.get("features", body) if isinstance(body, dict) else body
+                try:
+                    features = self.board.update_hook_features(patch)
+                except self.board.BoardError as exc:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+                self._send_json(HTTPStatus.OK, {"ok": True, "features": features})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
         if len(parts) == 4 and parts[:2] == ["api", "hooks"] and parts[3] == "install":
             if method != "POST":
@@ -1714,12 +1758,15 @@ class BoardHandler(BaseHTTPRequestHandler):
         )
 
         port = self.server.server_address[1]
+        restart = restart_status()
         state = {
             "ok": True,
             "version": board.VERSION,
             "now": board._now_iso(),
             "url": board_url(port=port),
             "meta": _json_meta(board, port),
+            "restart_needed": restart["needed"],
+            "stale_files": restart["files"],
             "projects": projects,
             "rooms": rooms,
             "room": None,
