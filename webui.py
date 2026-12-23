@@ -1194,7 +1194,11 @@ class BoardHandler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "projects":
             if method == "PATCH":
                 body = self._read_json()
-                args = {"project": parts[2], "author": body.get("author") or HUMAN_AUTHOR}
+                args = {
+                    "project": parts[2],
+                    "author": body.get("author") or HUMAN_AUTHOR,
+                    "_webui_human": True,
+                }
                 for key in ("name", "purpose", "root_path", "session"):
                     if key in body and body[key] is not None:
                         args[key] = body[key]
@@ -1239,7 +1243,11 @@ class BoardHandler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "rooms":
             if method == "PATCH":
                 body = self._read_json()
-                args = {"room": parts[2], "author": body.get("author") or HUMAN_AUTHOR}
+                args = {
+                    "room": parts[2],
+                    "author": body.get("author") or HUMAN_AUTHOR,
+                    "_webui_human": True,
+                }
                 if "purpose" in body:
                     args["purpose"] = body["purpose"]
                 if body.get("session") is not None:

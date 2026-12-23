@@ -1576,6 +1576,38 @@ class MasterGitChatTest(MasterServiceTestCase):
 
 
 class WebApiTest(MasterServiceTestCase):
+    def test_webui_directive_edits_work_without_live_human_session(self):
+        stale = board._now_iso(-board.SESSION_LEASE_S - 60)
+
+        def expire_human(con):
+            con.execute("UPDATE members SET seen_at = ? WHERE author = 'human'", (stale,))
+
+        with self.running_server(with_master=False) as (base, httpd):
+            board._write(expire_human)
+            status, data = self.http_request(
+                base,
+                "PATCH",
+                "/api/projects/proj",
+                {"author": "human", "session": "web-test", "name": "Renamed board"},
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["data"]["project"]["name"], "Renamed board")
+            row = self.query(
+                "SELECT session, seen_at FROM members WHERE author = 'human' AND room = 'room1'"
+            )[0]
+            self.assertEqual(row["session"], "web-test")
+            self.assertGreater(row["seen_at"], stale)
+
+            board._write(expire_human)
+            status, data = self.http_request(
+                base,
+                "PATCH",
+                "/api/rooms/room1",
+                {"author": "human", "session": "web-test", "purpose": "new directive"},
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["data"]["purpose"], "new directive")
+
     def test_owned_endpoints_lifecycle(self):
         self.write_providers('[providers.fake]\nreplies = ["brief reply", "api reply"]\ntotal_tokens = [20, 31]\n')
         self.enable_fake(max_agents=3, per_project=2)

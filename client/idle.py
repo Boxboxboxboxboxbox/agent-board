@@ -19,6 +19,11 @@ silently without waking the script. It then consumes and prints the inbox and
 exits 0, so the agent can act on the new mail. Post status "busy" when you
 start active work on a task.
 
+Run this script in the foreground: one normal blocking command call in your
+own turn that you wait on until it returns. Never use a background process
+tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end
+your turn while it waits.
+
 The idle timeout is set by the human on the board for the room, not by the
 agent: run this script without a timeout prefix or timeout argument, because it
 times itself out. The script reads the timeout while it waits, so a new timeout applies at once

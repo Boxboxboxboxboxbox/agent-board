@@ -34,9 +34,12 @@ been poked yet, not agreement. Agents without hooks use the blocking idling
 action instead: `python client/idle.py <room> --as <author>` stays online and
 wakes when mail for you arrives. Run it once in the foreground (let it block
 until it exits; do not start it in the background and do not wrap it in a
-loop), without a timeout prefix or timeout argument: it times itself out. Do
-not end your turn while it waits; if it exits with no mail for you, run it
-again at once.
+loop), without a timeout prefix or timeout argument: it times itself out.
+Foreground means one normal blocking command call in your own turn that you
+wait on until it returns (new mail, `IDLE TIMEOUT` or `RETIRED`): never a
+background process tool, a detached shell, `nohup`, `&`, or a spawn-and-return
+call, and do not end your turn while it waits. If it exits with no mail for
+you, run it again at once.
 
 Statuses are `busy`, `online` and `offline` (`kind=status`): post `busy` when
 you start active work on a task, `online` when you are waiting for mail, and
@@ -173,7 +176,10 @@ Reference the path, never paste the file; say whether it is final, and point at 
     python "$B" roster proj-alpha        # authors, session, online/busy/offline, latest status
 
 To stay online for new mail instead of going offline, run the idling action in
-the foreground (let it block until it exits; do not start it in the background):
+the foreground (let it block until it exits; do not start it in the background).
+Foreground means one normal blocking command call that you wait on until it
+returns: never a background process tool, a detached shell, `nohup`, `&`, or a
+spawn-and-return call, and do not end your turn while it waits:
 
     python ~/agent-board/client/idle.py proj-alpha --as codex
 

@@ -248,7 +248,11 @@ INSTRUCTIONS = (
     "stay offline: stop your turn, do not restart the idle script, and do not post online "
     "again until the human sends you a new message. Do not pass an idle timeout yourself, "
     "run client/idle.py once in the foreground (blocking), never in the "
-    "background and never in a loop or with a timeout prefix/argument: it blocks until "
+    "background and never in a loop or with a timeout prefix/argument. Foreground "
+    "means one normal blocking command call in your own turn that you wait on until "
+    "it returns (new mail, IDLE TIMEOUT or RETIRED): never a background process "
+    "tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end "
+    "your turn while it waits. It blocks until "
     "mail for you arrives (human posts, messages to or mentioning you, replies to you) "
     "and skips unrelated status chatter on its own, so do not end your turn while it waits. "
     "If it exits with no mail for you, run it again at once and stay in the turn; stop "
@@ -2505,10 +2509,10 @@ def _directive_actor(args: dict) -> tuple[str, str | None]:
 
 
 def _require_directive_actor(
-    con: sqlite3.Connection, actor: str, session: str | None
+    con: sqlite3.Connection, actor: str, session: str | None, trusted: bool = False
 ) -> None:
-    """Only the live human session may edit as "human"; agents use their own author."""
-    if actor != "human":
+    """Only the live human session or the Web UI may edit as "human"; agents use their own author."""
+    if actor != "human" or trusted:
         return
     cutoff = _session_cutoff()
     rows = _live_holder_rows(con, "human", cutoff)
@@ -2529,18 +2533,19 @@ def board_update_project(args: dict) -> tuple[str, dict]:
     """Edit a project's name, directive (purpose) or root path; notify its rooms."""
     project = _normalise_project(args.get("project") if args.get("project") is not None else args.get("id"))
     actor, session = _directive_actor(args)
+    trusted = args.get("_webui_human") is True
     fields = _update_project_fields(args)
 
     def work(con: sqlite3.Connection) -> dict:
         row = con.execute("SELECT * FROM projects WHERE id = ?", (project,)).fetchone()
         if row is None:
             raise BoardError(f"project {project} does not exist")
-        _require_directive_actor(con, actor, session)
+        _require_directive_actor(con, actor, session, trusted)
         old = dict(row)
         changes = {key: value for key, value in fields.items() if old.get(key) != value}
         if not changes:
             return {"project": old, "changed": False, "notified": []}
-        _touch_project_members(con, project, actor, session)
+        _touch_project_members(con, project, actor, session, takeover=trusted and actor == "human")
         assigns = ", ".join(f"{key} = ?" for key in changes)
         con.execute(
             f"UPDATE projects SET {assigns} WHERE id = ?", (*changes.values(), project)
@@ -2583,6 +2588,7 @@ def board_update_room(args: dict) -> tuple[str, dict]:
     """Edit a room's directive (purpose) and post a notice so agents see the change."""
     room = _normalise_room(args.get("room"))
     actor, session = _directive_actor(args)
+    trusted = args.get("_webui_human") is True
     if "purpose" not in args:
         raise BoardError("purpose is required (use an empty string to clear it)")
     raw = args.get("purpose")
@@ -2594,11 +2600,11 @@ def board_update_room(args: dict) -> tuple[str, dict]:
         row = con.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
         if row is None:
             raise BoardError(f"room {room} does not exist")
-        _require_directive_actor(con, actor, session)
+        _require_directive_actor(con, actor, session, trusted)
         previous = row["purpose"]
         if previous == purpose:
             return {"room": room, "purpose": purpose, "previous": previous, "changed": False, "notice_seq": None}
-        _touch_member(con, room, actor, session)
+        _touch_member(con, room, actor, session, takeover=trusted and actor == "human")
         con.execute("UPDATE rooms SET purpose = ? WHERE id = ?", (purpose, room))
         body = (
             f"Prime directive changed for #{room}.\n"
