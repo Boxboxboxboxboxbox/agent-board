@@ -43,18 +43,18 @@ const TAB_COPY = {
 };
 
 const ACCENTS = [
-  { id: 'neon', name: 'Neon green', color: '#c6ff4a' },
   { id: 'blue', name: 'Electric blue', color: '#5aa7ff' },
+  { id: 'neon', name: 'Neon green', color: '#c6ff4a' },
   { id: 'violet', name: 'Violet', color: '#b18cff' },
   { id: 'sunset', name: 'Sunset', color: '#ffb347' },
-  { id: 'pink', name: 'Hot pink', color: '#ff7cbc' },
+  { id: 'red', name: 'Red', color: '#ff5c5c' },
   { id: 'aqua', name: 'Aqua', color: '#3fe3e0' },
 ];
 
 function faviconHref(color) {
   const svg =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">' +
-    '<rect width="36" height="36" rx="9" fill="#070b12"/>' +
+    '<rect width="36" height="36" rx="9" fill="#06080c"/>' +
     `<rect x="3" y="3" width="30" height="30" rx="9" fill="none" stroke="${color}" stroke-width="1.6"/>` +
     `<g fill="${color}"><circle cx="12" cy="12" r="2.4"/><circle cx="24" cy="12" r="2.4"/>` +
     '<circle cx="12" cy="24" r="2.4"/><circle cx="24" cy="24" r="2.4"/></g>' +
@@ -85,7 +85,7 @@ const state = {
   shutdownArmTimer: null,
   brandOpen: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
-  accent: localStorage.getItem('ab-accent') || 'neon',
+  accent: localStorage.getItem('ab-accent') || 'blue',
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
   glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
   roomsSig: '',
@@ -6288,15 +6288,18 @@ function applyTheme(theme) {
   $('#theme-toggle').setAttribute('aria-label', `Switch to ${next} mode`);
 }
 
-function applyAccent(accent) {
-  const known = ACCENTS.some((item) => item.id === accent) ? accent : 'neon';
+function applyAccent(accent, chosen = false) {
+  if (chosen) localStorage.setItem('ab-accent-chosen', '1');
+  let migrated = accent === 'pink' ? 'red' : accent;
+  if (migrated === 'neon' && localStorage.getItem('ab-accent-chosen') !== '1') migrated = 'blue';
+  const known = ACCENTS.some((item) => item.id === migrated) ? migrated : 'blue';
   state.accent = known;
   document.documentElement.dataset.accent = known;
   localStorage.setItem('ab-accent', known);
   const entry = ACCENTS.find((item) => item.id === known) || ACCENTS[0];
   const name = entry.name;
   const icon = document.querySelector('link[rel="icon"]');
-  if (icon) icon.setAttribute('href', known === 'neon' ? '/favicon.svg' : faviconHref(entry.color));
+  if (icon) icon.setAttribute('href', known === 'blue' ? '/favicon.svg' : faviconHref(entry.color));
   const nameEl = $('#accent-name');
   if (nameEl) nameEl.textContent = name;
   for (const button of document.querySelectorAll('#accent-picker .accent-swatch')) {
@@ -10065,7 +10068,7 @@ function bindEvents() {
   if (accentPicker) {
     accentPicker.addEventListener('click', (event) => {
       const button = event.target.closest && event.target.closest('.accent-swatch');
-      if (button) applyAccent(button.dataset.accent);
+      if (button) applyAccent(button.dataset.accent, true);
     });
     accentPicker.addEventListener('keydown', (event) => {
       const dir =
@@ -10080,7 +10083,7 @@ function bindEvents() {
       event.preventDefault();
       const current = Math.max(0, buttons.findIndex((b) => b.dataset.accent === state.accent));
       const next = buttons[(current + dir + buttons.length) % buttons.length];
-      applyAccent(next.dataset.accent);
+      applyAccent(next.dataset.accent, true);
       next.focus();
     });
   }
@@ -10720,7 +10723,7 @@ function initCodeFx() {
   let noise = new Uint8Array(0);
   const owner = new Int32Array(RING).fill(-1);
   let paletteKey = '';
-  let palette = { bright: '#d7ff75', dim: '#a6d83e' };
+  let palette = { bright: '#7dbcff', dim: '#5aa7ff' };
   let dirty = null;
   let enabled = state.codeFx !== false;
   let rafId = 0;
@@ -10728,19 +10731,19 @@ function initCodeFx() {
 
   function refreshPalette() {
     const theme = document.documentElement.dataset.theme || 'dark';
-    const accent = document.documentElement.dataset.accent || 'neon';
+    const accent = document.documentElement.dataset.accent || 'blue';
     const key = `${theme}:${accent}`;
     if (key === paletteKey) return;
     paletteKey = key;
     const style = getComputedStyle(document.documentElement);
     const read = (name, fallback) => (style.getPropertyValue(name) || '').trim() || fallback;
     if (theme === 'light') {
-      const ink = read('--accent-text', '#3a6400');
+      const ink = read('--accent-text', '#1a5fae');
       palette = { bright: ink, dim: ink };
     } else {
       palette = {
-        bright: read('--accent-strong', '#d7ff75'),
-        dim: read('--accent', '#c6ff4a'),
+        bright: read('--accent-strong', '#7dbcff'),
+        dim: read('--accent', '#5aa7ff'),
       };
     }
   }

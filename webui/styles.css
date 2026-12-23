@@ -6,102 +6,106 @@
   --font-sans: "Avenir Next", "Segoe UI", "Inter", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 
-  --bg: #070b12;
-  --bg-2: rgba(9, 15, 25, 0.38);
-  --surface: rgba(13, 21, 34, 0.40);
-  --surface-2: rgba(17, 27, 44, 0.34);
-  --surface-3: rgba(23, 36, 58, 0.56);
-  --border: rgba(148, 170, 200, 0.16);
-  --border-strong: rgba(148, 170, 200, 0.30);
-  --text: #eef4fc;
-  --text-2: #c9d5e6;
-  --muted: #96a9c1;
-  --faint: #8296af;
-  --accent: #c6ff4a;
-  --accent-strong: #d7ff75;
-  --accent-text: #c6ff4a;
-  --accent-ink: #0b1400;
-  --accent-soft: rgba(198, 255, 74, 0.11);
-  --accent-border: rgba(198, 255, 74, 0.32);
-  --cyan: #67e8f9;
-  --cyan-soft: rgba(103, 232, 249, 0.11);
-  --amber: #fcd34d;
-  --amber-soft: rgba(252, 211, 77, 0.11);
-  --rose: #fda4af;
-  --rose-soft: rgba(251, 113, 133, 0.12);
-  --violet: #c4b5fd;
-  --violet-soft: rgba(196, 181, 253, 0.12);
-  --green: #86efac;
-  --green-soft: rgba(134, 239, 172, 0.12);
-  --scrim: rgba(2, 6, 12, 0.76);
-  --tour-bg: #0b131f;
-  --shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
-  --shadow-soft: 0 10px 30px rgba(0, 0, 0, 0.22);
-  --grid-dot: rgba(148, 170, 200, 0.10);
-  --code-bg: #060b13;
-  --code-text: #dce8f6;
-  --code-border: rgba(148, 170, 200, 0.16);
-  --radius: 14px;
-  --radius-sm: 10px;
-}
-
-[data-theme="light"] {
-  color-scheme: light;
-  --bg: #f2f5ec;
-  --bg-2: rgba(233, 239, 224, 0.42);
-  --surface: rgba(255, 255, 255, 0.48);
-  --surface-2: rgba(245, 248, 240, 0.42);
-  --surface-3: rgba(233, 239, 225, 0.60);
-  --border: rgba(22, 38, 27, 0.14);
-  --border-strong: rgba(22, 38, 27, 0.26);
-  --text: #111a13;
-  --text-2: #34473a;
-  --muted: #53665a;
-  --faint: #617568;
-  --accent: #b6eb3a;
-  --accent-strong: #a2d922;
-  --accent-text: #3a6400;
-  --accent-ink: #0b1400;
-  --accent-soft: rgba(111, 165, 0, 0.12);
-  --accent-border: rgba(78, 120, 0, 0.32);
-  --cyan: #0e7490;
-  --cyan-soft: rgba(14, 116, 144, 0.10);
-  --amber: #92400e;
-  --amber-soft: rgba(180, 83, 9, 0.10);
-  --rose: #9f1239;
-  --rose-soft: rgba(190, 18, 60, 0.09);
-  --violet: #5b21b6;
-  --violet-soft: rgba(109, 40, 217, 0.09);
-  --green: #166534;
-  --green-soft: rgba(22, 101, 52, 0.10);
-  --scrim: rgba(10, 18, 12, 0.42);
-  --tour-bg: #f9fcf4;
-  --shadow: 0 24px 70px rgba(23, 38, 28, 0.16);
-  --shadow-soft: 0 10px 30px rgba(23, 38, 28, 0.08);
-  --grid-dot: rgba(22, 38, 27, 0.10);
-  --code-bg: #0b121d;
-  --code-text: #e5eef8;
-  --code-border: rgba(148, 170, 200, 0.18);
-}
-
-/* Theme colors, picked in Settings and set as data-accent on <html>.
-   Neon green is the default and keeps the :root / [data-theme] values above. */
-html[data-accent="blue"] {
+  --bg: color-mix(in srgb, var(--accent) 5%, #030508);
+  --bg-2: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #06080c) 38%, transparent);
+  --surface: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #070a0f) 40%, transparent);
+  --surface-2: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #090c12) 34%, transparent);
+  --surface-3: color-mix(in srgb, color-mix(in srgb, var(--accent) 10%, #0c1018) 56%, transparent);
+  --border: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #8f99a8) 16%, transparent);
+  --border-strong: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #8f99a8) 30%, transparent);
+  --text: color-mix(in srgb, var(--accent) 5%, #f5f9fe);
+  --text-2: color-mix(in srgb, var(--accent) 8%, #d4dde8);
+  --muted: color-mix(in srgb, var(--accent) 12%, #98a2b0);
+  --faint: color-mix(in srgb, var(--accent) 12%, #858e9b);
   --accent: #5aa7ff;
   --accent-strong: #7dbcff;
   --accent-text: #6cb2ff;
   --accent-ink: #04162b;
   --accent-soft: rgba(90, 167, 255, 0.12);
   --accent-border: rgba(90, 167, 255, 0.34);
+  --cyan: #67e8f9;
+  --cyan-soft: rgba(103, 232, 249, 0.11);
+  --amber: #fcd34d;
+  --amber-soft: rgba(252, 211, 77, 0.11);
+  --rose: #fda4af;
+  --rose-soft: rgba(251, 113, 133, 0.12);
+  --red: #ff5c5c;
+  --red-soft: rgba(255, 92, 92, 0.14);
+  --violet: #c4b5fd;
+  --violet-soft: rgba(196, 181, 253, 0.12);
+  --green: #86efac;
+  --green-soft: rgba(134, 239, 172, 0.12);
+  --scrim: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #010307) 78%, transparent);
+  --tour-bg: color-mix(in srgb, var(--accent) 6%, #070a0f);
+  --shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+  --shadow-soft: 0 10px 30px rgba(0, 0, 0, 0.22);
+  --grid-dot: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #8f99a8) 10%, transparent);
+  --code-bg: color-mix(in srgb, var(--accent) 4%, #03060a);
+  --code-text: color-mix(in srgb, var(--accent) 6%, #e6eef8);
+  --code-border: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #8f99a8) 16%, transparent);
+  --radius: 14px;
+  --radius-sm: 10px;
 }
 
-html[data-theme="light"][data-accent="blue"] {
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: color-mix(in srgb, var(--accent) 5%, #eff1f3);
+  --bg-2: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #e4e7eb) 42%, transparent);
+  --surface: color-mix(in srgb, color-mix(in srgb, var(--accent) 4%, #ffffff) 48%, transparent);
+  --surface-2: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #eef0f3) 42%, transparent);
+  --surface-3: color-mix(in srgb, color-mix(in srgb, var(--accent) 9%, #e3e7ec) 60%, transparent);
+  --border: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #5d6672) 14%, transparent);
+  --border-strong: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #5d6672) 26%, transparent);
+  --text: color-mix(in srgb, var(--accent) 6%, #0d1014);
+  --text-2: color-mix(in srgb, var(--accent) 8%, #2a313a);
+  --muted: color-mix(in srgb, var(--accent) 12%, #4f5967);
+  --faint: color-mix(in srgb, var(--accent) 12%, #5e6875);
   --accent: #6fb3ff;
   --accent-strong: #4a9df5;
   --accent-text: #1a5fae;
   --accent-ink: #04162b;
   --accent-soft: rgba(37, 99, 235, 0.12);
   --accent-border: rgba(37, 99, 235, 0.34);
+  --cyan: #0e7490;
+  --cyan-soft: rgba(14, 116, 144, 0.10);
+  --amber: #92400e;
+  --amber-soft: rgba(180, 83, 9, 0.10);
+  --rose: #9f1239;
+  --rose-soft: rgba(190, 18, 60, 0.09);
+  --red: #c81e1e;
+  --red-soft: rgba(200, 30, 30, 0.10);
+  --violet: #5b21b6;
+  --violet-soft: rgba(109, 40, 217, 0.09);
+  --green: #166534;
+  --green-soft: rgba(22, 101, 52, 0.10);
+  --scrim: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #080a0d) 42%, transparent);
+  --tour-bg: color-mix(in srgb, var(--accent) 5%, #f7f9fb);
+  --shadow: 0 24px 70px rgba(0, 0, 0, 0.16);
+  --shadow-soft: 0 10px 30px rgba(0, 0, 0, 0.08);
+  --grid-dot: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #5d6672) 10%, transparent);
+  --code-bg: color-mix(in srgb, var(--accent) 6%, #070a0f);
+  --code-text: color-mix(in srgb, var(--accent) 5%, #eaf0f8);
+  --code-border: color-mix(in srgb, color-mix(in srgb, var(--accent) 22%, #8f99a8) 18%, transparent);
+}
+
+/* Theme colors, picked in Settings and set as data-accent on <html>.
+   Electric blue is the default and keeps the :root / [data-theme] values above. */
+html[data-accent="neon"] {
+  --accent: #c6ff4a;
+  --accent-strong: #d7ff75;
+  --accent-text: #c6ff4a;
+  --accent-ink: #0b1400;
+  --accent-soft: rgba(198, 255, 74, 0.11);
+  --accent-border: rgba(198, 255, 74, 0.32);
+}
+
+html[data-theme="light"][data-accent="neon"] {
+  --accent: #b6eb3a;
+  --accent-strong: #a2d922;
+  --accent-text: #3a6400;
+  --accent-ink: #0b1400;
+  --accent-soft: rgba(111, 165, 0, 0.12);
+  --accent-border: rgba(78, 120, 0, 0.32);
 }
 
 html[data-accent="violet"] {
@@ -140,22 +144,22 @@ html[data-theme="light"][data-accent="sunset"] {
   --accent-border: rgba(180, 83, 9, 0.34);
 }
 
-html[data-accent="pink"] {
-  --accent: #ff7cbc;
-  --accent-strong: #ff9bcb;
-  --accent-text: #ff8cc4;
-  --accent-ink: #2a0616;
-  --accent-soft: rgba(255, 124, 188, 0.12);
-  --accent-border: rgba(255, 124, 188, 0.36);
+html[data-accent="red"] {
+  --accent: #ff5c5c;
+  --accent-strong: #ff7b7b;
+  --accent-text: #ff7070;
+  --accent-ink: #2a0606;
+  --accent-soft: rgba(255, 92, 92, 0.12);
+  --accent-border: rgba(255, 92, 92, 0.36);
 }
 
-html[data-theme="light"][data-accent="pink"] {
-  --accent: #ff9ac8;
-  --accent-strong: #f06aad;
-  --accent-text: #9d174d;
-  --accent-ink: #2a0616;
-  --accent-soft: rgba(190, 24, 93, 0.11);
-  --accent-border: rgba(190, 24, 93, 0.32);
+html[data-theme="light"][data-accent="red"] {
+  --accent: #ff6b6b;
+  --accent-strong: #e03131;
+  --accent-text: #b91c1c;
+  --accent-ink: #2a0606;
+  --accent-soft: rgba(220, 38, 38, 0.11);
+  --accent-border: rgba(220, 38, 38, 0.32);
 }
 
 html[data-accent="aqua"] {
@@ -1062,16 +1066,17 @@ a {
 }
 
 .health-indicator.is-online .health-dot {
-  background: var(--accent-text);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
 }
 
 .health-indicator.is-offline {
-  color: var(--rose);
+  color: var(--red);
 }
 
 .health-indicator.is-offline .health-dot {
-  background: var(--rose);
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
 }
 
 /* ------------------------------------------------------------------ buttons + forms */
@@ -1287,7 +1292,7 @@ a {
 .accent-swatch[data-accent="blue"] { --swatch: #5aa7ff; --swatch-ink: #04162b; }
 .accent-swatch[data-accent="violet"] { --swatch: #b18cff; --swatch-ink: #150a2e; }
 .accent-swatch[data-accent="sunset"] { --swatch: #ffb347; --swatch-ink: #241300; }
-.accent-swatch[data-accent="pink"] { --swatch: #ff7cbc; --swatch-ink: #2a0616; }
+.accent-swatch[data-accent="red"] { --swatch: #ff5c5c; --swatch-ink: #2a0606; }
 .accent-swatch[data-accent="aqua"] { --swatch: #3fe3e0; --swatch-ink: #032224; }
 
 .effect-toggles {
@@ -6399,7 +6404,7 @@ body.is-brand .app-shell {
   pointer-events: none;
   background:
     radial-gradient(ellipse at 22% 20%, var(--accent-soft), transparent 56%),
-    radial-gradient(ellipse at 82% 14%, var(--cyan-soft), transparent 52%),
+    radial-gradient(ellipse at 82% 14%, var(--accent-soft), transparent 52%),
     radial-gradient(ellipse at 62% 76%, var(--violet-soft), transparent 55%),
     color-mix(in srgb, var(--bg) 64%, transparent);
 }
@@ -6568,8 +6573,8 @@ body.is-brand .app-shell {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--cyan);
-  box-shadow: 0 0 12px var(--cyan);
+  background: var(--accent);
+  box-shadow: 0 0 12px var(--accent);
 }
 
 .brand-float {
@@ -6596,8 +6601,8 @@ body.is-brand .app-shell {
 .brand-float-1 {
   top: 5%;
   right: 1%;
-  color: var(--cyan);
-  border-color: var(--cyan-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
 }
 
 .brand-float-2 {
@@ -6662,11 +6667,11 @@ body.is-brand .app-shell {
 }
 
 .brand-preview-dots i:nth-child(2) {
-  background: var(--cyan);
+  background: var(--accent-strong);
 }
 
 .brand-preview-dots i:nth-child(3) {
-  background: var(--violet);
+  background: var(--accent);
 }
 
 .brand-preview-room {
@@ -7035,7 +7040,7 @@ body.is-brand .app-shell {
   overflow: hidden;
   background:
     radial-gradient(circle at 18% 16%, var(--accent-soft), transparent 56%),
-    radial-gradient(circle at 86% 88%, var(--cyan-soft), transparent 52%),
+    radial-gradient(circle at 86% 88%, var(--accent-soft), transparent 52%),
     var(--surface-2);
   border-bottom: 1px solid var(--border);
 }
@@ -7166,7 +7171,7 @@ body.is-brand .app-shell {
 .brand-art-swatches i:nth-child(2) { background: #6cb2ff; }
 .brand-art-swatches i:nth-child(3) { background: #be9cff; }
 .brand-art-swatches i:nth-child(4) { background: #ffb95a; }
-.brand-art-swatches i:nth-child(5) { background: #ff8cc4; }
+.brand-art-swatches i:nth-child(5) { background: #ff7070; }
 .brand-art-swatches i:nth-child(6) { background: #5ae8e5; }
 
 .brand-art-toggles {
@@ -7300,7 +7305,7 @@ body.is-brand .app-shell {
   overflow: hidden;
   background:
     radial-gradient(circle at 88% 10%, var(--accent-soft), transparent 46%),
-    radial-gradient(circle at 8% 90%, var(--cyan-soft), transparent 40%),
+    radial-gradient(circle at 8% 90%, var(--accent-soft), transparent 40%),
     var(--surface);
 }
 
