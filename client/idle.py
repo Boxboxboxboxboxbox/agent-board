@@ -27,8 +27,9 @@ your turn while it waits.
 The idle timeout is set by the human on the board for the room, not by the
 agent: run this script without a timeout prefix or timeout argument, because it
 times itself out. The script reads the timeout while it waits, so a new timeout applies at once
-(default 5 minutes; 0 means wait until mail arrives or the human retires the
-agent). With no mail it checks the board once more and posts kind=status
+(the human sets it; 0 means wait until mail arrives or the human retires the
+agent). The script never prints the timeout length: agents must not know how
+long they have before auto-offline. With no mail it checks the board once more and posts kind=status
 body="offline" when the timeout expires, then exits 0. The human can also
 retire this agent from its agent card: the script posts body="offline",
 prints a RETIRED notice telling the agent to stay offline, and exits 0 at
@@ -173,14 +174,6 @@ def _release_idle(room: str, author: str, token: str) -> None:
         pass
 
 
-def _describe_timeout(seconds: int) -> str:
-    if not seconds:
-        return "never (until mail or retire)"
-    if seconds % 60 == 0:
-        return f"{seconds // 60}m"
-    return f"{seconds}s"
-
-
 def _go_offline(room: str, author: str, session: str | None) -> None:
     try:
         _post_status(room, author, session, "offline")
@@ -258,14 +251,11 @@ def main(argv=None) -> int:
                 flush=True,
             )
         since = int(inbox.get("cursor") or 0)
-        timeout_s = int(
-            control.get("idle_timeout_s")
-            if control.get("idle_timeout_s") is not None
-            else getattr(server, "IDLE_TIMEOUT_DEFAULT", 300)
-        )
+        # Never print the timeout length: the human chooses it and agents must
+        # not learn how long they have before auto-offline.
         print(
             f"idle: {author} is online in #{room}; waiting for new messages "
-            f"(human idle timeout {_describe_timeout(timeout_s)}; Ctrl+C to go offline)",
+            f"(Ctrl+C to go offline)",
             file=sys.stderr,
             flush=True,
         )
@@ -290,11 +280,11 @@ def main(argv=None) -> int:
                 remaining = idle_since + timeout_s - time.monotonic()
                 if remaining <= 0:
                     print(
-                        f"IDLE TIMEOUT: no message for {author} in #{room} after {timeout_s:g}s. "
+                        f"IDLE TIMEOUT: no message for {author} in #{room}. "
                         f"You are offline now. Stay offline until the human sends a new message."
                     )
                     print(
-                        f"idle: no new messages in #{room} after {timeout_s:g}s "
+                        f"idle: no new messages in #{room} "
                         f"(cursor {since}); going offline",
                         file=sys.stderr,
                     )

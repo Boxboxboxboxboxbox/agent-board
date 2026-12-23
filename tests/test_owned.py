@@ -476,6 +476,8 @@ class PresenceTest(MasterServiceTestCase):
         out, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, (out, err))
         self.assertIn("online in #room1", err)
+        self.assertNotIn("human idle timeout", err)
+        self.assertNotIn("2s", err)
         entry = self.roster_entry("idler-1")
         self.assertFalse(entry["online"], entry)
         self.assertFalse(entry["idle_live"], entry)
@@ -549,6 +551,9 @@ class PresenceTest(MasterServiceTestCase):
         out, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, (out, err))
         self.assertIn("IDLE TIMEOUT: no message for idler-6", out)
+        self.assertNotIn("after 1", out)
+        self.assertNotIn("after 1", err)
+        self.assertNotIn("1s", err)
 
 
 class ProvidersFileTest(MasterServiceTestCase):
