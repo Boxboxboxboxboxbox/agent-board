@@ -1030,6 +1030,37 @@ def _body_arg(args: dict) -> str:
     return body
 
 
+STATUS_STATES = ("online", "busy", "offline")
+
+
+def _status_state(body: str) -> str:
+    """Return online/busy/offline for a status body, or "" when it is free text."""
+    text = " ".join(str(body or "").split()).strip()
+    if not text:
+        return ""
+    first = text.split(" ", 1)[0].lower()
+    if first in STATUS_STATES:
+        return first
+    prefixed = re.match(
+        r"^(?:.*?\s+)?status\s*:\s*(online|busy|offline)\b", text, re.IGNORECASE
+    )
+    return prefixed.group(1).lower() if prefixed else ""
+
+
+def _normalise_status_body(author: str, body: str) -> str:
+    """Turn bodies like "worker-1 status: offline" into the plain status word."""
+    text = " ".join(str(body or "").split())
+    match = re.match(
+        r"^(?:(?:@?)" + re.escape(author) + r"\s+)?status\s*:\s*(online|busy|offline)\b\s*(.*)$",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return text
+    state, rest = match.group(1).lower(), match.group(2).strip()
+    return f"{state} {rest}".strip()
+
+
 def _refs_arg(args: dict):
     value = args.get("refs")
     if value is None or value == "" or value == []:
@@ -1692,6 +1723,8 @@ def board_post(args: dict) -> str:
     author = _normalise_author(args.get("author"))
     kind = _kind_arg(args)
     body = _body_arg(args)
+    if kind == "status":
+        body = _normalise_status_body(author, body)
     refs = _refs_arg(args)
     reply_raw = args.get("reply_to")
     reply_to = None if reply_raw is None or reply_raw == "" else _int_arg(args, "reply_to", minimum=1)
@@ -1709,6 +1742,32 @@ def board_post(args: dict) -> str:
                 "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
                 (room, author),
             )
+            state = _status_state(body)
+            if state:
+                previous = con.execute(
+                    "SELECT seq, author, kind, body FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
+                    (room,),
+                ).fetchone()
+                if (
+                    previous is not None
+                    and previous["author"] == author
+                    and previous["kind"] == "status"
+                    and _status_state(previous["body"]) == state
+                ):
+                    # The room already ends with this author in this state (for
+                    # example idle.py posts offline, then the agent posts offline
+                    # again). Do not add a second status line.
+                    released = (
+                        _release_author_claims(con, _project_for_room(con, room), author)
+                        if state == "offline"
+                        else []
+                    )
+                    return {
+                        "seq": int(previous["seq"]),
+                        "unread": _unread(con, room, author, member["cursor"]),
+                        "released_claims": released,
+                        "deduped": True,
+                    }
         reply_row = None
         if reply_to is not None:
             reply_row = con.execute(
@@ -1746,7 +1805,10 @@ def board_post(args: dict) -> str:
 
     facts = _write(work)
     seq = facts["seq"]
-    text = f"posted [{seq}] {kind} in {room} as {author}" + (f" to {to}" if to else "")
+    if facts.get("deduped"):
+        text = f"status is already current in {room} as {author} ([{seq}]); skipped duplicate"
+    else:
+        text = f"posted [{seq}] {kind} in {room} as {author}" + (f" to {to}" if to else "")
     if facts["unread"]:
         text += f"\n{facts['unread']} unread for {author}: call board_inbox before you finish"
     released_claims = facts.get("released_claims") or []
@@ -1764,6 +1826,7 @@ def board_post(args: dict) -> str:
         "to": to,
         "unread": facts["unread"],
         "released_claims": released_claims,
+        "deduped": bool(facts.get("deduped")),
     }
     return text, payload
 
@@ -2194,7 +2257,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
                     entry["busy"] = False
             else:
                 entry["owned"] = False
-                label = " ".join((status_text or "").split()).lower()
+                label = _status_state(status_text)
                 fresh_seen = bool(entry.get("seen_at")) and entry["seen_at"] > lease_cutoff
                 fresh_online = entry["session_live"] if session else fresh_seen
                 if entry.get("retire_requested_at"):

@@ -263,6 +263,79 @@ class PresenceTest(MasterServiceTestCase):
                 return entry
         return None
 
+    def test_duplicate_status_posts_are_collapsed(self):
+        board.board_join({"room": "room1", "author": "worker-9", "project": "proj"})
+        text, payload = board.board_post(
+            {"room": "room1", "author": "worker-9", "kind": "status", "body": "offline"}
+        )
+        self.assertFalse(payload.get("deduped"), payload)
+        first_seq = payload["seq"]
+        text, payload = board.board_post(
+            {"room": "room1", "author": "worker-9", "kind": "status", "body": "offline"}
+        )
+        self.assertTrue(payload.get("deduped"), payload)
+        self.assertEqual(payload["seq"], first_seq, payload)
+        self.assertIn("skipped duplicate", text)
+        # "<name> status: offline" is stored and treated as the plain status word.
+        text, payload = board.board_post(
+            {
+                "room": "room1",
+                "author": "worker-9",
+                "kind": "status",
+                "body": "worker-9 status: offline",
+            }
+        )
+        self.assertTrue(payload.get("deduped"), payload)
+        rows = self.query(
+            "SELECT seq, body FROM messages WHERE room = 'room1' AND author = 'worker-9' "
+            "AND kind = 'status' ORDER BY seq"
+        )
+        self.assertEqual([row["body"] for row in rows], ["offline"])
+        # After another message, the next offline post shows again, normalized.
+        board.board_post(
+            {"room": "room1", "author": "human", "kind": "note", "body": "back later"}
+        )
+        text, payload = board.board_post(
+            {
+                "room": "room1",
+                "author": "worker-9",
+                "kind": "status",
+                "body": "worker-9 status: offline",
+            }
+        )
+        self.assertFalse(payload.get("deduped"), payload)
+        row = self.query("SELECT body FROM messages WHERE seq = ?", (payload["seq"],))[0]
+        self.assertEqual(row["body"], "offline")
+
+    def test_legacy_status_body_still_counts_as_the_state(self):
+        self.assertEqual(board._status_state("worker-8 status: online"), "online")
+        self.assertEqual(board._status_state("@worker-8 status: busy"), "busy")
+        self.assertEqual(board._status_state("status: offline"), "offline")
+        self.assertEqual(board._status_state("token usage 60%"), "")
+        board.board_join({"room": "room1", "author": "worker-8", "project": "proj"})
+        board.board_idle_presence({"room": "room1", "author": "worker-8", "token": "idle-legacy-1"})
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO messages (room, author, kind, body, created_at) "
+                "VALUES ('room1', 'worker-8', 'status', 'worker-8 status: online', ?)",
+                (board._now_iso(),),
+            )
+        )
+        entry = self.roster_entry("worker-8")
+        self.assertEqual(entry["status"], "worker-8 status: online")
+        self.assertTrue(entry["online"], entry)
+        self.assertEqual(entry["state"], "online")
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO messages (room, author, kind, body, created_at) "
+                "VALUES ('room1', 'worker-8', 'status', 'worker-8 status: offline', ?)",
+                (board._now_iso(),),
+            )
+        )
+        entry = self.roster_entry("worker-8")
+        self.assertFalse(entry["online"], entry)
+        self.assertEqual(entry["state"], "offline")
+
     def test_online_status_requires_live_idle_listener(self):
         board.board_join({"room": "room1", "author": "worker-1"})
         board.board_post(

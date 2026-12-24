@@ -86,7 +86,13 @@ def _status_label(room: str, author: str) -> str:
     _, payload = _call("board_roster", {"room": room})
     for entry in payload.get("roster", []):
         if entry.get("author") == author:
-            return " ".join((entry.get("status") or "").split()).lower()
+            text = " ".join((entry.get("status") or "").split()).lower()
+            first = text.split(" ", 1)[0] if text else ""
+            if first in ("online", "busy", "offline"):
+                return first
+            # Tolerate older bodies like "worker-1 status: online".
+            match = re.search(r"status\s*:\s*(online|busy|offline)\b", text)
+            return match.group(1) if match else text
     return ""
 
 

@@ -259,6 +259,23 @@ function createWindow() {
   win.on('closed', () => {
     win = null;
   });
+  // No app menu (Menu.setApplicationMenu(null)), so bring back the browser keys:
+  // Ctrl/Cmd+R reload, Ctrl/Cmd+Shift+R hard reload, F5 reload,
+  // Ctrl/Cmd+Shift+I or F12 toggle DevTools.
+  const contents = win.webContents;
+  contents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const mod = Boolean(input.control || input.meta);
+    const key = String(input.key || '').toLowerCase();
+    if ((mod && key === 'r') || key === 'f5') {
+      event.preventDefault();
+      if (input.shift) contents.reloadIgnoringCache();
+      else contents.reload();
+    } else if ((mod && input.shift && key === 'i') || key === 'f12') {
+      event.preventDefault();
+      contents.toggleDevTools();
+    }
+  });
   win.webContents.on('did-finish-load', () => {
     logLine(`window loaded ${win.webContents.getURL()}`);
     sendWindowState(win);

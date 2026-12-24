@@ -313,6 +313,13 @@ function closeAllCustomDropdowns(except = null) {
   }
 }
 
+function dropCustomSelect(id) {
+  const dd = customDropdowns.get(id);
+  if (!dd) return;
+  if (dd.close) dd.close();
+  customDropdowns.delete(id);
+}
+
 function refreshCustomSelect(selectOrId) {
   const select = typeof selectOrId === 'string' ? $(selectOrId) : selectOrId;
   const dd = select && customDropdowns.get(select.id);
@@ -2056,9 +2063,29 @@ function enableMiddleMouseScroll(container) {
   });
 }
 
+function statusEventKey(msg) {
+  if (!msg || msg.kind !== 'status') return '';
+  const info = statusInfo(msg);
+  return `${msg.author}\u0000${info.cls}\u0000${info.text}`;
+}
+
+function collapseStatusEvents(messages) {
+  const result = [];
+  for (const msg of messages) {
+    const key = statusEventKey(msg);
+    if (key && result.length && statusEventKey(result[result.length - 1]) === key) {
+      // Same author and same state twice in a row: show one line (the latest).
+      result[result.length - 1] = msg;
+    } else {
+      result.push(msg);
+    }
+  }
+  return result;
+}
+
 function renderMessages(room) {
   if (state.inlineEdit && !state.inlineEdit.needsRender) return;
-  const displayed = filteredMessages(room);
+  const displayed = collapseStatusEvents(filteredMessages(room));
   const humanCursor = Number(room.human_cursor || 0);
   const unreadTotal = Number((state.data && state.data.stats && state.data.stats.unread) || room.unread || 0);
   const messageSig = messageDigest(room.messages);
@@ -2445,7 +2472,10 @@ function renderRefsRow(refs) {
 }
 
 function statusInfo(msg) {
-  const body = String(msg.body || '').trim();
+  let body = String(msg.body || '').trim();
+  // Older posts can say "<name> status: offline" instead of just "offline".
+  const prefixed = body.match(/^(?:@?\S+\s+)?status\s*:\s*(online|busy|offline)\b\s*(.*)$/i);
+  if (prefixed) body = `${prefixed[1].toLowerCase()}${prefixed[2] ? ` ${prefixed[2]}` : ''}`;
   const match = body.match(/^([a-zA-Z-]+)\b\s*(.*)$/);
   const key = match ? match[1].toLowerCase() : '';
   const rest = match ? match[2].trim() : '';
@@ -5522,6 +5552,8 @@ function inlineKindLabel(kind) {
 }
 
 function renderInlineEditor(msg) {
+  // The editor is rebuilt on every render, so drop the previous custom dropdown.
+  dropCustomSelect('inline-edit-kind');
   const edit = state.inlineEdit || {};
   const wrap = el('div', { class: 'inline-edit' });
   const popup = el('div', {
@@ -5621,6 +5653,7 @@ function renderInlineEditor(msg) {
       el('div', { class: 'inline-edit-actions' }, cancelBtn, saveBtn)
     )
   );
+  enhanceSelect(kind);
   return wrap;
 }
 
@@ -5650,6 +5683,7 @@ function startInlineEdit(msg) {
 function cancelInlineEdit(restoreFocus = true) {
   if (!state.inlineEdit) return;
   closeMentionPopup();
+  dropCustomSelect('inline-edit-kind');
   const seq = state.inlineEdit.seq;
   state.inlineEdit = null;
   state.messagesSig = '';
@@ -5707,6 +5741,7 @@ async function saveInlineEdit() {
       },
     });
     closeMentionPopup();
+    dropCustomSelect('inline-edit-kind');
     state.inlineEdit = null;
     showToast(`Message #${seq} updated`, 'success');
     state.messagesSig = '';

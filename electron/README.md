@@ -36,6 +36,8 @@ missing). No build step.
   `webui/favicon.svg`, starts this app) and the `agent-board.lnk` Start Menu
   shortcut in `%APPDATA%\Microsoft\Windows\Start Menu\Programs` on Windows.
   The files are rewritten only when their content changes.
+- Keyboard shortcuts like a browser: Ctrl/Cmd+R or F5 reload, Ctrl/Cmd+Shift+R
+  (or Shift+F5) reload without cache, Ctrl/Cmd+Shift+I or F12 toggle DevTools.
 - One window, one instance. A second launch focuses the open window.
 - Stops the Python server it started when the window closes. A server that was
   already running before launch is left alone.
