@@ -201,6 +201,14 @@ def _room_label(rooms) -> str:
     return ", ".join(f"#{room}" for room in rooms)
 
 
+def _print_wake_mail(author: str, rooms, mail_texts) -> None:
+    print("\n".join(mail_texts))
+    print(
+        f'Reminder: post kind=status body="busy" in {_room_label(rooms)} when you start working, '
+        f'then run client/idle.py {" ".join(rooms)} --as {author} again before you finish.'
+    )
+
+
 def _offline_all(rooms, author: str, session: str | None) -> None:
     for room in rooms:
         _go_offline(room, author, session)
@@ -300,7 +308,7 @@ def main(argv=None) -> int:
                         flush=True,
                     )
         if mail_texts:
-            print("\n".join(mail_texts))
+            _print_wake_mail(author, rooms, mail_texts)
             return 0
         # Never print the timeout length: the human chooses it and agents must
         # not learn how long they have before auto-offline.
@@ -379,7 +387,7 @@ def main(argv=None) -> int:
                                 flush=True,
                             )
                 if mail_texts:
-                    print("\n".join(mail_texts))
+                    _print_wake_mail(author, rooms, mail_texts)
                     return 0
                 continue
             # Refresh the member row + session lease while idle.
@@ -400,7 +408,7 @@ def main(argv=None) -> int:
                                 flush=True,
                             )
             if mail_texts:
-                print("\n".join(mail_texts))
+                _print_wake_mail(author, rooms, mail_texts)
                 return 0
     except KeyboardInterrupt:
         if online:

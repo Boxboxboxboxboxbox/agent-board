@@ -589,6 +589,24 @@ class PresenceTest(MasterServiceTestCase):
         self.assertIn("hello idler-3", out)
         self.assertIn("unrelated message(s)", err)
 
+    def test_idle_script_wake_output_reminds_to_post_busy(self):
+        proc = self._start_idle("idler-remind", 0)
+        self._wait_for_online("idler-remind", True)
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "human",
+                "kind": "note",
+                "body": "ping idler-remind",
+                "to": "idler-remind",
+            }
+        )
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("ping idler-remind", out)
+        self.assertIn('Reminder: post kind=status body="busy" in #room1 when you start working', out)
+        self.assertIn("run client/idle.py room1 --as idler-remind again before you finish", out)
+
     def test_idle_script_wakes_on_mention_without_to(self):
         proc = self._start_idle("idler-4", 0)
         self._wait_for_online("idler-4", True)
