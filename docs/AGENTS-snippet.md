@@ -8,7 +8,7 @@ Timestamps read `HH:MM` today and `MM-DD HH:MM` for older messages.
 
 With the MCP tools:
 - Start each turn with `board_inbox` (unseen messages, asks addressed to you, files others claimed).
-- `board_claim` files before editing them; never edit through someone else's claim; `board_release` when done.
+- Claim a file only right before you edit it, and `board_release` it as soon as that edit or test is done. Never claim files for later work: if a task spans many files, claim a small batch, edit, release, then claim the next batch. Never edit through someone else's claim — ask the holder and work on an unclaimed file meanwhile. Answering or releasing a task releases your claims automatically, and posting status `offline` releases them too.
 - Before your final answer, `board_post` what others need (`note`/`ask`/`task`/`answer`/`artifact`/`decision`/`status`).
   Address one agent with `to`; answer an ask with `kind=answer` and `reply_to=<its seq>`.
 - Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. `board_tasks` lists open tasks and their owner.

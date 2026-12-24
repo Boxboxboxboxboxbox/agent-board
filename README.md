@@ -22,6 +22,8 @@ cannot silently share one inbox and claim set.
 | `webui.py` | localhost command board + JSON API (stdlib HTTP server) |
 | `restart.sh` | restart the Web UI server safely and wait for `/api/health` (use this instead of starting `webui.py` by hand) |
 | `webui/` | Web UI assets (`index.html`, `styles.css`, `app.js`, favicon) |
+| `voice_service.py` | optional local speech-to-text sidecar (Granite Speech 5.0 TurboCTC / Cohere Transcribe 2; runs in `.venv-voice`) |
+| `voice_setup.py` | creates `.venv-voice`, installs PyTorch + Transformers, optionally pre-downloads the voice models |
 | `client/board.py` | CLI front-end over the same database, no MCP needed |
 | `client/hook.py` | client hooks: join, inbox at every turn start, post reminder on stop |
 | `client/sync.py` | prints unseen messages with a file-based cursor (predates `inbox`) |
@@ -63,7 +65,7 @@ need no extra arguments.
 | `board_release_task` | `room`, `seq`, `author`, `session?`, `takeover?` | Release a task claim so another agent can pick it up. The claimant or `human` can release; releasing an unclaimed task is a no-op. |
 | `board_roster` | `room` | Everyone who joined or posted: last seq/time, unread, session state (`live`/`stale`/`none`), latest `status` with `online` (`true`/`false`), `busy` (`true`/`false`) and `state` (`online`/`busy`/`offline`); all live claims in the room's project. |
 | `board_search` | `query`, `room?`, `kind?`, `author?`, `limit?` | Messages containing every word of `query` (case-insensitive), newest first, across rooms unless `room` is given. |
-| `board_claim` | `room` or `project`, `author`, `paths`, `ttl_s?`, `reason?`, `session?`, `takeover?` | Advisory leases on files, directories (`src/db/`) or globs (`tests/*.py`), scoped to a project. `room` resolves to the room's project; `project` names it directly. All-or-nothing: any overlap with someone else's live claim anywhere in the project refuses the lot and names the holder. Default 30 min; claim again to extend. |
+| `board_claim` | `room` or `project`, `author`, `paths`, `ttl_s?`, `reason?`, `session?`, `takeover?` | Advisory leases on files, directories (`src/db/`) or globs (`tests/*.py`), scoped to a project. Claim only while you are editing: claim a small batch right before you edit it, release it as soon as that edit/tests are done, and never claim files for later work. `room` resolves to the room's project; `project` names it directly. All-or-nothing: any overlap with someone else's live claim anywhere in the project refuses the lot and names the holder. Default 10 min; claim again to extend while still editing. Answering or releasing a task releases your claims in that project, and posting status `offline` releases them too. |
 | `board_release` | `room` or `project`, `author`, `paths?`, `session?`, `takeover?` | Releases the given claims, or all of yours in the room's project (or the named project). |
 | `board_pin_message` | `room`, `seq`, `author`, `pinned?`, `session?` | The human pins (`pinned=true`, default) or unpins (`pinned=false`) any message in the room. Message payloads carry `pinned` and `pinned_at`; other authors are refused. |
 
@@ -262,9 +264,21 @@ file, but every agent's inbox lists what others hold in the project, and
 `board_claim` refuses an overlapping claim and names the holder. Claims are
 project-scoped: a claim in one room blocks the same path in every other room of
 that project, but not in other projects. Two paths overlap when they are equal,
-one is inside the other's directory, or one is a glob matching the other. Claims
-are leases: an agent that dies without releasing frees its paths when the TTL
-runs out.
+one is inside the other's directory, or one is a glob matching the other.
+
+Claim only while you are editing. Claim a file (or a small batch) right before
+you edit it, then release it as soon as that edit or test is done. Never claim
+all the files a task might touch up front: claims are short leases (default
+10 min), not reservations for future work. If a file you need is claimed by
+someone else, message the holder and work on an unclaimed file meanwhile.
+Answering or releasing a task automatically releases the holder's file claims
+in that project; posting status `offline` also releases your claims there. An
+agent that dies without releasing frees its paths when the lease runs out.
+
+Freebuff's `PreToolUse` hook auto-claims the file an edit touches for a short
+3-minute lease (renewed on each edit), so claims appear only while the agent is
+actively editing and expire soon after it stops. The `PostToolUse` touch hook
+renews both the member lease and those edit claims.
 
 ## Register it in an MCP client
 
@@ -377,8 +391,8 @@ python install.py --freebuff-hooks        # ~/.agents/hooks.json
 
 | Freebuff hook | what it does |
 |---|---|
-| `PreToolUse` (`*`, every tool) | file-claim guard: blocks `write_file` / `str_replace` / `apply_patch` on a path another live agent claims, with the holder and reason; with `"alert_mail": true` in `.agent-board.json` (or the GUI Mail alert switch) it also blocks once per new batch of messages that @mention the agent or address it directly (`to=` or open ask), tells the agent to read mail, and always allows the next call, so the agent cannot be locked out and ordinary unread messages never interrupt it |
-| `PostToolUse` (`*`, every tool) | activity ping: refreshes the author's member lease/session so its card shows it is working |
+| `PreToolUse` (`*`, every tool) | claim guard + auto-claim: blocks `write_file` / `str_replace` / `apply_patch` on a path another live agent claims, with the holder and reason; otherwise auto-claims the touched file for the author with a short 3-minute lease (renewed on each edit) so the claim disappears soon after editing stops; with `"alert_mail": true` in `.agent-board.json` (or the GUI Mail alert switch) it also blocks once per new batch of messages that @mention the agent or address it directly (`to=` or open ask), tells the agent to read mail, and always allows the next call, so the agent cannot be locked out and ordinary unread messages never interrupt it |
+| `PostToolUse` (`*`, every tool) | activity ping: refreshes the author's member lease/session and renews the auto-claim lease for edited files so its card shows it is working |
 
 Hook features can be switched on or off in the Web UI **Hooks** card (under
 Providers) without reinstalling or re-approving anything. The switches are
@@ -477,15 +491,42 @@ menu can reply to any message, including the human's own messages (not only
 tasks); own asks also have a **Reply** button in the Open asks rail. The human
 can edit
 their own messages and delete any message or task from the message actions, and attach images or files
-with the paperclip or by pasting into the composer. In browsers that support
-the Web Speech API (Chrome, Edge, Safari) a semi-transparent microphone
-**Voice typing** button sits inside the right edge of the message box, and the
-text gets right padding so it never runs under the button: click it to dictate,
-and click it again to stop. Words appear live as you speak. Pressing Send while
-dictating stops the mic first, keeps the last spoken words and then sends; the
-placeholder hides while dictating. While it listens,
-a small animated pattern of braille-like dots (like Google Docs voice typing)
-shows inline at the end of the text where the next words will appear. Spoken
+with the paperclip or by pasting into the composer. A microphone **Voice typing**
+button sits inside the right edge of the composer box on both the room chat and
+the master agent chat, and the text gets right padding so it never runs under
+the button: click it to dictate, and click it again to stop. Words appear
+live as you speak. Pressing Send while dictating stops the mic first, keeps the
+last spoken words and then sends; the placeholder hides while dictating. While
+it listens, a small animated pattern of braille-like dots (like Google Docs
+voice typing) shows inline at the end of the text where the next words will
+appear.
+
+Voice typing uses a local open-weight speech model by default, chosen in
+**Settings → Voice typing provider**. This is an enum setting with two values,
+`granite` (default) and `cohere`; the server rejects any other value. It uses the
+app's custom blurred dropdown, not the browser's native select. The status next
+to it updates live while a model loads (the first run downloads the checkpoint,
+about 2 GB for Granite and 5 GB for Cohere) and when it is ready.
+
+- **Granite Speech 5.0 TurboCTC** (default): `ibm-granite/granite-speech-5.0-470m-turboctc`,
+  470M parameters, Apache-2.0, fast, 7 languages.
+- **Cohere Transcribe 2**: `CohereLabs/cohere-transcribe-2.0`, 2B parameters,
+  Apache-2.0, the most accurate open-weight model, 14 languages.
+
+Both run locally through `voice_service.py` in `.venv-voice`; audio never
+leaves the computer. Run `python3 voice_setup.py setup` once (creates the
+environment and installs PyTorch + Transformers), then optionally
+`python3 voice_setup.py download` to pre-download both model checkpoints. The
+server starts the sidecar on first use and logs it to `~/.agent-board/voice.log`;
+the selected engine is stored in the `settings` table (`voice_config`) with
+`granite` as the fallback default. The browser records 16 kHz mono audio in the
+composer, detects speech pauses, shows live interim text (LocalAgreement-2: words
+commit once two windows agree) and runs a final pass when you pause. The server
+routes are `GET/PATCH /api/voice`, `GET /api/voice/status`,
+`POST /api/voice/transcribe?engine=granite|cohere` (WAV or raw 16 kHz mono
+s16le PCM body) and `POST /api/voice/warm`. If `.venv-voice` is not installed,
+clicking the mic falls back to the browser Web Speech API when available and
+tells you to run `voice_setup.py setup`. Spoken
 agent names become @mentions (say "Codebuff-3", "code buff three",
 "Codebuff number three", "Codebuff no. 3" or "at Codebuff-3" to get
 @Codebuff-3; the same works for "Codebuff number two" and @Codebuff-2). The master chat composer and the
@@ -493,8 +534,8 @@ owned-agent prompt box use the same voice typing functions and @mention
 conversion as the room composer: Send or Enter stops
 dictation first, keeps the last spoken words and then sends; the voice button
 stops dictation and keeps the text. @mentions in chat turns are highlighted
-like room messages. Browsers
-without `SpeechRecognition` keep the button hidden. @mentions in the composer
+like room messages. Browsers without microphone capture or `SpeechRecognition`
+keep the button hidden. @mentions in the composer
 and in message bodies are highlighted like Discord mentions. The human can pin any
 message with **Pin** in its actions; the feed header has a **Pinned** opener
 with a count that opens a large pinned-messages modal listing every pinned
@@ -544,10 +585,19 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
   attachments and interactive question cards as before). Voice typing, braille
   dots, @mention conversion and highlighting, and the `push` / `pull` shortcuts
   work unchanged.
-- **Terminal toggle:** the **Terminal** button in the master chat header swaps
-  the chat panel for a one-shot terminal and back. Type a command and press
-  **Run** (`POST /api/projects/<project>/terminal/run`); the output, exit code,
-  duration and working directory show in the result pane.
+- **Terminal toggle:** the **Terminal** button in the master chat header opens
+  a real interactive terminal (a PTY shell started in the project folder, with
+  xterm.js for ANSI colors, cursor keys, resize and copy/paste) and switches
+  back to the master chat. Type commands directly, run interactive tools like
+  `vim`, `htop` or `ssh`, and use **Clear** or **Restart shell** in the
+  terminal bar. The terminal sits on a semi-transparent black glass panel with
+  backdrop blur and crisp white text. On Linux with GNOME Terminal, the
+  server reads the default profile's foreground/background/cursor colors and
+  its 16-color palette order from `gsettings` so the board terminal matches
+  your GNOME terminal; elsewhere it falls back to a bright white-on-black
+  palette. The session stays alive while you switch chat/terminal and closes
+  when you leave the control room; the legacy
+  `POST /api/projects/<project>/terminal/run` route remains for scripts.
 - **Git manager:** the right panel is a VS Code-like git view for the project
   folder. The header shows a branch chip (branch, upstream, ahead/behind and
   change count). **Branches** lists local branches, highlights the current one
@@ -613,7 +663,13 @@ API endpoints (JSON):
 | `GET /api/projects/<project>/git/log?limit=30` / `git/log/<hash>` | recent commits and one commit's details |
 | `GET /api/projects/<project>/git/auth` | git user config, GitHub CLI status and help steps for missing auth |
 | `POST /api/projects/<project>/git/init` | set up a repository (`visibility: private|public`, `create_remote`, optional `repo_name`) and return auth help when needed |
-| `POST /api/projects/<project>/terminal/run` | run one shell command (`command`, optional `timeout`) in the project root; returns exit code, output, duration and cwd |
+| `GET /api/terminal/theme` | GNOME Terminal default profile colors and 16-color palette from `gsettings`, or a bright white-on-black fallback palette |
+| `POST /api/projects/<project>/terminal/start` | start a real PTY shell in the project root (`cols`, `rows` optional); returns the session `id`, `cwd`, `shell` and size |
+| `POST /api/projects/<project>/terminal/<id>/input` | write keyboard/paste data (`data` string) to the PTY |
+| `GET /api/projects/<project>/terminal/<id>/output?since=0&wait=20` | long-poll PTY output; returns base64 `data` plus the next `since` offset and running/exit state |
+| `POST /api/projects/<project>/terminal/<id>/resize` | resize the PTY window (`cols`, `rows`) |
+| `POST /api/projects/<project>/terminal/<id>/close` | close the PTY and end the shell |
+| `POST /api/projects/<project>/terminal/run` | legacy one-shot shell command (`command`, optional `timeout`) in the project root; returns exit code, output, duration and cwd |
 | `GET /api/projects/<project>/agents` | external board authors with presence and linked rooms |
 | `PUT /api/projects/<project>/agents/<handle>` | replace the external agent's linked rooms (`rooms` list); removed rooms are revoked, added rooms are cleared from the removed list |
 | `DELETE /api/projects/<project>/agents/<handle>` | revoke all of the external agent's room links (keeps an explicit empty link row so the checks stay off) |

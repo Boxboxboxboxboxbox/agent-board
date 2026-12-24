@@ -18,11 +18,12 @@ Wire it to the hooks of an agent client. Two dialects are built in:
 Freebuff hooks run only PreToolUse and PostToolUse, receive JSON on stdin
 (hook_event_name, tool_name, tool_input, cwd) and act only on the exit code
 (stdout is ignored): exit 0 passes, exit 2 blocks the tool and shows stderr.
-    hook.py tool --client freebuff --guard   # PreToolUse: block edits to another
+    hook.py tool --client freebuff --guard   # PreToolUse: auto-claim touched files for
+                                            # a short lease, block edits to another
                                             # agent's claimed file, optionally
                                             # alert once when @mentioned or addressed
                                             # directly (alert_mail)
-    hook.py tool --client freebuff --touch   # PostToolUse: refresh your lease
+    hook.py tool --client freebuff --touch   # PostToolUse: refresh lease/edit claims
 Freebuff passes no session id and strips custom env, so its author comes from
 --author, then "author" in .agent-board.json, then "freebuff".
 
@@ -268,7 +269,8 @@ def identity(
     return (
         f'agent-board: you are author "{author}" {where}.{session_note} Use exactly that '
         "author with the board_* tools (or client/board.py --as). Start a turn with "
-        f"{inbox}, board_claim files before editing them (board_release when done), "
+        f"{inbox}, claim a file only right before you edit it and board_release it as "
+        "soon as that edit is done (never claim files for later work), "
         "and board_post findings, asks (to=<author>) and decisions before you answer."
     )
 
@@ -580,13 +582,97 @@ def freebuff_unread(room: str | None, project: str | None, author: str) -> dict:
     return server._read(work) or {"unread": 0, "new_asks": 0, "latest_seq": 0}
 
 
-def freebuff_touch(room: str | None, project: str | None, author: str) -> int:
-    """Refresh seen_at for an existing member (never creates an author)."""
+FREEBUFF_CLAIM_TTL_S = 180        # short lease for auto-claimed edit paths; renewed on each edit
+
+
+def freebuff_claim_paths(candidates: list[tuple[str, set[str]]]) -> list[tuple[str, set[str], str]]:
+    """Pick the project-relative claim path for each touched file; skip outside paths."""
+    picked: list[tuple[str, set[str], str]] = []
+    seen: set[str] = set()
+    for raw, variants in candidates:
+        inside = sorted(
+            (
+                variant
+                for variant in variants
+                if not (variant.startswith("/") or (len(variant) > 1 and variant[1] == ":"))
+            ),
+            key=lambda variant: (variant.count("/"), len(variant), variant),
+        )
+        if not inside:
+            continue
+        path = inside[0]
+        if path in seen:
+            continue
+        seen.add(path)
+        picked.append((raw, variants, path))
+    return picked
+
+
+def freebuff_auto_claim(project: str, author: str, candidates: list[tuple[str, set[str]]]):
+    """Auto-claim the paths a Freebuff edit touches for a short lease, all-or-nothing.
+
+    Returns a list of (raw_path, held_claim) conflicts; an empty list means the
+    paths are claimed (or skipped because they are outside the project).
+    """
+    picked = freebuff_claim_paths(candidates)
+    if not picked:
+        return []
+
+    def work(con):
+        now = server._now_iso()
+        con.execute("DELETE FROM claims WHERE project = ? AND expires_at <= ?", (project, now))
+        rows = [
+            dict(row)
+            for row in con.execute("SELECT * FROM claims WHERE project = ?", (project,))
+        ]
+        conflicts = []
+        for raw, variants, path in picked:
+            for row in rows:
+                if row["author"] == author:
+                    continue
+                if any(server._paths_overlap(variant, row["path"]) for variant in variants):
+                    conflicts.append((raw, row))
+                    break
+        if conflicts:
+            return conflicts
+        expires = server._now_iso(FREEBUFF_CLAIM_TTL_S)
+        for raw, variants, path in picked:
+            con.execute(
+                "INSERT INTO claims (project, path, author, reason, claimed_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, path) DO UPDATE SET "
+                "author = excluded.author, reason = excluded.reason, "
+                "claimed_at = excluded.claimed_at, expires_at = excluded.expires_at",
+                (project, path, author, "editing", now, expires),
+            )
+        return []
+
+    return server._write(work) or []
+
+
+def freebuff_touch(
+    room: str | None, project: str | None, author: str, event: dict | None = None
+) -> int:
+    """Refresh seen_at for an existing member and renew auto-claims for edited paths."""
     try:
         server.init_db()
+        cwd = event_cwd(event or {})
+        root = find_config_root(cwd) or cwd
+        event_data = event or {}
+        tool = str(event_data.get("tool_name") or "")
+        tool_input = event_data.get("tool_input")
+        candidates = (
+            freebuff_path_candidates(tool_input, cwd, root)
+            if isinstance(tool_input, dict) and tool.lower() in FREEBUFF_WRITE_TOOLS
+            else []
+        )
 
         def work(con):
             now = server._now_iso()
+            if room and not project:
+                row = con.execute("SELECT project FROM rooms WHERE id = ?", (room,)).fetchone()
+                claim_project = row["project"] if row else None
+            else:
+                claim_project = project
             if room:
                 rooms = [room]
             elif project:
@@ -603,6 +689,26 @@ def freebuff_touch(room: str | None, project: str | None, author: str) -> int:
                     (now, name, author),
                 )
                 touched += cur.rowcount
+            if claim_project and candidates:
+                expires = server._now_iso(FREEBUFF_CLAIM_TTL_S)
+                rows = [
+                    dict(row)
+                    for row in con.execute(
+                        "SELECT * FROM claims WHERE project = ? AND author = ?",
+                        (claim_project, author),
+                    )
+                ]
+                for row in rows:
+                    if any(
+                        server._paths_overlap(variant, row["path"])
+                        for raw, variants in candidates
+                        for variant in variants
+                    ):
+                        con.execute(
+                            "UPDATE claims SET expires_at = ? "
+                            "WHERE project = ? AND path = ? AND author = ?",
+                            (expires, claim_project, row["path"], author),
+                        )
             return touched
 
         server._write(work)
@@ -635,19 +741,6 @@ def freebuff_tool_guard(
 
             project = server._read(room_project)
         tool = str(event.get("tool_name") or "")
-        if guard and project and tool.lower() in FREEBUFF_WRITE_TOOLS:
-            tool_input = event.get("tool_input")
-            if isinstance(tool_input, dict):
-                candidates = freebuff_path_candidates(tool_input, cwd, root)
-                if candidates:
-                    for raw, claim in freebuff_claim_conflicts(project, author, candidates):
-                        reason = f' ({claim["reason"]})' if claim.get("reason") else ""
-                        reasons.append(
-                            f'agent-board: blocked {tool} on {raw}: another agent holds a live claim '
-                            f'(@{claim["author"]}{reason}), expires {claim.get("expires_at", "?")}. '
-                            'Ask the holder with board_post kind=ask, work on another path, or retry '
-                            'after they board_release.'
-                        )
         if alert:
             counts = freebuff_unread(room, project, author)
             if counts["unread"] or counts["new_asks"]:
@@ -665,6 +758,21 @@ def freebuff_tool_guard(
                         f'board_inbox (author "{author}") and answer or act on the mail. This '
                         'reminder blocks once per new mention batch; the next tool call is allowed.'
                     )
+        if guard and project and tool.lower() in FREEBUFF_WRITE_TOOLS and not reasons:
+            tool_input = event.get("tool_input")
+            if isinstance(tool_input, dict):
+                candidates = freebuff_path_candidates(tool_input, cwd, root)
+                if candidates:
+                    # Auto-claim the touched paths for a short lease; this both
+                    # reserves them while editing and blocks another agent's claim.
+                    for raw, claim in freebuff_auto_claim(project, author, candidates):
+                        reason = f' ({claim["reason"]})' if claim.get("reason") else ""
+                        reasons.append(
+                            f'agent-board: blocked {tool} on {raw}: another agent holds a live claim '
+                            f'(@{claim["author"]}{reason}), expires {claim.get("expires_at", "?")}. '
+                            'Ask the holder with board_post kind=ask, work on another path, or retry '
+                            'after they board_release.'
+                        )
     except Exception:
         import traceback
 
@@ -726,7 +834,7 @@ def main(argv=None) -> int:
         if args.touch:
             if not features.get("freebuff_touch", True):
                 return 0
-            return freebuff_touch(room, project, author)
+            return freebuff_touch(room, project, author, event)
         if args.guard:
             guard = bool(features.get("freebuff_guard", True))
             alert = (

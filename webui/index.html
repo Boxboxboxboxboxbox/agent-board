@@ -6,7 +6,10 @@
   <meta name="color-scheme" content="dark light">
   <title>agent-board · command deck</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/vendor/xterm.css">
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/vendor/xterm.js" defer></script>
+  <script src="/static/vendor/addon-fit.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -508,7 +511,7 @@
               </div>
             </div>
             <button class="btn btn-primary btn-small" id="external-connect-btn" type="button" title="Connect an external agent">
-              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"></use></svg>
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-broadcast"></use></svg>
               <span>Connect agent</span>
             </button>
           </div>
@@ -563,10 +566,10 @@
                   <div class="composer-highlight master-highlight" id="master-highlight" aria-hidden="true">
                     <span class="voice-dots" id="master-voice-dots" aria-hidden="true" hidden></span>
                   </div>
+                  <button class="voice-btn" id="master-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+                  </button>
                 </div>
-                <button class="icon-btn chat-tool-btn" id="master-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
-                  <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
-                </button>
                 <button class="icon-btn chat-tool-btn" id="master-attach" type="button" aria-label="Attach files or images" title="Attach files or images (or paste them)">
                   <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
                 </button>
@@ -584,17 +587,17 @@
               <p class="form-error master-error" id="master-error" role="alert" hidden></p>
             </div>
             <div class="control-terminal" id="control-terminal" hidden>
-              <form class="terminal-form" id="terminal-form" novalidate>
-                <label class="sr-only" for="terminal-input">Terminal command</label>
-                <input class="terminal-input" id="terminal-input" type="text" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="Run a command in the project folder…">
-                <button class="btn btn-primary btn-small" id="terminal-run" type="submit">
-                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-activity"></use></svg>
-                  <span>Run</span>
-                </button>
-                <button class="btn btn-ghost btn-small" id="terminal-back" type="button">Back to chat</button>
-              </form>
-              <p class="form-error control-terminal-error" id="terminal-error" role="alert" hidden></p>
-              <div class="terminal-output" id="terminal-output" aria-live="polite"></div>
+              <div class="terminal-shell" id="terminal-shell">
+                <div class="terminal-bar">
+                  <span class="terminal-bar-title"><span class="terminal-led" id="terminal-led" aria-hidden="true"></span><span id="terminal-status">Shell</span></span>
+                  <div class="terminal-bar-actions">
+                    <button class="btn btn-ghost btn-small" id="terminal-clear" type="button" title="Clear the terminal screen">Clear</button>
+                    <button class="btn btn-ghost btn-small" id="terminal-restart" type="button" title="Start a new shell in this project folder">Restart shell</button>
+                  </div>
+                </div>
+                <div class="terminal-stage" id="terminal-stage" role="application" aria-label="Interactive terminal" tabindex="0"></div>
+                <p class="form-error control-terminal-error" id="terminal-error" role="alert" hidden></p>
+              </div>
             </div>
           </section>
           <section class="panel git-panel" id="git-panel" aria-labelledby="git-title">
@@ -1251,6 +1254,17 @@
             </button>
           </div>
           <p class="hint">In-place editing keeps the @ mention menu. Turn this on to edit in the composer instead.</p>
+        </div>
+        <div class="field" id="voice-engine-field">
+          <div class="field-head">
+            <label for="voice-engine-select">Voice typing provider</label>
+            <span class="accent-current" id="voice-engine-status">Checking…</span>
+          </div>
+          <select id="voice-engine-select" aria-label="Voice typing provider">
+            <option value="granite">Granite Speech 5.0 TurboCTC (default, fast)</option>
+            <option value="cohere">Cohere Transcribe 2 (most accurate)</option>
+          </select>
+          <p class="hint" id="voice-engine-hint">Engines run locally on this computer; audio never leaves the machine.</p>
         </div>
         <button class="btn btn-secondary btn-block" id="settings-open-providers-btn" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>

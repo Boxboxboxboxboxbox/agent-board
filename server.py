@@ -49,7 +49,7 @@ LIST_LINES = 6                     # list view: first N lines, like the CLI
 LINE_MAX = 200                     # list view: longer lines are trimmed
 MAX_REFS = 20
 MAX_CLAIM_PATHS = 50
-CLAIM_TTL_DEFAULT = 1800           # seconds; claims are leases, not locks forever
+CLAIM_TTL_DEFAULT = 600            # seconds; short leases: claim only while editing
 CLAIM_TTL_MAX = 24 * 3600
 IDLE_TIMEOUT_DEFAULT = 300         # seconds an idling agent waits when the room sets none
 IDLE_TIMEOUT_MAX = 24 * 3600       # upper bound for a human-set room idle timeout
@@ -238,8 +238,12 @@ INSTRUCTIONS = (
     "agent-board is a shared, asynchronous message board for agents working one "
     "task from separate chats. A turn cannot receive anything mid-turn, so: start "
     "each turn with board_inbox (only what you have not seen, plus asks addressed "
-    "to you, open tasks and files others have claimed); board_claim files before "
-    "editing them and board_release them when done; post findings with board_post "
+    "to you, open tasks and files others have claimed); claim a file only right "
+    "before you edit it and board_release it as soon as that edit is done — never "
+    "claim files for later work; if a task spans many files, claim a small batch, "
+    "edit, release, then claim the next batch; while a file you need is claimed, "
+    "ask the holder and work elsewhere; answering or releasing a task releases "
+    "your claims automatically; post findings with board_post "
     "before you answer (to=<author> addresses one agent). Answer an ask with "
     "kind=answer and reply_to=<its seq>; once an ask has an answer, ignore it and "
     "never post another answer; record settled questions as kind=decision. "
@@ -281,8 +285,12 @@ OWNED_INSTRUCTIONS = (
     "new turn whenever mail arrives for you and shows you busy while that turn runs, "
     "so you never post status messages, never run client/idle.py and never wait for "
     "mail. Each turn: call board_inbox (only what you have not seen, plus asks "
-    "addressed to you, open tasks and files others have claimed); board_claim files "
-    "before editing them and board_release them when done; post findings with "
+    "addressed to you, open tasks and files others have claimed); claim a file only "
+    "right before you edit it and board_release it as soon as that edit is done — "
+    "never claim files for later work; if a task spans many files, claim a small "
+    "batch, edit, release, then claim the next batch; while a file you need is "
+    "claimed, ask the holder and work elsewhere; answering or releasing a task "
+    "releases your claims automatically; post findings with "
     "board_post (to=<author> addresses one agent). Answer an ask with kind=answer and "
     "reply_to=<its seq>; once an ask has an answer, ignore it and never post another "
     "answer; record settled questions as kind=decision. Claim an open "
@@ -371,7 +379,73 @@ def update_hook_features(patch: dict) -> dict:
     return _write(work)
 
 
-# --------------------------------------------------------------------------- log
+# Local voice typing engines. Weights are open (Apache-2.0) and run through the
+# optional voice_service.py sidecar; granite is the default, cohere is the most
+# accurate. The selected engine is stored in settings as JSON.
+VOICE_ENGINES = (
+    {
+        "id": "granite",
+        "label": "Granite Speech 5.0 TurboCTC",
+        "description": "Fast 470M local model, 7 languages. Default.",
+        "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "cohere",
+        "label": "Cohere Transcribe 2",
+        "description": "Most accurate open-weight model, 2B, 14 languages.",
+        "model": "CohereLabs/cohere-transcribe-2.0",
+        "license": "Apache-2.0",
+    },
+)
+VOICE_DEFAULT_ENGINE = "granite"
+
+
+def voice_engine_ids() -> list:
+    return [engine["id"] for engine in VOICE_ENGINES]
+
+
+def read_voice_config(con: sqlite3.Connection | None = None) -> dict:
+    """Return the saved voice typing config, falling back to the default engine."""
+
+    def load(conn):
+        engine = VOICE_DEFAULT_ENGINE
+        row = conn.execute("SELECT value FROM settings WHERE key = 'voice_config'").fetchone()
+        if row is not None:
+            try:
+                stored = json.loads(row["value"])
+            except (TypeError, ValueError):
+                stored = {}
+            if isinstance(stored, dict):
+                candidate = str(stored.get("engine") or "").strip().lower()
+                if candidate in voice_engine_ids():
+                    engine = candidate
+        return {"engine": engine, "default_engine": VOICE_DEFAULT_ENGINE, "engines": [dict(e) for e in VOICE_ENGINES]}
+
+    return load(con) if con is not None else _read(load)
+
+
+def update_voice_config(patch: dict) -> dict:
+    """Persist the selected voice engine (granite or cohere)."""
+    if not isinstance(patch, dict):
+        raise BoardError("voice config must be a JSON object")
+    if "engine" not in patch:
+        raise BoardError("engine is required")
+    engine = str(patch.get("engine") or "").strip().lower()
+    if engine not in voice_engine_ids():
+        raise BoardError(
+            f"unknown voice engine {patch.get('engine')!r}; use one of {', '.join(voice_engine_ids())}"
+        )
+
+    def work(con):
+        con.execute(
+            "INSERT INTO settings (key, value) VALUES ('voice_config', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps({"engine": engine}),),
+        )
+        return read_voice_config(con)
+
+    return _write(work)
 
 def log(message: str) -> None:
     try:
@@ -1355,6 +1429,20 @@ def _active_claims(con: sqlite3.Connection, project: str) -> list[dict]:
     ]
 
 
+def _release_author_claims(
+    con: sqlite3.Connection, project: str | None, author: str | None
+) -> list[str]:
+    """Delete all live claims of one author in a project; return the released paths."""
+    if not project or not author or author == "human":
+        return []
+    rows = con.execute(
+        "SELECT path FROM claims WHERE project = ? AND author = ? AND expires_at > ?",
+        (project, author, _now_iso()),
+    ).fetchall()
+    con.execute("DELETE FROM claims WHERE project = ? AND author = ?", (project, author))
+    return sorted(row["path"] for row in rows)
+
+
 def _open_asks_for(con: sqlite3.Connection, room: str, author: str) -> list[dict]:
     return [
         dict(row)
@@ -1592,26 +1680,49 @@ def board_post(args: dict) -> str:
                 "UPDATE members SET retire_requested_at = NULL WHERE room = ? AND author = ?",
                 (room, author),
             )
+        reply_row = None
         if reply_to is not None:
-            found = con.execute("SELECT room FROM messages WHERE seq = ?", (reply_to,)).fetchone()
-            if found is None:
+            reply_row = con.execute(
+                "SELECT room, kind, claimed_by FROM messages WHERE seq = ?", (reply_to,)
+            ).fetchone()
+            if reply_row is None:
                 raise BoardError(f"reply_to {reply_to}: no message with that seq")
-            if found["room"] != room:
+            if reply_row["room"] != room:
                 raise BoardError(
-                    f"reply_to {reply_to} is in room {found['room']}, not {room}; post the reply there"
+                    f"reply_to {reply_to} is in room {reply_row['room']}, not {room}; post the reply there"
                 )
         cur = con.execute(
             "INSERT INTO messages (room, author, kind, body, refs, reply_to, to_author, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (room, author, kind, body, refs, reply_to, to, _now_iso()),
         )
-        return {"seq": int(cur.lastrowid), "unread": _unread(con, room, author, member["cursor"])}
+        seq_value = int(cur.lastrowid)
+        released_claims: list[str] = []
+        project = _project_for_room(con, room)
+        if kind == "status" and body.strip().lower() == "offline":
+            released_claims = _release_author_claims(con, project, author)
+        elif kind == "answer" and reply_row is not None and reply_row["kind"] == "task":
+            owners = [reply_row["claimed_by"]] if reply_row["claimed_by"] else []
+            if author not in owners:
+                owners.append(author)
+            released: set[str] = set()
+            for owner in owners:
+                released.update(_release_author_claims(con, project, owner))
+            released_claims = sorted(released)
+        return {
+            "seq": seq_value,
+            "unread": _unread(con, room, author, member["cursor"]),
+            "released_claims": released_claims,
+        }
 
     facts = _write(work)
     seq = facts["seq"]
     text = f"posted [{seq}] {kind} in {room} as {author}" + (f" to {to}" if to else "")
     if facts["unread"]:
         text += f"\n{facts['unread']} unread for {author}: call board_inbox before you finish"
+    released_claims = facts.get("released_claims") or []
+    if released_claims:
+        text += f"\nreleased {len(released_claims)} file claim(s): " + ", ".join(released_claims)
     reminder = _idle_reminder(room, author)
     if reminder:
         text += "\n" + reminder
@@ -1623,6 +1734,7 @@ def board_post(args: dict) -> str:
         "reply_to": reply_to,
         "to": to,
         "unread": facts["unread"],
+        "released_claims": released_claims,
     }
     return text, payload
 
@@ -1847,7 +1959,7 @@ def board_release_task(args: dict) -> tuple[str, dict]:
         row = _task_row(con, room, seq)
         holder = row.get("claimed_by")
         if not holder:
-            return {"row": row, "released": False, "previous": None}
+            return {"row": row, "released": False, "previous": None, "released_claims": []}
         if holder != author and author != "human":
             raise BoardError(
                 f"task [{seq}] in {room} is claimed by {holder}, not {author}; "
@@ -1858,10 +1970,17 @@ def board_release_task(args: dict) -> tuple[str, dict]:
             (room, seq),
         )
         updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
-        return {"row": dict(updated), "released": True, "previous": holder}
+        released_claims = _release_author_claims(con, _project_for_room(con, room), holder)
+        return {
+            "row": dict(updated),
+            "released": True,
+            "previous": holder,
+            "released_claims": released_claims,
+        }
 
     facts = _write(work)
     row = facts["row"]
+    released_claims = facts.get("released_claims") or []
     payload = {
         "room": room,
         "seq": seq,
@@ -1869,6 +1988,7 @@ def board_release_task(args: dict) -> tuple[str, dict]:
         "claimed_by": row.get("claimed_by"),
         "claimed_at": row.get("claimed_at"),
         "task": _message_payload(row),
+        "released_claims": released_claims,
     }
     if not facts["released"]:
         text = f"task [{seq}] in {room} is not claimed"
@@ -1876,6 +1996,8 @@ def board_release_task(args: dict) -> tuple[str, dict]:
         text = f"released task [{seq}] in {room} (was claimed by {facts['previous']})"
     else:
         text = f"released task [{seq}] in {room} as {author}"
+    if released_claims:
+        text += f"\nreleased {len(released_claims)} file claim(s): " + ", ".join(released_claims)
     return text, payload
 
 
@@ -2475,7 +2597,7 @@ def board_claim(args: dict) -> tuple[str, dict]:
         return "\n".join(lines), payload
     lines = [f"claimed {len(facts['granted'])} path(s) in {scope} as {author} for {ttl // 60}m:"]
     lines.extend("  " + _claim_line(row) for row in facts["granted"])
-    lines.append("board_release when done; claim again to extend")
+    lines.append("release it as soon as your edit is done; claim again only if you are still editing")
     payload = {
         "room": room,
         "project": project,
@@ -3566,7 +3688,8 @@ TOOLS = [
         "description": (
             "Release your claim on a kind=task message so another agent can pick it up. The "
             "claimant can release their own task; the human can release any claim. Releasing a "
-            "task nobody claimed is a no-op."
+            "task also releases the holder's file claims in its project. Releasing a task "
+            "nobody claimed is a no-op."
         ),
         "inputSchema": {
             "type": "object",
@@ -3614,11 +3737,15 @@ TOOLS = [
     {
         "name": "board_claim",
         "description": (
-            "Claim files, directories (\"src/db/\") or globs (\"tests/*.py\") before editing "
-            "them, so parallel agents do not collide. Claims are project-wide: room= resolves "
-            "to its project and project= is also accepted. All-or-nothing: if any path overlaps "
-            "another agent's live claim nothing is claimed and the holder is named. Claims "
-            "are leases (default 30 min); claiming again extends yours."
+            "Claim files, directories (\"src/db/\") or globs (\"tests/*.py\") only right "
+            "before you edit them; never claim files for later work. Release the claim as "
+            "soon as that edit or test is done; if a task spans many files, claim a small "
+            "batch, edit, release, then claim the next batch. Parallel agents then do not "
+            "collide. Claims are project-wide: room= resolves to its project and project= "
+            "is also accepted. All-or-nothing: if any path overlaps another agent's live "
+            "claim nothing is claimed and the holder is named. Claims are short leases "
+            "(default 10 min); claiming again extends yours. Answering or releasing a task "
+            "releases your claims automatically, and posting status offline releases them."
         ),
         "inputSchema": {
             "type": "object",
@@ -3627,7 +3754,7 @@ TOOLS = [
                 "project": {"type": "string", "description": "Project slug to claim in directly."},
                 "author": {"type": "string"},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths relative to the shared checkout."},
-                "ttl_s": {"type": "integer", "description": "Lease length in seconds, default 1800, 60..86400."},
+                "ttl_s": {"type": "integer", "description": "Lease length in seconds, default 600 (10 min), 60..86400."},
                 "reason": {"type": "string", "description": "Optional: what you are doing there."},
                 "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
                 "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},

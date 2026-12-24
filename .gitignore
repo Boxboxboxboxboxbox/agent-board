@@ -4,7 +4,8 @@ board.db
 board.db-wal
 board.db-shm
 *.log
-.venv/
+# local virtualenvs (.venv, .venv-voice, ...)
+.venv*/
 node_modules/
 # written by install.py with this machine's absolute paths
 .cursor/

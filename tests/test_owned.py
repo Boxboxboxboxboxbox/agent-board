@@ -11,6 +11,7 @@ real ~/.agent-board board is never touched.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -25,10 +26,13 @@ import types
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+from urllib.parse import urlparse
+
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -720,6 +724,113 @@ class ProjectToolsTest(MasterServiceTestCase):
             )
             self.assertEqual(status, 400, data)
             self.assertFalse(data["ok"])
+
+    def test_terminal_theme_route_and_gnome_palette(self):
+        import terminal_service
+
+        self.assertEqual(terminal_service._normalise_color("'rgb(255,255,255)'"), "#ffffff")
+        self.assertEqual(terminal_service._normalise_color("'#D3D7CF'"), "#d3d7cf")
+        self.assertEqual(terminal_service._normalise_color("rgb(156,19,0)"), "#9c1300")
+        self.assertEqual(terminal_service._normalise_color("#abc"), "#aabbcc")
+        self.assertIsNone(terminal_service._normalise_color("not-a-color"))
+
+        def fake_get(schema, key):
+            if schema == "org.gnome.Terminal.ProfilesList":
+                return ["prof-1"] if key == "list" else "prof-1"
+            values = {
+                "foreground-color": "'rgb(255,255,255)'",
+                "background-color": "'rgb(0,0,0)'",
+                "visible-name": "'Default'",
+                "use-theme-colors": False,
+                "cursor-foreground-color": "'#ffffff'",
+                "cursor-background-color": "'#000000'",
+                "palette": [f"'rgb({i},{i},{i})'" for i in range(16)],
+            }
+            return values.get(key)
+
+        with mock.patch.object(terminal_service.shutil, "which", return_value="/usr/bin/gsettings"), mock.patch.object(
+            terminal_service, "_gsettings_get", side_effect=fake_get
+        ):
+            theme = terminal_service.gnome_terminal_theme()
+        self.assertIsNotNone(theme)
+        self.assertEqual(theme["source"], "gnome-terminal")
+        self.assertEqual(theme["foreground"], "#ffffff")
+        self.assertEqual(theme["background"], "#000000")
+        self.assertEqual(len(theme["palette"]), 16)
+        self.assertEqual(theme["palette"][9], "#090909")
+
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_TERMINAL_THEME": "fallback"}):
+            with self.running_server(with_master=False) as (base, httpd):
+                status, data = self.http_request(base, "GET", "/api/terminal/theme")
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["source"], "fallback")
+                self.assertEqual(data["foreground"], "#ffffff")
+                self.assertEqual(data["background"], "#000000")
+                self.assertEqual(len(data["palette"]), 16)
+
+    def test_terminal_pty_session_routes(self):
+        board.board_join({"room": "room1", "author": "ext-1", "project": "proj"})
+
+        def read_until(base, sid, since, needle, timeout=8.0):
+            text = b""
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                status, data = self.http_request(
+                    base, "GET", f"/api/projects/proj/terminal/{sid}/output?since={since}&wait=1"
+                )
+                self.assertEqual(status, 200, data)
+                chunk = base64.b64decode(data["data"])
+                text += chunk
+                since = data["since"]
+                if needle in text:
+                    return since, text
+            self.fail(f"terminal output did not contain {needle!r}: {text[-400:]!r}")
+
+        with mock.patch.dict(os.environ, {"SHELL": "/bin/sh"}):
+            with self.running_server(with_master=False) as (base, httpd):
+                status, data = self.http_request(
+                    base, "POST", "/api/projects/proj/terminal/start", {"cols": 100, "rows": 30}
+                )
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["ok"])
+                sid = data["id"]
+                self.assertEqual(data["cwd"], str(self.home.resolve()))
+                self.assertTrue(data["running"])
+                self.assertEqual(data["cols"], 100)
+
+                since, first = read_until(base, sid, 0, b"$")
+                self.assertTrue(first)
+
+                status, data = self.http_request(
+                    base,
+                    "POST",
+                    f"/api/projects/proj/terminal/{sid}/input",
+                    {"data": 'echo "result-$(expr 6 \\* 7)"\r'},
+                )
+                self.assertEqual(status, 200, data)
+                since, text = read_until(base, sid, since, b"result-42")
+                self.assertIn(b"result-42", text)
+
+                status, data = self.http_request(
+                    base, "POST", f"/api/projects/proj/terminal/{sid}/resize", {"cols": 132, "rows": 41}
+                )
+                self.assertEqual(status, 200, data)
+                self.assertEqual((data["cols"], data["rows"]), (132, 41))
+
+                status, data = self.http_request(base, "POST", f"/api/projects/proj/terminal/{sid}/close", {})
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["closed"])
+                status, data = self.http_request(
+                    base, "POST", f"/api/projects/proj/terminal/{sid}/input", {"data": "x"}
+                )
+                self.assertEqual(status, 404, data)
+                status, data = self.http_request(
+                    base, "POST", "/api/projects/proj/terminal/missing/input", {"data": "x"}
+                )
+                self.assertEqual(status, 404, data)
+                status, data = self.http_request(base, "GET", "/api/projects/nope/terminal/start")
+                self.assertEqual(status, 404, data)
 
     def test_terminal_runner_and_agent_links_routes(self):
         board.board_join({"room": "room1", "author": "ext-1", "project": "proj"})
@@ -1929,11 +2040,12 @@ class WebApiTest(MasterServiceTestCase):
                 status, data = self.http_request(base, "GET", "/api/health")
                 self.assertEqual(status, 200, data)
                 self.assertTrue(data["restart_needed"], data)
-                self.assertEqual(sorted(data["stale_files"]), ["git_service.py", "server.py", "webui.py"])
+                stale_files = ["git_service.py", "server.py", "voice_service.py", "voice_setup.py", "webui.py"]
+                self.assertEqual(sorted(data["stale_files"]), stale_files)
                 status, data = self.http_request(base, "GET", "/api/state")
                 self.assertEqual(status, 200, data)
                 self.assertTrue(data["restart_needed"], data)
-                self.assertEqual(sorted(data["stale_files"]), ["git_service.py", "server.py", "webui.py"])
+                self.assertEqual(sorted(data["stale_files"]), stale_files)
 
     def test_webui_directive_edits_work_without_live_human_session(self):
         stale = board._now_iso(-board.SESSION_LEASE_S - 60)
@@ -3738,6 +3850,162 @@ class AgentStarTest(MasterServiceTestCase):
                 "SELECT author FROM room_starred_agents WHERE room = 'room1' AND author = 'agent-a'"
             )
             self.assertEqual(rows, [])
+
+
+class _VoiceStub:
+    """Tiny local stand-in for voice_service.py used by the HTTP route tests."""
+
+    def __init__(self):
+        self.requests = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, payload, code=200):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    return self._send(
+                        {
+                            "ok": True,
+                            "service": "agent-board-voice",
+                            "engine": "cohere",
+                            "loading": None,
+                            "error": None,
+                            "device": "cuda",
+                        }
+                    )
+                return self._send({"ok": False, "error": "not found"}, 404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                stub.requests.append(
+                    {
+                        "method": "POST",
+                        "path": self.path,
+                        "content_type": self.headers.get("Content-Type"),
+                        "body": body,
+                    }
+                )
+                path = urlparse(self.path).path
+                if path == "/transcribe":
+                    return self._send({"ok": True, "text": "hello there", "engine": "cohere", "ms": 12})
+                if path == "/warm":
+                    try:
+                        engine = json.loads(body.decode("utf-8") or "{}").get("engine", "granite")
+                    except Exception:
+                        engine = "granite"
+                    return self._send({"ok": True, "engine": engine, "ms": 42})
+                return self._send({"ok": False, "error": "not found"}, 404)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    @property
+    def port(self):
+        return self.httpd.server_address[1]
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+class VoiceEnginesTest(MasterServiceTestCase):
+    def test_voice_config_default_and_update(self):
+        cfg = board.read_voice_config()
+        self.assertEqual(cfg["engine"], "granite")
+        self.assertEqual(cfg["default_engine"], "granite")
+        self.assertEqual([engine["id"] for engine in cfg["engines"]], ["granite", "cohere"])
+        updated = board.update_voice_config({"engine": "cohere"})
+        self.assertEqual(updated["engine"], "cohere")
+        self.assertEqual(board.read_voice_config()["engine"], "cohere")
+        with self.assertRaises(board.BoardError):
+            board.update_voice_config({"engine": "nope"})
+        with self.assertRaises(board.BoardError):
+            board.update_voice_config({})
+
+    def test_voice_routes_default_and_patch(self):
+        with mock.patch.object(webui, "voice_installed", return_value=False), self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/voice")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["engine"], "granite")
+            self.assertEqual(data["default_engine"], "granite")
+            self.assertFalse(data["service"]["installed"])
+            status, data = self.http_request(base, "PATCH", "/api/voice", {"engine": "cohere"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["engine"], "cohere")
+            self.assertEqual(data["service"]["installed"], False)
+            status, data = self.http_request(base, "GET", "/api/voice")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["engine"], "cohere")
+            status, data = self.http_request(base, "PATCH", "/api/voice", {"engine": "nope"})
+            self.assertEqual(status, 400, data)
+            self.assertFalse(data["ok"])
+            status, data = self.http_request(base, "GET", "/api/voice/status")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["service"]["running"])
+
+    def test_voice_transcribe_and_warm_proxy(self):
+        stub = _VoiceStub()
+        self.addCleanup(stub.close)
+        pcm = b"\x01\x02\x03\x04" * 8
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_VOICE_PORT": str(stub.port)}), mock.patch.object(
+            webui, "voice_installed", return_value=True
+        ), mock.patch.object(webui, "ensure_voice_running", return_value={"ok": True}):
+            with self.running_server(with_master=False) as (base, httpd):
+                req = urllib.request.Request(
+                    base + "/api/voice/transcribe?engine=cohere",
+                    data=pcm,
+                    method="POST",
+                    headers={"Content-Type": "audio/pcm"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as res:
+                    data = json.loads(res.read().decode("utf-8"))
+                self.assertTrue(data["ok"], data)
+                self.assertEqual(data["text"], "hello there")
+                self.assertEqual(data["engine"], "cohere")
+                self.assertEqual(stub.requests[-1]["path"], "/transcribe?engine=cohere")
+                self.assertEqual(stub.requests[-1]["content_type"], "audio/pcm")
+                self.assertEqual(stub.requests[-1]["body"], pcm)
+
+                status, data = self.http_request(base, "POST", "/api/voice/warm", {"engine": "granite"})
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["engine"], "granite")
+                self.assertEqual(stub.requests[-1]["path"], "/warm")
+                self.assertEqual(json.loads(stub.requests[-1]["body"].decode("utf-8")), {"engine": "granite"})
+
+                status, data = self.http_request(base, "POST", "/api/voice/warm", {"engine": "nope"})
+                self.assertEqual(status, 400, data)
+                status, data = self.http_request(base, "GET", "/api/voice/status")
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["service"]["running"])
+                self.assertEqual(data["service"]["engine"], "cohere")
+                self.assertEqual(data["service"]["device"], "cuda")
+
+    def test_voice_transcribe_requires_install(self):
+        with mock.patch.object(webui, "voice_installed", return_value=False), self.running_server(with_master=False) as (base, httpd):
+            req = urllib.request.Request(
+                base + "/api/voice/transcribe?engine=granite",
+                data=b"\x00\x00" * 10,
+                method="POST",
+                headers={"Content-Type": "audio/pcm"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(ctx.exception.code, 503)
+            payload = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("voice_setup.py setup", payload["error"])
 
 
 if __name__ == "__main__":

@@ -995,7 +995,7 @@ def build_parser():
     claim.add_argument("room")
     claim.add_argument("--as", dest="author", required=True, help="your author name")
     claim.add_argument("paths", nargs="+", help="files, dirs (src/db/) or globs (tests/*.py)")
-    claim.add_argument("--ttl", type=int, default=1800, help="lease seconds (default 1800)")
+    claim.add_argument("--ttl", type=int, default=600, help="lease seconds (default 600 = 10 min)")
     claim.add_argument("--reason", default=None, help="what you are doing there")
     claim.add_argument("--session", default=None, help="session id holding your author name")
     claim.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")

@@ -576,6 +576,7 @@ function initCustomSelects() {
     'spawn-room',
     'spawn-provider',
     'spawn-model',
+    'voice-engine-select',
   ]) {
     enhanceSelect($(`#${id}`));
   }
@@ -975,7 +976,15 @@ async function api(path, options = {}) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
   }
-  const response = await fetch(path, init);
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch (err) {
+    const error = new Error('Cannot reach the board server. It may be restarting.');
+    error.status = 0;
+    error.cause = err;
+    throw error;
+  }
   let payload = null;
   try {
     payload = await response.json();
@@ -1570,6 +1579,7 @@ function render() {
   renderAsks(room);
   renderTasks(room);
   renderClaims(room);
+  restoreComposerDraft(room);
   syncComposer(room);
   syncConnectAuthor(room);
   maybeAutoMarkRoomRead(room);
@@ -3276,6 +3286,73 @@ function renderClaims(room) {
 
 // --------------------------------------------------------------------------- composer
 
+// Unsent prompt text is saved per composer in localStorage. A failed send, a
+// board restart or a page reload restores it; it is cleared only after the
+// server confirms the post.
+function composerDraftKey(roomId) {
+  return `ab-draft-room:${roomId || ''}`;
+}
+
+function masterDraftKey(projectId) {
+  return `ab-draft-master:${projectId || ''}`;
+}
+
+function readComposerDraft(key) {
+  try {
+    return localStorage.getItem(key) || '';
+  } catch (err) {
+    return '';
+  }
+}
+
+function saveComposerDraft(key, text) {
+  try {
+    if (text && text.trim()) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch (err) {
+    /* storage is optional */
+  }
+}
+
+function isTransientBoardError(err) {
+  const status = err && typeof err.status === 'number' ? err.status : 0;
+  return !status || status === 408 || status === 502 || status === 503 || status === 504;
+}
+
+function sendFailureMessage(err, fallback) {
+  if (isTransientBoardError(err)) {
+    return 'The board is restarting or offline. Your message is safe in the composer; press Send again when the board is back.';
+  }
+  return (err && err.message) || fallback;
+}
+
+function restoreComposerDraft(room) {
+  const input = $('#composer-body');
+  if (!room || !input) return;
+  const roomId = room.id || state.selectedRoom || '';
+  if (state.composerDraftRoom === roomId) return;
+  const previous = state.composerDraftRoom;
+  state.composerDraftRoom = roomId;
+  if (state.editMessageSeq) return;
+  const draft = readComposerDraft(composerDraftKey(roomId));
+  if (draft) input.value = draft;
+  else if (previous !== undefined) input.value = '';
+  renderComposerHighlight();
+}
+
+function restoreMasterDraft(projectId) {
+  const input = $('#master-input');
+  if (!input) return;
+  const key = masterDraftKey(projectId);
+  if (state.masterDraftKey === key) return;
+  const previous = state.masterDraftKey;
+  state.masterDraftKey = key;
+  const draft = readComposerDraft(key);
+  if (draft) input.value = draft;
+  else if (previous !== undefined) input.value = '';
+  renderMasterHighlight();
+}
+
 function focusComposerInput() {
   const room = currentRoom();
   if (!room) return;
@@ -3583,6 +3660,7 @@ function syncComposer(room) {
   }
   $('#composer-mode-hint').textContent = hint;
   $('#composer-body').title = 'Enter to send · Shift+Enter for a new line · Type @ to mention an agent';
+  if (!state.editMessageSeq) saveComposerDraft(composerDraftKey(room.id), $('#composer-body').value);
 }
 
 function showComposerError(message) {
@@ -3754,6 +3832,7 @@ async function handleComposerSubmit(event) {
     const seq = result && result.data && result.data.seq;
     cancelVoiceTyping();
     bodyEl.value = '';
+    saveComposerDraft(composerDraftKey(room.id), '');
     clearAttachments();
     closeMentionPopup();
     state.replyTo = null;
@@ -3764,7 +3843,10 @@ async function handleComposerSubmit(event) {
     await refreshState({ silent: true });
     bodyEl.focus();
   } catch (err) {
-    showComposerError(err.message || 'Could not post the message.');
+    if (!bodyEl.value.trim()) bodyEl.value = outgoingBody;
+    saveComposerDraft(composerDraftKey(room.id), bodyEl.value);
+    showComposerError(sendFailureMessage(err, 'Could not post the message.'));
+    bodyEl.focus();
   } finally {
     setSending(false);
     const activeRoom = currentRoom();
@@ -3779,7 +3861,7 @@ function voiceRecognitionCtor() {
 }
 
 function voiceSupported() {
-  return typeof voiceRecognitionCtor() === 'function';
+  return typeof voiceRecognitionCtor() === 'function' || localVoiceHardwareSupported();
 }
 
 const VOICE_DOT_COLUMNS = 12;
@@ -3949,11 +4031,475 @@ function voiceErrorMessage(code) {
   return `Voice typing stopped (${code || 'error'}).`;
 }
 
+// --------------------------------------------------------------------------- local voice engines (Granite / Cohere)
+
+const VOICE_LOCAL_CONFIG = { loaded: false, data: null, loading: null, refreshTimer: null };
+let voiceStatusTimer = null;
+
+function startVoiceStatusPolling() {
+  if (voiceStatusTimer) return;
+  voiceStatusTimer = window.setInterval(() => {
+    loadVoiceConfig();
+  }, 1500);
+}
+
+function stopVoiceStatusPolling() {
+  if (!voiceStatusTimer) return;
+  window.clearInterval(voiceStatusTimer);
+  voiceStatusTimer = null;
+}
+
+function scheduleVoiceStatusRefresh() {
+  if (VOICE_LOCAL_CONFIG.refreshTimer) return;
+  VOICE_LOCAL_CONFIG.refreshTimer = window.setTimeout(() => {
+    VOICE_LOCAL_CONFIG.refreshTimer = null;
+    loadVoiceConfig();
+  }, 1500);
+}
+
+function localVoiceHardwareSupported() {
+  return Boolean(
+    typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function' &&
+      (window.AudioContext || window.webkitAudioContext)
+  );
+}
+
+async function loadVoiceConfig() {
+  if (VOICE_LOCAL_CONFIG.loading) return VOICE_LOCAL_CONFIG.loading;
+  const pending = (async () => {
+    try {
+      const res = await fetch('/api/voice', { headers: { Accept: 'application/json' } });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok) {
+        VOICE_LOCAL_CONFIG.data = data;
+        VOICE_LOCAL_CONFIG.loaded = true;
+        renderVoiceSettings();
+        if (data.service && data.service.loading) scheduleVoiceStatusRefresh();
+        return data;
+      }
+    } catch (err) {
+      /* older server or offline: browser voice typing stays as fallback */
+    }
+    return VOICE_LOCAL_CONFIG.data;
+  })();
+  VOICE_LOCAL_CONFIG.loading = pending;
+  try {
+    return await pending;
+  } finally {
+    if (VOICE_LOCAL_CONFIG.loading === pending) VOICE_LOCAL_CONFIG.loading = null;
+  }
+}
+
+function voiceEngineLabel(engine, data) {
+  const list = (data && data.engines) || [];
+  const found = list.find((item) => item && item.id === engine);
+  if (found && found.label) return found.label;
+  if (engine === 'cohere') return 'Cohere Transcribe 2';
+  if (engine === 'granite') return 'Granite Speech 5.0 TurboCTC';
+  return 'Browser voice typing';
+}
+
+function renderVoiceSettings() {
+  const data = VOICE_LOCAL_CONFIG.data;
+  const select = $('#voice-engine-select');
+  const status = $('#voice-engine-status');
+  const hint = $('#voice-engine-hint');
+  const engine = (data && data.engine) || 'granite';
+  if (select && select.value !== engine) select.value = engine;
+  if (select) refreshCustomSelect(select);
+  const service = (data && data.service) || {};
+  const loadingLabel = service.loading ? voiceEngineLabel(service.loading, data) : '';
+  if (status) {
+    let text = 'Checking…';
+    if (data) {
+      if (!service.installed) text = 'Not installed';
+      else if (service.loading) text = `Loading ${loadingLabel}…`;
+      else if (service.error) text = 'Error';
+      else if (service.running && service.engine === engine) {
+        text = service.device ? `Ready · ${String(service.device).toUpperCase()}` : 'Ready';
+      } else if (service.running) text = 'Switching…';
+      else text = 'Ready on first use';
+    }
+    if (status.textContent !== text) status.textContent = text;
+  }
+  if (hint) {
+    let text = 'Engines run locally on this computer; audio never leaves the machine.';
+    if (!data) {
+      text = 'Voice provider settings are unavailable right now.';
+    } else if (!service.installed) {
+      text =
+        'Local voice engines are not installed. Run "python3 voice_setup.py setup" in the agent-board folder, then reload.';
+    } else if (service.error) {
+      text = `Voice engine error: ${service.error}`;
+    } else if (service.loading) {
+      text = `${loadingLabel} is loading. The first run downloads the model (Granite about 2 GB, Cohere about 5 GB); this page updates as soon as it is ready.`;
+    } else if (service.running && service.engine !== engine) {
+      text = `${voiceEngineLabel(engine, data)} starts on the next dictation.`;
+    } else {
+      text = `${voiceEngineLabel(engine, data)} runs locally on this computer; audio never leaves the machine.`;
+    }
+    if (hint.textContent !== text) hint.textContent = text;
+  }
+}
+
+async function setVoiceEngine(engine) {
+  if (engine !== 'granite' && engine !== 'cohere') return;
+  try {
+    const data = await api('/api/voice', { method: 'PATCH', body: { engine } });
+    if (data && data.ok) {
+      VOICE_LOCAL_CONFIG.data = data;
+      VOICE_LOCAL_CONFIG.loaded = true;
+    }
+    renderVoiceSettings();
+    showToast(`${voiceEngineLabel(engine, data)} selected`, 'success');
+    startVoiceStatusPolling();
+    // Warm the model in the background so the first mic click is fast.
+    fetch('/api/voice/warm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine }),
+    })
+      .then(() => loadVoiceConfig())
+      .catch(() => {});
+  } catch (err) {
+    showToast(err.message || 'Could not change the voice provider.', 'error');
+  }
+}
+
+function voicePcm16(samples) {
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = Math.max(-1, Math.min(1, samples[i] || 0));
+    pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+  }
+  return pcm;
+}
+
+function voiceConcat(chunks) {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function voiceDownsample(samples, inRate) {
+  if (!inRate || inRate === 16000) return samples;
+  const ratio = inRate / 16000;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = samples[idx] || 0;
+    const b = samples[Math.min(idx + 1, samples.length - 1)] || a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+function releaseLocalDictation(local) {
+  if (!local) return;
+  local.stopped = true;
+  try {
+    if (local.node) local.node.onaudioprocess = null;
+  } catch (err) {
+    /* already released */
+  }
+  try {
+    if (local.node) local.node.disconnect();
+  } catch (err) {
+    /* already released */
+  }
+  try {
+    if (local.source) local.source.disconnect();
+  } catch (err) {
+    /* already released */
+  }
+  try {
+    if (local.sink) local.sink.disconnect();
+  } catch (err) {
+    /* already released */
+  }
+  try {
+    if (local.stream) local.stream.getTracks().forEach((track) => track.stop());
+  } catch (err) {
+    /* already released */
+  }
+  try {
+    if (local.ctx && local.ctx.close) local.ctx.close();
+  } catch (err) {
+    /* already released */
+  }
+}
+
+async function localTranscribe(pcmBuffer, engine) {
+  const res = await fetch(`/api/voice/transcribe?engine=${encodeURIComponent(engine)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'audio/pcm' },
+    body: pcmBuffer,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!res.ok || !data || data.ok === false) {
+    throw new Error((data && data.error) || `Voice typing failed (${res.status})`);
+  }
+  return typeof data.text === 'string' ? data.text.trim() : '';
+}
+
+function finishStoppedLocal(voice, local) {
+  if (voice.local !== local || !local.wantStop || local.pendingFinals > 0) return;
+  local.wantStop = false;
+  voice._finalize();
+}
+
+function stopLocalDictation(voice) {
+  const local = voice.local;
+  if (!local) return;
+  local.wantStop = true;
+  local.stopped = true;
+  releaseLocalDictation(local);
+  const chunks = local.speaking ? local.chunks : [];
+  local.speaking = false;
+  local.chunks = [];
+  if (chunks.length) {
+    local.segId += 1;
+    const pcm = voicePcm16(voiceConcat(chunks));
+    local.pendingFinals += 1;
+    localTranscribe(pcm.buffer, local.engine)
+      .then((text) => {
+        if (voice.local !== local) return;
+        if (text) voice.finals.push(text);
+        voice.interim = '';
+        local.committed = '';
+        local.tentative = '';
+        voice._commitText();
+      })
+      .catch(() => {})
+      .finally(() => {
+        local.pendingFinals = Math.max(0, local.pendingFinals - 1);
+        finishStoppedLocal(voice, local);
+      });
+  }
+  finishStoppedLocal(voice, local);
+}
+
+function localInterimPass(voice, local, segId) {
+  if (voice.local !== local || local.stopped || local.inFlight || !local.chunks.length) return;
+  local.inFlight = true;
+  const pcm = voicePcm16(voiceConcat(local.chunks));
+  localTranscribe(pcm.buffer, local.engine)
+    .then((text) => {
+      if (voice.local !== local || local.stopped || segId !== local.segId) return;
+      const words = text ? text.split(/\s+/).filter(Boolean) : [];
+      const prev = local.prevHyp;
+      let same = 0;
+      while (same < prev.length && same < words.length && prev[same].toLowerCase() === words[same].toLowerCase()) {
+        same += 1;
+      }
+      local.committed = words.slice(0, same).join(' ');
+      local.tentative = words.slice(same).join(' ');
+      local.prevHyp = words;
+      voice.interim = [local.committed, local.tentative].filter(Boolean).join(' ');
+      voice._commitText();
+      if (typeof voice._onText === 'function') voice._onText();
+    })
+    .catch((err) => {
+      if (voice.local === local && !local.stopped) {
+        showToast(err.message || 'Voice typing stopped.', 'error');
+        stopLocalDictation(voice);
+      }
+    })
+    .finally(() => {
+      local.inFlight = false;
+    });
+}
+
+function endLocalSegment(voice, local) {
+  if (voice.local !== local || !local.speaking) return;
+  local.speaking = false;
+  const chunks = local.chunks;
+  local.chunks = [];
+  local.segId += 1;
+  const segId = local.segId;
+  if (!chunks.length) {
+    voice.interim = '';
+    voice._commitText();
+    return;
+  }
+  const pcm = voicePcm16(voiceConcat(chunks));
+  local.pendingFinals += 1;
+  localTranscribe(pcm.buffer, local.engine)
+    .then((text) => {
+      if (voice.local !== local) return;
+      if (text) voice.finals.push(text);
+      if (!local.stopped && !local.speaking && segId === local.segId) {
+        voice.interim = '';
+        local.committed = '';
+        local.tentative = '';
+        local.prevHyp = [];
+      }
+      voice._commitText();
+      if (typeof voice._onText === 'function') voice._onText();
+    })
+    .catch((err) => {
+      if (voice.local === local && !local.stopped) {
+        showToast(err.message || 'Voice typing stopped.', 'error');
+        stopLocalDictation(voice);
+      }
+    })
+    .finally(() => {
+      local.pendingFinals = Math.max(0, local.pendingFinals - 1);
+      finishStoppedLocal(voice, local);
+    });
+}
+
+function handleLocalChunk(voice, local, samples) {
+  if (voice.local !== local || local.stopped || !samples.length) return;
+  const durationMs = (samples.length / 16000) * 1000;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i];
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / samples.length);
+  if (local.calibrationFrames < 5) {
+    local.noiseFloor = local.calibrationFrames === 0 ? rms : Math.min(local.noiseFloor, rms);
+    local.calibrationFrames += 1;
+  }
+  const threshold = Math.max(0.009, (local.noiseFloor || 0.004) * 3.0);
+  if (!local.speaking) {
+    if (rms < threshold) return;
+    local.speaking = true;
+    local.silenceMs = 0;
+    local.segmentMs = 0;
+    local.chunks = [];
+    local.prevHyp = [];
+    local.committed = '';
+    local.tentative = '';
+    local.segId += 1;
+    local.lastSendAt = 0;
+  }
+  local.chunks.push(samples);
+  local.segmentMs += durationMs;
+  const quiet = Math.max(0.006, (local.noiseFloor || 0.004) * 2.2);
+  if (rms < quiet) local.silenceMs += durationMs;
+  else local.silenceMs = 0;
+  if (local.silenceMs >= 750 || local.segmentMs >= 10000) {
+    endLocalSegment(voice, local);
+    return;
+  }
+  const now = performance.now();
+  if (local.segmentMs >= 400 && now - local.lastSendAt >= 420) {
+    local.lastSendAt = now;
+    localInterimPass(voice, local, local.segId);
+  }
+}
+
+async function startLocalDictation(voice, engine) {
+  if (!localVoiceHardwareSupported()) {
+    showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Firefox.', 'error');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    const name = (err && err.name) || '';
+    let message = 'Could not start voice typing.';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+      message = 'Microphone access was denied. Allow the microphone in your browser and try again.';
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      message = 'No microphone was found.';
+    }
+    showToast(message, 'error');
+    return;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new Ctx({ sampleRate: 16000 });
+  } catch (err) {
+    ctx = new Ctx();
+  }
+  try {
+    if (ctx.state === 'suspended' && ctx.resume) await ctx.resume();
+  } catch (err) {
+    /* resume is best effort */
+  }
+  const local = {
+    engine,
+    stream,
+    ctx,
+    source: null,
+    node: null,
+    sink: null,
+    chunks: [],
+    speaking: false,
+    silenceMs: 0,
+    segmentMs: 0,
+    segId: 0,
+    lastSendAt: 0,
+    inFlight: false,
+    pendingFinals: 0,
+    wantStop: false,
+    stopped: false,
+    prevHyp: [],
+    committed: '',
+    tentative: '',
+    noiseFloor: 0,
+    calibrationFrames: 0,
+  };
+  const inputEl = voice._input || null;
+  voice.local = local;
+  voice.base = inputEl ? inputEl.value : '';
+  voice.finals = [];
+  voice.interim = '';
+  try {
+    const source = ctx.createMediaStreamSource(stream);
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    source.connect(node);
+    node.connect(sink);
+    sink.connect(ctx.destination);
+    local.source = source;
+    local.node = node;
+    local.sink = sink;
+    node.onaudioprocess = (event) => {
+      if (voice.local !== local || local.stopped) return;
+      const inputData = event.inputBuffer.getChannelData(0);
+      const samples = voiceDownsample(new Float32Array(inputData), ctx.sampleRate);
+      handleLocalChunk(voice, local, samples);
+    };
+    if (typeof voice._setButton === 'function') voice._setButton(true);
+    if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+  } catch (err) {
+    releaseLocalDictation(local);
+    if (voice.local === local) voice.local = null;
+    showToast('Could not start voice typing.', 'error');
+  }
+}
+
 // Shared voice typing engine for the room composer and the agent chat boxes.
 function createVoiceTyping(options) {
   const { input, button, names, onState, onText, onEnd } = options || {};
   const voice = {
     recognition: null,
+    local: null,
     base: '',
     finals: [],
     interim: '',
@@ -3973,6 +4519,9 @@ function createVoiceTyping(options) {
   };
 
   const clear = () => {
+    const local = voice.local;
+    voice.local = null;
+    if (local) releaseLocalDictation(local);
     voice.recognition = null;
     voice.base = '';
     voice.finals = [];
@@ -4004,10 +4553,20 @@ function createVoiceTyping(options) {
     if (callback) callback();
   };
 
+  voice._commitText = commitText;
+  voice._finalize = finalize;
+  voice._setButton = setButton;
+  voice._onText = onText;
+  voice._input = input;
+
   return {
-    active: () => Boolean(voice.recognition),
+    active: () => Boolean(voice.recognition || voice.local),
     sendingAfterVoice: () => voice.sendAfterVoice,
-    toggle: () => {
+    toggle: async () => {
+      if (voice.local) {
+        stopLocalDictation(voice);
+        return;
+      }
       if (voice.recognition) {
         try {
           voice.recognition.stop();
@@ -4015,6 +4574,21 @@ function createVoiceTyping(options) {
           if (voice.recognition) finalize();
         }
         return;
+      }
+      const config = VOICE_LOCAL_CONFIG.loaded ? VOICE_LOCAL_CONFIG.data : await loadVoiceConfig();
+      const service = config && config.service;
+      if (localVoiceHardwareSupported() && service && service.installed) {
+        if (service.loading) {
+          showToast(`${voiceEngineLabel(service.loading, config)} is still loading. Your first words appear when the model is ready.`);
+        }
+        await startLocalDictation(voice, config.engine || config.default_engine || 'granite');
+        return;
+      }
+      if (localVoiceHardwareSupported() && service && !service.installed) {
+        showToast(
+          'Local voice engines are not installed; using browser voice typing. Run: python3 voice_setup.py setup to enable Granite and Cohere.',
+          'error'
+        );
       }
       const Ctor = voiceRecognitionCtor();
       if (!Ctor || !input) {
@@ -4064,6 +4638,20 @@ function createVoiceTyping(options) {
       }
     },
     stopForSend: (callback) => {
+      if (voice.local) {
+        if (voice.sendAfterVoice) return true;
+        voice.sendAfterVoice = true;
+        voice.sendCallback = typeof callback === 'function' ? callback : null;
+        if (voice.stopTimer) window.clearTimeout(voice.stopTimer);
+        voice.stopTimer = window.setTimeout(() => {
+          voice.stopTimer = null;
+          if (!voice.sendAfterVoice) return;
+          if (voice.local) finalize();
+          else if (voice.sendCallback) voice.sendCallback();
+        }, 6000);
+        stopLocalDictation(voice);
+        return true;
+      }
       const recognition = voice.recognition;
       if (!recognition) return false;
       if (voice.sendAfterVoice) return true;
@@ -4265,6 +4853,7 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
   }
   if (voiceBtn && voiceSupported()) {
     voiceBtn.hidden = false;
+    if (voiceWrap) voiceWrap.classList.add('has-voice');
     voiceBtn.addEventListener('click', () => extras.toggleVoice());
   }
   return extras;
@@ -4681,10 +5270,10 @@ function cancelComposerEdit() {
   state.composerKind = 'task';
   removeTempComposerKinds();
   const body = $('#composer-body');
-  if (body) body.value = '';
+  const room = currentRoom();
+  if (body) body.value = room ? readComposerDraft(composerDraftKey(room.id)) : '';
   clearComposerError();
   closeMentionPopup();
-  const room = currentRoom();
   if (room) syncComposer(room);
   else updateComposerEditUI();
 }
@@ -4719,7 +5308,7 @@ async function saveComposerEdit(room, bodyEl, body) {
     state.editMessageRoom = '';
     state.composerKind = 'task';
     removeTempComposerKinds();
-    bodyEl.value = '';
+    bodyEl.value = readComposerDraft(composerDraftKey(editRoom));
     closeMentionPopup();
     closeAllCustomDropdowns();
     showToast(`Message #${seq} updated`, 'success');
@@ -5496,7 +6085,7 @@ const TUTORIAL_STEPS = [
     id: 'control',
     title: 'Open the control room',
     summary: 'Each project has a Control room above its rooms for master chat, git and terminal.',
-    copy: 'Click Control room in the project room list. The left panel is the master chat with voice typing, braille dots and the push/pull shortcuts. The right panel is the git manager: branch chip, branches, changes with diffs, commit/commit+push, push/pull, history and the git setup/auth help. Toggle Terminal in the master chat header to run a one-shot command.',
+    copy: 'Click Control room in the project room list. The left panel is the master chat with voice typing, braille dots and the push/pull shortcuts. The right panel is the git manager: branch chip, branches, changes with diffs, commit/commit+push, push/pull, history and the git setup/auth help. Toggle Terminal in the master chat header to open a real interactive shell (PTY) in the project folder. Type commands directly, run full-screen tools like vim, htop or ssh, and use Clear or Restart shell in the terminal bar; the shell stays alive while you switch back to chat and closes when you leave the control room.',
   },
 ];
 
@@ -6690,10 +7279,14 @@ function openSettingsDialog(opener) {
   closeSidebar({ restoreFocus: false });
   state.settingsOpener = opener || document.activeElement;
   if (!dialog.open) dialog.showModal();
+  renderVoiceSettings();
+  loadVoiceConfig();
+  startVoiceStatusPolling();
   window.setTimeout(() => $('#settings-close').focus(), 0);
 }
 
 function closeSettingsDialog() {
+  stopVoiceStatusPolling();
   const dialog = $('#settings-dialog');
   if (dialog && dialog.open) dialog.close();
   disarmShutdown();
@@ -7202,6 +7795,9 @@ function openSwarm(projectId, { focus = true } = {}) {
     state.controlOpen = false;
     state.controlSig = '';
     stopMasterPoll();
+    closeTerminalSession();
+    state.controlMode = 'chat';
+    applyControlPanelMode();
     applyControlView();
   }
   const wasOpen = state.swarmOpen;
@@ -7296,6 +7892,7 @@ function openControl(projectId, { focus = true } = {}) {
   if (changed) {
     state.controlSig = '';
     state.controlMode = 'chat';
+    closeTerminalSession();
     if (state.masterExtras) state.masterExtras.reset();
     state.masterHandle = '';
     state.terminal.result = null;
@@ -7320,6 +7917,9 @@ function closeControl() {
   state.controlOpen = false;
   state.controlSig = '';
   stopMasterPoll();
+  closeTerminalSession();
+  state.controlMode = 'chat';
+  applyControlPanelMode();
   applyControlView();
   const room = state.selectedRoom || readHashRoom();
   const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
@@ -7349,6 +7949,7 @@ function renderControl() {
     }
   }
   if (!project) return;
+  restoreMasterDraft(pid);
   applyControlPanelMode();
   renderMasterDock(pid);
   renderTerminal();
@@ -7667,38 +8268,437 @@ function renderSwarmAgents(agents, running, projectId) {
 
 // --------------------------------------------------------------------------- control room: terminal + git manager
 
-function renderTerminal() {
-  const out = $('#terminal-output');
-  if (!out) return;
-  clear(out);
-  const term = state.terminal;
+const terminalUi = {
+  projectId: '',
+  sessionId: '',
+  xterm: null,
+  fit: null,
+  observer: null,
+  abort: null,
+  pollToken: 0,
+  pollActive: false,
+  starting: false,
+  running: false,
+  offset: 0,
+  exitShown: false,
+  lastCols: 0,
+  lastRows: 0,
+  resizeTimer: 0,
+  themeConfig: null,
+  themeRequested: false,
+};
+
+function terminalError(message) {
   const errorEl = $('#terminal-error');
-  if (errorEl) {
-    errorEl.hidden = !term.error;
-    errorEl.textContent = term.error || '';
+  if (!errorEl) return;
+  errorEl.hidden = !message;
+  errorEl.textContent = message || '';
+}
+
+function setTerminalStatus(text, mode) {
+  const statusEl = $('#terminal-status');
+  if (statusEl) statusEl.textContent = text || 'Shell';
+  const led = $('#terminal-led');
+  if (led) {
+    led.classList.toggle('is-live', mode === 'live');
+    led.classList.toggle('is-error', mode === 'error');
   }
-  if (term.running) {
-    out.appendChild(el('div', { class: 'terminal-empty' }, 'Running…'));
-    return;
-  }
-  if (!term.result) {
-    out.appendChild(el('div', { class: 'terminal-empty' }, 'Run a command in the project folder. Output, exit code and duration show here.'));
-    return;
-  }
-  const result = term.result;
-  const exit = Number(result.exit_code);
-  out.appendChild(
-    el(
-      'div',
-      { class: 'terminal-meta' },
-      el('span', { class: `terminal-exit ${exit === 0 ? 'is-ok' : 'is-bad'}` }, `exit ${result.exit_code === null || result.exit_code === undefined ? '—' : result.exit_code}`),
-      result.cwd ? el('span', {}, `cwd ${result.cwd}`) : null,
-      el('span', {}, `${Math.round(Number(result.duration_ms) || 0)} ms`)
-    )
+}
+
+function terminalBase(projectId, sessionId, suffix) {
+  return `/api/projects/${encodeURIComponent(projectId)}/terminal/${encodeURIComponent(sessionId)}/${suffix}`;
+}
+
+async function terminalRequest(url, options = {}) {
+  const headers = Object.assign(
+    { Accept: 'application/json' },
+    options.body ? { 'Content-Type': 'application/json' } : {},
+    options.headers || {}
   );
-  const pre = el('pre', { class: 'terminal-pre' });
-  pre.textContent = result.output || '(no output)';
-  out.appendChild(pre);
+  const res = await fetch(url, { ...options, headers, cache: 'no-store' });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = {};
+  }
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Terminal request failed (${res.status})`);
+  }
+  return data;
+}
+
+function base64ToBytes(value) {
+  const binary = window.atob(value || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+const TERMINAL_PALETTE_NAMES = [
+  'black',
+  'red',
+  'green',
+  'yellow',
+  'blue',
+  'magenta',
+  'cyan',
+  'white',
+  'brightBlack',
+  'brightRed',
+  'brightGreen',
+  'brightYellow',
+  'brightBlue',
+  'brightMagenta',
+  'brightCyan',
+  'brightWhite',
+];
+
+const TERMINAL_FALLBACK_THEME = {
+  source: 'fallback',
+  profile: '',
+  foreground: '#ffffff',
+  background: '#000000',
+  cursor: '#ffffff',
+  cursorAccent: '#000000',
+  palette: [
+    '#000000',
+    '#ff5555',
+    '#50fa7b',
+    '#f1fa8c',
+    '#5ca8ff',
+    '#ff79c6',
+    '#8be9fd',
+    '#ffffff',
+    '#7b8493',
+    '#ff6e6e',
+    '#69ff94',
+    '#ffffa5',
+    '#6cb6ff',
+    '#ff92d0',
+    '#a4ffff',
+    '#ffffff',
+  ],
+};
+
+function xtermThemeFromConfig(config) {
+  const cfg = config && typeof config === 'object' ? config : TERMINAL_FALLBACK_THEME;
+  const palette = Array.isArray(cfg.palette) ? cfg.palette : TERMINAL_FALLBACK_THEME.palette;
+  const theme = {
+    background: 'rgba(0, 0, 0, 0)',
+    foreground: cfg.foreground || '#ffffff',
+    cursor: cfg.cursor || cfg.foreground || '#ffffff',
+    cursorAccent: cfg.cursorAccent || '#000000',
+    selectionBackground: 'rgba(255, 255, 255, 0.30)',
+  };
+  TERMINAL_PALETTE_NAMES.forEach((name, index) => {
+    const color = palette[index];
+    if (typeof color === 'string' && color) theme[name] = color;
+  });
+  return theme;
+}
+
+function applyTerminalTheme(config) {
+  if (!config || typeof config !== 'object') return;
+  terminalUi.themeConfig = config;
+  if (terminalUi.xterm) {
+    terminalUi.xterm.options.theme = xtermThemeFromConfig(config);
+  }
+}
+
+async function loadTerminalTheme() {
+  try {
+    const res = await fetch('/api/terminal/theme', {
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    const data = await res.json();
+    if (res.ok && data && data.ok !== false) applyTerminalTheme(data);
+  } catch (err) {
+    // Keep the bright fallback theme on cross-platform or offline servers.
+  }
+}
+
+function initTerminal() {
+  const ui = terminalUi;
+  if (ui.xterm) return ui.xterm;
+  const stage = $('#terminal-stage');
+  if (!stage) return null;
+  if (typeof window.Terminal !== 'function' || !window.FitAddon || typeof window.FitAddon.FitAddon !== 'function') {
+    terminalError('Terminal assets did not load. Reload the page and try again.');
+    setTerminalStatus('Terminal unavailable', 'error');
+    return null;
+  }
+  const term = new window.Terminal({
+    allowTransparency: true,
+    allowProposedApi: true,
+    cursorBlink: true,
+    cursorStyle: 'block',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace',
+    fontSize: 13,
+    fontWeight: 500,
+    fontWeightBold: 700,
+    lineHeight: 1.18,
+    scrollback: 5000,
+    theme: xtermThemeFromConfig(ui.themeConfig || TERMINAL_FALLBACK_THEME),
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(stage);
+  ui.xterm = term;
+  ui.fit = fit;
+  if (!ui.themeRequested) {
+    ui.themeRequested = true;
+    loadTerminalTheme();
+  }
+  term.onData((data) => sendTerminalInput(data));
+  if (typeof ResizeObserver !== 'undefined') {
+    ui.observer = new ResizeObserver(() => {
+      window.clearTimeout(ui.resizeTimer);
+      ui.resizeTimer = window.setTimeout(() => fitTerminal(), 80);
+    });
+    ui.observer.observe(stage);
+  }
+  return term;
+}
+
+function focusTerminal() {
+  const ui = terminalUi;
+  if (!ui.xterm) return;
+  window.setTimeout(() => {
+    if (state.controlMode === 'terminal' && state.controlOpen) ui.xterm.focus();
+  }, 0);
+}
+
+function fitTerminal() {
+  const ui = terminalUi;
+  const stage = $('#terminal-stage');
+  if (!ui.xterm || !ui.fit || !stage || state.controlMode !== 'terminal') return;
+  if (!stage.clientWidth || !stage.clientHeight) return;
+  try {
+    ui.fit.fit();
+  } catch (err) {
+    return;
+  }
+  const cols = ui.xterm.cols;
+  const rows = ui.xterm.rows;
+  if (cols === ui.lastCols && rows === ui.lastRows) return;
+  ui.lastCols = cols;
+  ui.lastRows = rows;
+  if (ui.sessionId && ui.running) sendTerminalResize(cols, rows);
+}
+
+function sendTerminalResize(cols, rows) {
+  const ui = terminalUi;
+  if (!ui.projectId || !ui.sessionId || !ui.running) return;
+  terminalRequest(terminalBase(ui.projectId, ui.sessionId, 'resize'), {
+    method: 'POST',
+    body: JSON.stringify({ cols, rows }),
+  }).catch(() => {});
+}
+
+function sendTerminalInput(data) {
+  const ui = terminalUi;
+  if (!ui.projectId || !ui.sessionId || !ui.running || !data) return;
+  const pid = ui.projectId;
+  const sid = ui.sessionId;
+  terminalRequest(terminalBase(pid, sid, 'input'), {
+    method: 'POST',
+    body: JSON.stringify({ data }),
+  }).catch((err) => {
+    if (ui.sessionId === sid) {
+      terminalError(err.message || 'Could not send input to the terminal.');
+      setTerminalStatus('Connection lost', 'error');
+    }
+  });
+}
+
+function pauseTerminalPoll() {
+  const ui = terminalUi;
+  ui.pollActive = false;
+  ui.pollToken += 1;
+  if (ui.abort) {
+    const controller = ui.abort;
+    ui.abort = null;
+    try {
+      controller.abort();
+    } catch (err) {}
+  }
+}
+
+function resumeTerminalPoll() {
+  const ui = terminalUi;
+  if (!ui.projectId || !ui.sessionId || !ui.running) return;
+  if (!state.controlOpen || state.controlMode !== 'terminal') return;
+  if (ui.pollActive) return;
+  ui.pollActive = true;
+  const token = (ui.pollToken += 1);
+  pollTerminalOutput(token);
+}
+
+async function pollTerminalOutput(token) {
+  const ui = terminalUi;
+  if (token !== ui.pollToken || !ui.projectId || !ui.sessionId || !ui.running) {
+    ui.pollActive = false;
+    return;
+  }
+  const pid = ui.projectId;
+  const sid = ui.sessionId;
+  const controller = new AbortController();
+  ui.abort = controller;
+  try {
+    const res = await fetch(`${terminalBase(pid, sid, 'output')}?since=${ui.offset}&wait=20`, {
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (token !== ui.pollToken) return;
+    ui.abort = null;
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Terminal output failed (${res.status})`);
+    }
+    if (data.data && ui.xterm) ui.xterm.write(base64ToBytes(data.data));
+    ui.offset = Number(data.since) || 0;
+    if (data.running === false || (data.exit_code !== null && data.exit_code !== undefined)) {
+      ui.running = false;
+      ui.pollActive = false;
+      const code = data.exit_code;
+      const label = code === null || code === undefined ? 'process exited' : `process exited with code ${code}`;
+      if (!ui.exitShown) {
+        ui.exitShown = true;
+        if (ui.xterm) ui.xterm.write(`\r\n\x1b[2m[${label} — use Restart shell]\x1b[0m\r\n`);
+      }
+      setTerminalStatus(code === null || code === undefined ? 'Shell exited' : `Shell exited (code ${code})`, 'idle');
+      return;
+    }
+    if (token === ui.pollToken && state.controlOpen && state.controlMode === 'terminal') {
+      pollTerminalOutput(token);
+    } else {
+      ui.pollActive = false;
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (token !== ui.pollToken) return;
+    ui.abort = null;
+    ui.pollActive = false;
+    if (!ui.running) return;
+    terminalError(err.message || 'Terminal connection lost.');
+    setTerminalStatus('Connection lost', 'error');
+    window.setTimeout(() => {
+      if (token === ui.pollToken && ui.running && ui.sessionId && state.controlOpen && state.controlMode === 'terminal') {
+        ui.pollActive = true;
+        pollTerminalOutput(token);
+      }
+    }, 1500);
+  }
+}
+
+async function closeTerminalSession() {
+  const ui = terminalUi;
+  pauseTerminalPoll();
+  const pid = ui.projectId;
+  const sid = ui.sessionId;
+  ui.projectId = '';
+  ui.sessionId = '';
+  ui.running = false;
+  ui.starting = false;
+  ui.offset = 0;
+  ui.exitShown = false;
+  ui.pollActive = false;
+  if (ui.xterm) {
+    try {
+      ui.xterm.reset();
+    } catch (err) {}
+  }
+  terminalError('');
+  setTerminalStatus('Shell', 'idle');
+  if (pid && sid) {
+    try {
+      await terminalRequest(terminalBase(pid, sid, 'close'), { method: 'POST', body: JSON.stringify({}) });
+    } catch (err) {
+      // The session may already be gone.
+    }
+  }
+}
+
+async function ensureTerminalSession() {
+  const ui = terminalUi;
+  const pid = state.controlProject || '';
+  if (!pid || state.controlMode !== 'terminal' || !state.controlOpen || ui.starting) return;
+  if (!ui.xterm) initTerminal();
+  if (!ui.xterm) return;
+  if (ui.sessionId && ui.projectId === pid) {
+    if (ui.running) {
+      resumeTerminalPoll();
+      focusTerminal();
+      return;
+    }
+    await closeTerminalSession();
+  } else if (ui.sessionId) {
+    await closeTerminalSession();
+  }
+  fitTerminal();
+  const cols = Math.max(20, ui.xterm.cols || 80);
+  const rows = Math.max(5, ui.xterm.rows || 24);
+  ui.projectId = pid;
+  ui.starting = true;
+  ui.offset = 0;
+  ui.exitShown = false;
+  ui.lastCols = cols;
+  ui.lastRows = rows;
+  terminalError('');
+  setTerminalStatus('Starting shell…', 'idle');
+  try {
+    const data = await terminalRequest(`/api/projects/${encodeURIComponent(pid)}/terminal/start`, {
+      method: 'POST',
+      body: JSON.stringify({ cols, rows }),
+    });
+    if (!state.controlOpen || state.controlProject !== pid) {
+      terminalRequest(terminalBase(pid, data.id, 'close'), { method: 'POST', body: JSON.stringify({}) }).catch(() => {});
+      ui.starting = false;
+      ui.projectId = '';
+      return;
+    }
+    if (data.cols && data.rows && (data.cols !== ui.xterm.cols || data.rows !== ui.xterm.rows)) {
+      try {
+        ui.xterm.resize(data.cols, data.rows);
+      } catch (err) {}
+    }
+    ui.sessionId = data.id;
+    ui.running = true;
+    ui.starting = false;
+    ui.offset = 0;
+    const shellName = String(data.shell || 'shell').split('/').pop();
+    const cwd = data.cwd ? ` · ${data.cwd}` : '';
+    setTerminalStatus(`${shellName}${cwd}`, 'live');
+    focusTerminal();
+    if (state.controlMode === 'terminal' && state.controlOpen) resumeTerminalPoll();
+  } catch (err) {
+    ui.starting = false;
+    ui.running = false;
+    terminalError(err.message || 'Could not start the terminal.');
+    setTerminalStatus('Terminal failed to start', 'error');
+  }
+}
+
+async function restartTerminal() {
+  if (terminalUi.starting) return;
+  await closeTerminalSession();
+  ensureTerminalSession();
+}
+
+function renderTerminal() {
+  if (!state.controlOpen || state.controlMode !== 'terminal') {
+    pauseTerminalPoll();
+    return;
+  }
+  if (!terminalUi.running && !terminalUi.starting && !terminalUi.sessionId) {
+    ensureTerminalSession();
+  } else {
+    fitTerminal();
+    if (terminalUi.running) resumeTerminalPoll();
+  }
 }
 
 function showTerminalPanel(terminal) {
@@ -7707,12 +8707,11 @@ function showTerminalPanel(terminal) {
   const pid = state.controlProject;
   if (pid) renderMasterDock(pid);
   if (terminal) {
-    renderTerminal();
-    window.setTimeout(() => {
-      const input = $('#terminal-input');
-      if (input) input.focus();
-    }, 0);
+    ensureTerminalSession();
+    fitTerminal();
+    focusTerminal();
   } else {
+    pauseTerminalPoll();
     window.setTimeout(() => {
       const input = $('#master-input');
       if (input) input.focus();
@@ -7720,44 +8719,13 @@ function showTerminalPanel(terminal) {
   }
 }
 
-async function runTerminalCommand(event) {
-  if (event) event.preventDefault();
-  if (state.terminal.running) return;
-  const pid = state.controlProject;
-  const input = $('#terminal-input');
-  const command = ((input && input.value) || '').trim();
-  state.terminal.error = '';
-  if (!pid) return;
-  if (!command) {
-    state.terminal.error = 'Write a command first.';
-    renderTerminal();
-    if (input) input.focus();
-    return;
-  }
-  state.terminal.command = command;
-  state.terminal.running = true;
-  state.terminal.result = null;
-  const button = $('#terminal-run');
-  setButtonBusy(button, true, 'Running…');
-  if (input) input.disabled = true;
-  renderTerminal();
+window.addEventListener('beforeunload', () => {
+  const ui = terminalUi;
+  if (!ui.projectId || !ui.sessionId) return;
   try {
-    const result = await api(`/api/projects/${encodeURIComponent(pid)}/terminal/run`, {
-      method: 'POST',
-      body: { command },
-    });
-    state.terminal.result = result || null;
-    if (input) input.value = '';
-  } catch (err) {
-    state.terminal.error = err.message || 'Could not run the command.';
-  } finally {
-    state.terminal.running = false;
-    setButtonBusy(button, false);
-    if (input) input.disabled = false;
-    renderTerminal();
-    if (input) input.focus();
-  }
-}
+    navigator.sendBeacon(terminalBase(ui.projectId, ui.sessionId, 'close'), new Blob(['{}'], { type: 'application/json' }));
+  } catch (err) {}
+});
 
 function gitProject() {
   return state.controlProject || state.git.project || '';
@@ -9234,6 +10202,7 @@ function renderMasterHighlight() {
   const input = $('#master-input');
   const dots = $('#master-voice-dots');
   if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
+  if (state.controlOpen) saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), input.value);
   const text = input.value || '';
   const master = controlMaster();
   const names = projectVoiceNames(master && master.project, master && master.handle);
@@ -9292,6 +10261,7 @@ async function handleMasterSend(event) {
       body: { text, wait: false, attachments },
     });
     if (input) input.value = '';
+    saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), '');
     if (extras) extras.reset();
     if (result && result.agent) store.agent = result.agent;
     if (result && result.started === false) {
@@ -9307,8 +10277,10 @@ async function handleMasterSend(event) {
       pollMaster();
     }
   } catch (err) {
+    if (input && !input.value.trim()) input.value = text;
+    saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), input ? input.value : text);
     if (errorEl) {
-      errorEl.textContent = err.message || 'Could not send the message.';
+      errorEl.textContent = sendFailureMessage(err, 'Could not send the message.');
       errorEl.hidden = false;
     }
   } finally {
@@ -11335,10 +12307,17 @@ function bindSwarmEvents() {
   if (controlToggle) {
     controlToggle.addEventListener('click', () => showTerminalPanel(state.controlMode !== 'terminal'));
   }
-  const terminalBack = $('#terminal-back');
-  if (terminalBack) terminalBack.addEventListener('click', () => showTerminalPanel(false));
-  const terminalForm = $('#terminal-form');
-  if (terminalForm) terminalForm.addEventListener('submit', runTerminalCommand);
+  const terminalRestart = $('#terminal-restart');
+  if (terminalRestart) terminalRestart.addEventListener('click', restartTerminal);
+  const terminalClear = $('#terminal-clear');
+  if (terminalClear) {
+    terminalClear.addEventListener('click', () => {
+      if (terminalUi.xterm) {
+        terminalUi.xterm.clear();
+        terminalUi.xterm.focus();
+      }
+    });
+  }
   const gitRefresh = $('#git-refresh-btn');
   if (gitRefresh) gitRefresh.addEventListener('click', () => loadGit(state.controlProject || ''));
   const configureMaster = $('#master-configure-btn');
@@ -11772,6 +12751,10 @@ function bindEvents() {
   if (editComposerToggle) editComposerToggle.addEventListener('click', () => applyEditInComposer(!state.editInComposer));
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
+  const voiceEngineSelect = $('#voice-engine-select');
+  if (voiceEngineSelect) {
+    voiceEngineSelect.addEventListener('change', (event) => setVoiceEngine(event.target.value));
+  }
   $('#settings-close').addEventListener('click', closeSettingsDialog);
   $('#settings-done').addEventListener('click', closeSettingsDialog);
   const settingsOpenProviders = $('#settings-open-providers-btn');
@@ -11786,6 +12769,7 @@ function bindEvents() {
     if (event.target === settingsDialog) closeSettingsDialog();
   });
   settingsDialog.addEventListener('close', () => {
+    stopVoiceStatusPolling();
     if (state.settingsOpener && document.contains(state.settingsOpener)) {
       state.settingsOpener.focus();
     }
@@ -12821,6 +13805,7 @@ function init() {
   bindSwarmEvents();
   bindTutorialEvents();
   updateOnboardPreview();
+  loadVoiceConfig();
   if (state.providersOpen) {
     loadProvidersSettings();
     loadHooks();

@@ -341,7 +341,7 @@ def main(argv: list[str]) -> int:
                         f"(default {DEFAULT_CURSOR_HOOKS}; .cursor/hooks.json for one project)")
     parser.add_argument("--freebuff-hooks", nargs="?", const=str(DEFAULT_FREEBUFF_HOOKS), default=None,
                         metavar="HOOKS_JSON", help="Freebuff hooks.json to add hooks to "
-                        f"(default {DEFAULT_FREEBUFF_HOOKS}; PreToolUse claim guard + PostToolUse activity ping)")
+                        f"(default {DEFAULT_FREEBUFF_HOOKS}; PreToolUse auto-claim + claim guard, PostToolUse lease refresh)")
     parser.add_argument("--require-post", action="store_true",
                         help="stop hook continues once when an agent posted nothing in a shared room")
     args = parser.parse_args(argv)

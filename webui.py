@@ -28,11 +28,13 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "webui"
@@ -40,9 +42,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024
+MAX_VOICE_BODY = 16 * 1024 * 1024
 UPLOAD_DIRNAME = "uploads"
+VOICE_DIRNAME = ".venv-voice"
+VOICE_DEFAULT_PORT = 8791
 HUMAN_AUTHOR = "human"
-STALE_SOURCES = ("server.py", "webui.py", "git_service.py")
+STALE_SOURCES = ("server.py", "webui.py", "git_service.py", "terminal_service.py", "voice_service.py", "voice_setup.py")
 SERVER_STARTED_AT = time.time()
 
 
@@ -63,10 +68,13 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/vendor/xterm.js": ("vendor/xterm.js", "text/javascript; charset=utf-8"),
+    "/static/vendor/xterm.css": ("vendor/xterm.css", "text/css; charset=utf-8"),
+    "/static/vendor/addon-fit.js": ("vendor/addon-fit.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
@@ -147,6 +155,172 @@ def load_hook_installer():
     import install  # noqa: PLC0415
 
     return install
+
+
+def load_terminal_service():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import terminal_service  # noqa: PLC0415
+
+    return terminal_service
+
+
+_TERMINAL_MANAGER_LOCK = threading.Lock()
+
+
+# --------------------------------------------------------------------------- local voice sidecar
+
+_VOICE_PROC_LOCK = threading.Lock()
+
+
+def voice_python() -> Path:
+    override = (os.environ.get("AGENT_BOARD_VOICE_PYTHON") or "").strip()
+    if override:
+        return Path(override)
+    target = HERE / VOICE_DIRNAME
+    if sys.platform.startswith("win"):
+        return target / "Scripts" / "python.exe"
+    return target / "bin" / "python"
+
+
+def voice_port() -> int:
+    raw = (os.environ.get("AGENT_BOARD_VOICE_PORT") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if 1 <= value <= 65535:
+                return value
+        except ValueError:
+            pass
+    return VOICE_DEFAULT_PORT
+
+
+def voice_base_url() -> str:
+    return f"http://127.0.0.1:{voice_port()}"
+
+
+def voice_installed() -> bool:
+    return voice_python().is_file() and (HERE / "voice_service.py").is_file()
+
+
+def voice_health(timeout: float = 0.8) -> dict | None:
+    try:
+        with urllib.request.urlopen(f"{voice_base_url()}/health", timeout=timeout) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("ok") and data.get("service") == "agent-board-voice":
+            return data
+        return None
+    except Exception:
+        return None
+
+
+def _voice_http(method: str, path: str, body: bytes | None = None, content_type: str | None = None, timeout: float = 10.0) -> dict:
+    req = urllib.request.Request(f"{voice_base_url()}{path}", data=body, method=method)
+    if content_type:
+        req.add_header("Content-Type", content_type)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            raw = res.read()
+    except urllib.error.HTTPError as exc:
+        payload = exc.read()
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except Exception:
+            data = {}
+        message = data.get("error") if isinstance(data, dict) else None
+        raise ApiError(exc.code if 400 <= exc.code < 600 else HTTPStatus.BAD_GATEWAY, message or f"voice service error ({exc.code})") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"local voice service is not reachable: {exc}") from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(HTTPStatus.BAD_GATEWAY, "voice service sent an invalid response") from None
+    if not isinstance(data, dict):
+        raise ApiError(HTTPStatus.BAD_GATEWAY, "voice service sent an invalid response")
+    if data.get("ok") is False:
+        raise ApiError(HTTPStatus.BAD_GATEWAY, str(data.get("error") or "voice service error"))
+    return data
+
+
+def ensure_voice_running(start_timeout: float = 30.0) -> dict:
+    """Return voice sidecar health, starting it on 127.0.0.1 when needed."""
+    if not voice_installed():
+        raise ApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "Local voice service is not installed. Run: python3 voice_setup.py setup",
+        )
+    health = voice_health()
+    if health is not None:
+        return health
+    with _VOICE_PROC_LOCK:
+        health = voice_health()
+        if health is not None:
+            return health
+        board = load_server()
+        log_path = board.HOME / "voice.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_path, "ab", buffering=0)
+        except OSError as exc:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"could not open voice log: {exc}") from None
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(voice_python()),
+                    str(HERE / "voice_service.py"),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(voice_port()),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                cwd=str(HERE),
+            )
+        except OSError as exc:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"could not start local voice service: {exc}") from None
+        finally:
+            log_file.close()
+        try:
+            (board.HOME / "voice.pid").write_text(str(proc.pid), encoding="utf-8")
+        except OSError:
+            pass
+        deadline = time.time() + max(1.0, start_timeout)
+        while time.time() < deadline:
+            health = voice_health(timeout=0.5)
+            if health is not None:
+                return health
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise ApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "Local voice service did not start; see ~/.agent-board/voice.log",
+        )
+
+
+def voice_payload(board) -> dict:
+    config = board.read_voice_config()
+    installed = voice_installed()
+    health = voice_health() if installed else None
+    health = health or {}
+    return {
+        "ok": True,
+        "engine": config["engine"],
+        "default_engine": config["default_engine"],
+        "engines": config["engines"],
+        "service": {
+            "installed": bool(installed),
+            "running": bool(health),
+            "engine": health.get("engine"),
+            "loading": health.get("loading"),
+            "error": health.get("error"),
+            "device": health.get("device"),
+            "loaded_at": health.get("loaded_at"),
+        },
+    }
 
 
 def open_folder(path: Path) -> str:
@@ -606,6 +780,23 @@ class BoardHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _read_voice_body(self) -> bytes:
+        length_raw = self.headers.get("Content-Length")
+        if not length_raw:
+            return b""
+        try:
+            length = int(length_raw)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+        if length < 0:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+        if length > MAX_VOICE_BODY:
+            raise ApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"audio body is too large ({MAX_VOICE_BODY // (1024 * 1024)} MB max)",
+            )
+        return self.rfile.read(length) if length else b""
+
     def _with_attachments(self, text, attachments):
         """Append uploaded files to an owned-agent prompt as absolute paths it can open."""
         if not attachments:
@@ -850,6 +1041,93 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, f"project {project} does not exist")
         return dict(row)
 
+    def _terminal_manager(self):
+        manager = getattr(self.server, "terminals", None)
+        if manager is None:
+            with _TERMINAL_MANAGER_LOCK:
+                manager = getattr(self.server, "terminals", None)
+                if manager is None:
+                    manager = load_terminal_service().TerminalManager()
+                    self.server.terminals = manager
+        return manager
+
+    def _handle_project_terminal(self, method: str, parts: list, qs: dict, proj: dict, cwd: Path):
+        terminal_service = load_terminal_service()
+        manager = self._terminal_manager()
+        project_id = proj["id"]
+        try:
+            if len(parts) == 5 and parts[4] == "run":
+                if method != "POST":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                git = load_git_service()
+                body = self._read_json()
+                result = git.run_terminal_command(
+                    cwd, body.get("command"), timeout=body.get("timeout", git.TERMINAL_TIMEOUT_DEFAULT)
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if len(parts) == 5 and parts[4] == "start":
+                if method != "POST":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                body = self._read_json()
+                session = manager.start(
+                    cwd, project_id, cols=body.get("cols", 80), rows=body.get("rows", 24)
+                )
+                payload = session.view()
+                payload["ok"] = True
+                self._send_json(HTTPStatus.OK, payload)
+                return
+            if len(parts) == 6:
+                session_id = parts[4]
+                action = parts[5]
+                if action == "output":
+                    if method != "GET":
+                        raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                    session = manager.get(session_id, project_id)
+                    since_raw = _first(qs, "since") or "0"
+                    try:
+                        since = int(since_raw)
+                    except ValueError:
+                        raise ApiError(HTTPStatus.BAD_REQUEST, "since must be an integer") from None
+                    wait = 20.0
+                    wait_raw = _first(qs, "wait")
+                    if wait_raw not in (None, ""):
+                        try:
+                            wait = float(wait_raw)
+                        except ValueError:
+                            raise ApiError(HTTPStatus.BAD_REQUEST, "wait must be a number") from None
+                    payload = session.read_output(since, wait)
+                    payload["ok"] = True
+                    self._send_json(HTTPStatus.OK, payload)
+                    return
+                if action in ("input", "resize", "close"):
+                    if method != "POST":
+                        raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                    session = manager.get(session_id, project_id)
+                    if action == "input":
+                        body = self._read_json()
+                        data = body.get("data")
+                        if not isinstance(data, str):
+                            raise ApiError(HTTPStatus.BAD_REQUEST, "input data must be a string")
+                        session.write(data)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "id": session.id})
+                        return
+                    if action == "resize":
+                        body = self._read_json()
+                        resized = session.resize(body.get("cols"), body.get("rows"))
+                        self._send_json(HTTPStatus.OK, {"ok": True, "id": session.id, **resized})
+                        return
+                    closed = manager.close(session_id, project_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "closed": True, **closed})
+                    return
+            raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+        except terminal_service.TerminalError as exc:
+            try:
+                status = HTTPStatus(exc.status)
+            except ValueError:
+                status = HTTPStatus.BAD_REQUEST
+            raise ApiError(status, str(exc)) from None
+
     def _handle_project_tools(self, method: str, parts: list, qs: dict):
         section = parts[3]
         if section == "agents":
@@ -860,15 +1138,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         try:
             cwd = git.project_cwd(proj)
             if section == "terminal":
-                if len(parts) != 5 or parts[4] != "run":
-                    raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
-                if method != "POST":
-                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
-                body = self._read_json()
-                result = git.run_terminal_command(
-                    cwd, body.get("command"), timeout=body.get("timeout", git.TERMINAL_TIMEOUT_DEFAULT)
-                )
-                self._send_json(HTTPStatus.OK, result)
+                self._handle_project_terminal(method, parts, qs, proj, cwd)
                 return
             action = parts[4] if len(parts) > 4 else ""
             if method == "GET":
@@ -1165,6 +1435,13 @@ class BoardHandler(BaseHTTPRequestHandler):
         if method in ("POST", "PUT", "PATCH", "DELETE"):
             self._check_origin()
 
+        if parts == ["api", "terminal", "theme"]:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            theme = load_terminal_service().terminal_theme()
+            self._send_json(HTTPStatus.OK, {"ok": True, **theme})
+            return
+
         if parts == ["api", "health"]:
             if method != "GET":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -1338,6 +1615,72 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return
             except master.MasterServiceError as exc:
                 raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+
+        if parts == ["api", "voice"]:
+            if method == "GET":
+                self._send_json(HTTPStatus.OK, voice_payload(self.board))
+                return
+            if method in ("PATCH", "PUT"):
+                body = self._read_json()
+                try:
+                    self.board.update_voice_config(body)
+                except self.board.BoardError as exc:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+                self._send_json(HTTPStatus.OK, voice_payload(self.board))
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+        if parts == ["api", "voice", "status"]:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            self._send_json(HTTPStatus.OK, voice_payload(self.board))
+            return
+
+        if parts == ["api", "voice", "warm"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            engine = str(body.get("engine") or self.board.read_voice_config()["engine"]).strip().lower()
+            if engine not in self.board.voice_engine_ids():
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"unknown voice engine {body.get('engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
+                )
+            ensure_voice_running()
+            result = _voice_http(
+                "POST",
+                "/warm",
+                json.dumps({"engine": engine}).encode("utf-8"),
+                "application/json",
+                timeout=900.0,
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "engine": result.get("engine", engine), "ms": result.get("ms"), "config": voice_payload(self.board)},
+            )
+            return
+
+        if parts == ["api", "voice", "transcribe"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            engine = str(_first(qs, "engine") or self.board.read_voice_config()["engine"]).strip().lower()
+            if engine not in self.board.voice_engine_ids():
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"unknown voice engine {_first(qs, 'engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
+                )
+            raw = self._read_voice_body()
+            ensure_voice_running()
+            contentType = self.headers.get("Content-Type") or "audio/pcm"
+            result = _voice_http(
+                "POST",
+                f"/transcribe?engine={quote(engine)}",
+                raw,
+                contentType,
+                timeout=120.0,
+            )
+            self._send_json(HTTPStatus.OK, result)
+            return
 
         if parts == ["api", "settings", "limits"]:
             master = load_master_service()
@@ -2213,7 +2556,16 @@ class BoardHTTPServer(ThreadingHTTPServer):
         self.board = board
         self.stopped_by_request = False
         self.master = None
+        self.terminals = None
         super().__init__(address, BoardHandler)
+
+    def server_close(self):
+        if self.terminals is not None:
+            try:
+                self.terminals.close_all()
+            except Exception:
+                pass
+        super().server_close()
 
 
 def make_server(board, host: str | None = None, port: int | None = None) -> BoardHTTPServer:
