@@ -1174,144 +1174,184 @@
     </div>
   </dialog>
 
-  <dialog class="modal modal-small" id="settings-dialog" aria-labelledby="settings-title">
-    <div class="modal-card">
-      <header class="modal-head">
-        <div>
+  <dialog class="modal modal-settings" id="settings-dialog" aria-labelledby="settings-title">
+    <div class="modal-card settings-card">
+      <aside class="settings-nav" aria-label="Settings">
+        <div class="settings-nav-head">
           <div class="eyebrow">Settings</div>
-          <h2 id="settings-title">Board settings</h2>
-          <p>Display and board preferences. More settings will land here later.</p>
+          <div class="settings-nav-title">Board settings</div>
         </div>
-        <button class="icon-btn" id="settings-close" type="button" aria-label="Close settings dialog">
-          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
-        </button>
-      </header>
-      <div class="modal-body">
-        <div class="field">
-          <label>Appearance</label>
-          <button class="btn btn-secondary" id="theme-toggle" type="button" aria-label="Switch color theme">
-            <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
-            <span id="theme-label">Light mode</span>
+        <nav class="settings-nav-list" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
+          <button class="settings-nav-item is-active" type="button" role="tab" id="settings-tab-appearance" aria-selected="true" aria-controls="settings-panel-appearance" data-settings-section="appearance" tabindex="0">
+            <svg class="icon" aria-hidden="true"><use href="#i-sun"></use></svg>
+            <span>Appearance</span>
           </button>
-          <p class="hint">Switch between the dark and light command deck.</p>
-        </div>
-        <div class="field">
-          <div class="field-head">
-            <label id="accent-label">Theme color</label>
-            <span class="accent-current" id="accent-name">Electric blue</span>
-          </div>
-          <div class="accent-picker" id="accent-picker" role="radiogroup" aria-labelledby="accent-label">
-            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="neon" aria-label="Neon green" title="Neon green">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-            <button class="accent-swatch" type="button" role="radio" aria-checked="true" data-accent="blue" aria-label="Electric blue" title="Electric blue">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="violet" aria-label="Violet" title="Violet">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="sunset" aria-label="Sunset" title="Sunset">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="red" aria-label="Red" title="Red">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-            <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="aqua" aria-label="Aqua" title="Aqua">
-              <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
-            </button>
-          </div>
-          <p class="hint">Highlight color for buttons, badges, links and the background code. Neon green is the default.</p>
-        </div>
-        <div class="field">
-          <label>Visual effects</label>
-          <div class="effect-toggles">
-            <button class="effect-toggle" id="fx-code-toggle" type="button" role="switch" aria-checked="true">
-              <span class="effect-toggle-copy">
-                <span class="effect-toggle-title">Background code</span>
-                <span class="effect-toggle-desc">Letters light up near the pointer.</span>
-              </span>
-              <span class="switch" aria-hidden="true"></span>
-            </button>
-            <button class="effect-toggle" id="fx-blur-toggle" type="button" role="switch" aria-checked="true">
-              <span class="effect-toggle-copy">
-                <span class="effect-toggle-title">Glass blur</span>
-                <span class="effect-toggle-desc">Frosted blur behind panels. Turn off to save GPU.</span>
-              </span>
-              <span class="switch" aria-hidden="true"></span>
-            </button>
-          </div>
-          <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
-        </div>
-        <div class="field">
-          <label>Message editing</label>
-          <div class="effect-toggles">
-            <button class="effect-toggle" id="edit-composer-toggle" type="button" role="switch" aria-checked="false">
-              <span class="effect-toggle-copy">
-                <span class="effect-toggle-title">Edit in composer</span>
-                <span class="effect-toggle-desc">Edit your messages in the message box at the bottom. Off: edit them in place in the message list, like Discord.</span>
-              </span>
-              <span class="switch" aria-hidden="true"></span>
-            </button>
-          </div>
-          <p class="hint">In-place editing keeps the @ mention menu. Turn this on to edit in the composer instead.</p>
-        </div>
-        <div class="field" id="voice-engine-field">
-          <div class="field-head">
-            <label for="voice-engine-select">Voice typing provider</label>
-            <span class="accent-current" id="voice-engine-status">Checking…</span>
-          </div>
-          <select id="voice-engine-select" aria-label="Voice typing provider">
-            <option value="granite">Granite Speech 5.0 TurboCTC (default, fast)</option>
-            <option value="cohere">Cohere Transcribe 2 (most accurate)</option>
-          </select>
-          <p class="hint" id="voice-engine-hint">Engines run locally on this computer; audio never leaves the machine.</p>
-        </div>
-        <div class="field" id="lan-access-field">
-          <div class="field-head">
-            <label>LAN access</label>
-            <span class="accent-current" id="lan-status">Checking…</span>
-          </div>
-          <div class="effect-toggles">
-            <button class="effect-toggle" id="lan-toggle" type="button" role="switch" aria-checked="false">
-              <span class="effect-toggle-copy">
-                <span class="effect-toggle-title">Allow local network access</span>
-                <span class="effect-toggle-desc">Open this board from other devices on your LAN with a key link. Localhost needs no key. No tunnels.</span>
-              </span>
-              <span class="switch" aria-hidden="true"></span>
-            </button>
-          </div>
-          <div class="input-row" id="lan-link-row" hidden>
-            <input id="lan-link" type="text" readonly spellcheck="false" autocomplete="off" aria-label="LAN access link">
-            <button class="btn btn-secondary" id="lan-copy-btn" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
-              <span>Copy link</span>
-            </button>
-          </div>
-          <div class="lan-actions" id="lan-actions" hidden>
-            <button class="btn btn-ghost" id="lan-reset-btn" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
-              <span>Reset key</span>
-            </button>
-          </div>
-          <p class="hint" id="lan-hint">Turn this on to let other devices on your local network open the board with a key link. No tunnels.</p>
-          <p class="form-error" id="lan-error" role="alert" hidden></p>
-        </div>
-        <button class="btn btn-secondary btn-block" id="settings-open-providers-btn" type="button">
-          <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
-          <span>Manage providers</span>
-        </button>
-        <div class="field">
-          <label>Board server</label>
-          <button class="btn btn-danger" id="shutdown-btn" type="button">
-            <svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg>
-            <span>Shut down board</span>
+          <button class="settings-nav-item" type="button" role="tab" id="settings-tab-chat" aria-selected="false" aria-controls="settings-panel-chat" data-settings-section="chat" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>
+            <span>Messages</span>
           </button>
-          <p class="hint" id="shutdown-hint">Stops the web UI server. Agents keep their MCP connection and messages stay saved. Start it again with <code>./run.sh</code>.</p>
-          <p class="form-error" id="shutdown-error" role="alert" hidden></p>
+          <button class="settings-nav-item" type="button" role="tab" id="settings-tab-voice" aria-selected="false" aria-controls="settings-panel-voice" data-settings-section="voice" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+            <span>Voice typing</span>
+          </button>
+          <button class="settings-nav-item" type="button" role="tab" id="settings-tab-network" aria-selected="false" aria-controls="settings-panel-network" data-settings-section="network" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+            <span>LAN access</span>
+          </button>
+          <button class="settings-nav-item" type="button" role="tab" id="settings-tab-server" aria-selected="false" aria-controls="settings-panel-server" data-settings-section="server" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>
+            <span>Server</span>
+          </button>
+        </nav>
+      </aside>
+      <div class="settings-content">
+        <header class="settings-content-head">
+          <div>
+            <h2 id="settings-title">Appearance</h2>
+            <p id="settings-subtitle">Theme, accent color and visual effects.</p>
+          </div>
+          <button class="icon-btn" id="settings-close" type="button" aria-label="Close settings dialog">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+          </button>
+        </header>
+        <div class="settings-panels">
+          <section class="settings-panel" id="settings-panel-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance" data-settings-panel="appearance">
+            <div class="field">
+              <label>Theme</label>
+              <button class="btn btn-secondary" id="theme-toggle" type="button" aria-label="Switch color theme">
+                <svg class="icon" id="theme-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
+                <span id="theme-label">Light mode</span>
+              </button>
+              <p class="hint">Switch between the dark and light command deck.</p>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <label id="accent-label">Theme color</label>
+                <span class="accent-current" id="accent-name">Electric blue</span>
+              </div>
+              <div class="accent-picker" id="accent-picker" role="radiogroup" aria-labelledby="accent-label">
+                <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="neon" aria-label="Neon green" title="Neon green">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch" type="button" role="radio" aria-checked="true" data-accent="blue" aria-label="Electric blue" title="Electric blue">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="violet" aria-label="Violet" title="Violet">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="sunset" aria-label="Sunset" title="Sunset">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="red" aria-label="Red" title="Red">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch" type="button" role="radio" aria-checked="false" data-accent="aqua" aria-label="Aqua" title="Aqua">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+              </div>
+              <p class="hint">Highlight color for buttons, badges, links and the background code. Neon green is the default.</p>
+            </div>
+            <div class="field">
+              <label>Visual effects</label>
+              <div class="effect-toggles">
+                <button class="effect-toggle" id="fx-code-toggle" type="button" role="switch" aria-checked="true">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">Background code</span>
+                    <span class="effect-toggle-desc">Letters light up near the pointer.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+                <button class="effect-toggle" id="fx-blur-toggle" type="button" role="switch" aria-checked="true">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">Glass blur</span>
+                    <span class="effect-toggle-desc">Frosted blur behind panels. Turn off to save GPU.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-panel-chat" role="tabpanel" aria-labelledby="settings-tab-chat" data-settings-panel="chat" hidden>
+            <div class="field">
+              <label>Message editing</label>
+              <div class="effect-toggles">
+                <button class="effect-toggle" id="edit-composer-toggle" type="button" role="switch" aria-checked="false">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">Edit in composer</span>
+                    <span class="effect-toggle-desc">Edit your messages in the message box at the bottom. Off: edit them in place in the message list, like Discord.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p class="hint">In-place editing keeps the @ mention menu. Turn this on to edit in the composer instead.</p>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-panel-voice" role="tabpanel" aria-labelledby="settings-tab-voice" data-settings-panel="voice" hidden>
+            <div class="field" id="voice-engine-field">
+              <div class="field-head">
+                <label for="voice-engine-select">Voice typing provider</label>
+                <span class="accent-current" id="voice-engine-status">Checking…</span>
+              </div>
+              <select id="voice-engine-select" aria-label="Voice typing provider">
+                <option value="granite">Granite Speech 5.0 TurboCTC (default, fast)</option>
+                <option value="cohere">Cohere Transcribe 2 (most accurate)</option>
+              </select>
+              <p class="hint" id="voice-engine-hint">Engines run locally on this computer; audio never leaves the machine.</p>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-panel-network" role="tabpanel" aria-labelledby="settings-tab-network" data-settings-panel="network" hidden>
+            <div class="field" id="lan-access-field">
+              <div class="field-head">
+                <label>LAN access</label>
+                <span class="accent-current" id="lan-status">Checking…</span>
+              </div>
+              <div class="effect-toggles">
+                <button class="effect-toggle" id="lan-toggle" type="button" role="switch" aria-checked="false">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">Allow local network access</span>
+                    <span class="effect-toggle-desc">Open this board from other devices on your LAN with a key link. Localhost needs no key. No tunnels.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="input-row" id="lan-link-row" hidden>
+                <input id="lan-link" type="text" readonly spellcheck="false" autocomplete="off" aria-label="LAN access link">
+                <button class="btn btn-secondary" id="lan-copy-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <span>Copy link</span>
+                </button>
+              </div>
+              <div class="lan-actions" id="lan-actions" hidden>
+                <button class="btn btn-ghost" id="lan-reset-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
+                  <span>Reset key</span>
+                </button>
+              </div>
+              <p class="hint" id="lan-hint">Turn this on to let other devices on your local network open the board with a key link. No tunnels.</p>
+              <p class="form-error" id="lan-error" role="alert" hidden></p>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-panel-server" role="tabpanel" aria-labelledby="settings-tab-server" data-settings-panel="server" hidden>
+            <p class="hint">AI providers, model limits and hook switches live in the Provider manager.</p>
+            <button class="btn btn-secondary btn-block" id="settings-open-providers-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
+              <span>Manage providers</span>
+            </button>
+            <div class="field">
+              <label>Board server</label>
+              <button class="btn btn-danger" id="shutdown-btn" type="button">
+                <svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg>
+                <span>Shut down board</span>
+              </button>
+              <p class="hint" id="shutdown-hint">Stops the web UI server. Agents keep their MCP connection and messages stay saved. Start it again with <code>./run.sh</code>.</p>
+              <p class="form-error" id="shutdown-error" role="alert" hidden></p>
+            </div>
+          </section>
         </div>
-        <div class="modal-actions">
+        <footer class="settings-content-foot">
           <button class="btn btn-primary" id="settings-done" type="button">Done</button>
-        </div>
+        </footer>
       </div>
     </div>
   </dialog>

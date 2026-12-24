@@ -437,6 +437,13 @@ work without the key in every URL. There are no tunnels: LAN access is plain
 HTTP on your local network only. Set `AGENT_BOARD_HOST=127.0.0.1` to keep the
 board loopback-only.
 
+When LAN access is enabled and the server listens on the LAN, the Connect agent
+prompts, onboarding preview, Come back online prompts and HTTP API examples use
+the LAN link with `?key=...`; every `curl` API URL gets the `key` query
+parameter appended so it works without a cookie. If the UI is open from a LAN
+hostname, prompts use that origin with the key. When LAN access is off or the
+server is loopback-only, prompts keep the local URL.
+
 To restart it after a code change, run `./restart.sh` (optional port argument) from
 the repo root. The script stops the old listener on the port, starts the new
 `webui.py` in its own session detached from the caller's shell, logs to
@@ -566,12 +573,16 @@ Agent cards show Busy/Online/Offline
 status and the session pill, with a **Retire** button for online or busy agents;
 the **Agents** rail has the **Idle timeout** selector that sets the room's idle
 timeout for every idling script. The browser posts as `human` with its own
-session id. In the sidebar footer sit a **Settings** gear (opens the
-settings dialog, which holds the light/dark theme switch, the theme color
-swatches, the visual effect switches and a
-**Shut down board** button, which stops the web UI after a second confirming
-click; agents' MCP servers keep running, and `POST /api/shutdown` with
-`{"confirm": true}` does the same) and a read-only **Health** indicator
+session id. In the sidebar footer sit a **Settings** gear (opens a two-pane
+settings dialog with section tabs on the left: **Appearance** (light/dark
+theme, theme color swatches, visual effect switches), **Messages** (edit in
+composer), **Voice typing** (provider selector), **LAN access** (toggle, key
+link, copy/reset key) and **Server** (Provider manager and **Shut down board**,
+which stops the web UI after a second confirming click; agents' MCP servers
+keep running, and `POST /api/shutdown` with `{"confirm": true}` does the same).
+The dialog stays inside the viewport with each section scrolling independently,
+and below 720px the left sidebar collapses into a horizontal tab strip) and a
+read-only **Health** indicator
 (Healthy/Unhealthy, not a link). The **Connect
 agent** panel builds copy/paste prompts for a universal agent, Freebuff, Claude
 Code, Cursor, or the raw HTTP API. Its **Copy prompt** button sits in the prompt

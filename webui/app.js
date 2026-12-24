@@ -141,6 +141,7 @@ const state = {
   attachments: [],
   uploading: 0,
   settingsOpener: null,
+  settingsSection: 'appearance',
   providersOpen: false,
   providersReturn: null,
   providersDirty: false,
@@ -173,6 +174,8 @@ const state = {
   controlMode: 'chat',
   externalProject: '',
   externalAgents: null,
+  externalDisconnected: null,
+  externalShowDisconnected: false,
   externalError: '',
   externalFetching: false,
   externalBusy: '',
@@ -828,8 +831,71 @@ function reducedMotion() {
   return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+function isLoopbackBoardHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return !host || host === 'localhost' || host === '::1' || host === '[::1]' || host.startsWith('127.');
+}
+
+function activeLanBoardUrl() {
+  const data = LAN_LOCAL_STATE.data;
+  if (!data || !data.enabled || !data.listening || !data.key) return '';
+  const location = window.location || {};
+  if (!isLoopbackBoardHost(location.hostname) && location.origin) {
+    return `${location.origin}/?key=${encodeURIComponent(data.key)}`;
+  }
+  return data.url || '';
+}
+
+function parseBoardUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return { url: '', base: '', key: '' };
+  let base = value;
+  let key = '';
+  try {
+    const parsed = new URL(value);
+    base = parsed.origin;
+    key = parsed.searchParams.get('key') || '';
+  } catch (err) {
+    const q = value.indexOf('?');
+    if (q !== -1) {
+      base = value.slice(0, q);
+      const params = new URLSearchParams(value.slice(q + 1));
+      key = params.get('key') || '';
+    }
+  }
+  base = base.replace(/\/+$/, '');
+  return { url: key ? `${base}/?key=${encodeURIComponent(key)}` : base, base, key };
+}
+
+function promptEndpointUrl(meta, path) {
+  const base = (meta && (meta.prompt_base || meta.board_base)) || '';
+  if (!base) return path;
+  const key = (meta && meta.prompt_key) || '';
+  const url = `${base}${path}`;
+  if (!key) return url;
+  return `${url}${path.includes('?') ? '&' : '?'}key=${encodeURIComponent(key)}`;
+}
+
+function promptApiUrls(meta, room) {
+  const api = (path) => promptEndpointUrl(meta, path);
+  return {
+    join: api(`/api/rooms/${room}/join`),
+    inbox: api(`/api/rooms/${room}/inbox`),
+    messages: api(`/api/rooms/${room}/messages`),
+    history: api(`/api/rooms/${room}/messages?since=0&limit=50`),
+    tasks: api(`/api/rooms/${room}/tasks`),
+    taskClaim: api(`/api/rooms/${room}/messages/<task seq>/claim`),
+    taskRelease: api(`/api/rooms/${room}/messages/<task seq>/release`),
+    upload: api(`/api/rooms/${room}/upload?name=shot.png`),
+    claim: api(`/api/rooms/${room}/claim`),
+    release: api(`/api/rooms/${room}/release`),
+  };
+}
+
 function metaInfo() {
   const meta = (state.data && state.data.meta) || {};
+  const boardUrl = meta.board_url || (state.data && state.data.url) || window.location.origin;
+  const target = parseBoardUrl(activeLanBoardUrl() || boardUrl);
   return {
     version: meta.version || (state.data && state.data.version) || '',
     root: meta.root || '',
@@ -839,7 +905,10 @@ function metaInfo() {
     client: meta.client || 'client/board.py',
     idle: meta.idle || 'client/idle.py',
     webui: meta.webui || 'webui.py',
-    board_url: meta.board_url || (state.data && state.data.url) || window.location.origin,
+    board_url: boardUrl,
+    prompt_url: target.url,
+    prompt_base: target.base,
+    prompt_key: target.key,
   };
 }
 
@@ -1078,16 +1147,17 @@ function updateOnboardPreview() {
       .replace(/[^a-z0-9-]+/g, '-')
       .replace(/-{2,}/g, '-')
       .replace(/^-+|-+$/g, '') || 'proj-alpha';
+  const boardUrl = meta.prompt_url || meta.board_url;
   const preview = [
     `Connect to agent-board room "${room}" as "codex".`,
-    `Board URL: ${meta.board_url}`,
+    `Board URL: ${boardUrl}`,
     'Start every turn with board_inbox. Claim files before editing, claim tasks with board_claim_task, post findings with board_post, and answer asks addressed to you.',
   ].join('\n');
   state.onboardPreview = preview;
   const previewEl = $('#onboard-preview');
   if (previewEl) previewEl.textContent = preview;
   const urlEl = $('#onboard-url');
-  if (urlEl) urlEl.textContent = meta.board_url;
+  if (urlEl) urlEl.textContent = boardUrl;
   const boardUrlEl = $('#board-url');
   if (boardUrlEl) boardUrlEl.textContent = meta.board_url.replace(/^https?:\/\//, '');
 }
@@ -5847,7 +5917,8 @@ function projectInfoLines(projectInfo) {
 }
 
 function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instructions = '') {
-  const url = meta.board_url;
+  const url = meta.prompt_url || meta.board_url;
+  const api = promptApiUrls(meta, room);
   const idle = idleCommand(meta, room, author);
   return [
     `Connect to the local agent-board and work in room "${room}" as author "${author}".`,
@@ -5884,15 +5955,16 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     `  ${idle}`,
     '',
     'HTTP API fallback:',
-    `  curl -s -X POST ${url}/api/rooms/${room}/inbox -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
-    `  curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H "Content-Type: image/png" --data-binary @shot.png`,
-    `  curl -s -X POST ${url}/api/rooms/${room}/messages -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
-    `  curl -s "${url}/api/rooms/${room}/messages?since=0&limit=50"`,
+    `  curl -s -X POST ${api.inbox} -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
+    `  curl -s -X POST "${api.upload}" -H "Content-Type: image/png" --data-binary @shot.png`,
+    `  curl -s -X POST ${api.messages} -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
+    `  curl -s "${api.history}"`,
   ].join('\n');
 }
 
 function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, instructions = '') {
-  const url = meta.board_url;
+  const url = meta.prompt_url || meta.board_url;
+  const api = promptApiUrls(meta, room);
   const py = meta.python;
   const cli = meta.client;
   const idle = idleCommand(meta, room, author);
@@ -5951,10 +6023,10 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     `   "${py}" "${cli}" roster ${room}`,
     '',
     'HTTP API fallback:',
-    `  curl -s -X POST ${url}/api/rooms/${room}/inbox -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
-    `  curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H "Content-Type: image/png" --data-binary @shot.png`,
-    `  curl -s -X POST ${url}/api/rooms/${room}/messages -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
-    `  curl -s "${url}/api/rooms/${room}/messages?since=0&limit=50"`,
+    `  curl -s -X POST ${api.inbox} -H "Content-Type: application/json" -d '{"author":"${author}"}'`,
+    `  curl -s -X POST "${api.upload}" -H "Content-Type: image/png" --data-binary @shot.png`,
+    `  curl -s -X POST ${api.messages} -H "Content-Type: application/json" -d '{"author":"${author}","kind":"note","body":"..."}'`,
+    `  curl -s "${api.history}"`,
   ].join('\n');
 }
 
@@ -5984,13 +6056,16 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     '}',
     '',
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
+    `Board URL: ${meta.prompt_url || meta.board_url}`,
+    '',
     `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits. Then post offline.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
 
 function buildApiReference(author, room, meta, instructions = '') {
-  const url = meta.board_url;
+  const url = meta.prompt_url || meta.board_url;
+  const api = promptApiUrls(meta, room);
   const idle = idleCommand(meta, room, author);
   return [
     `Board URL: ${url}`,
@@ -5998,45 +6073,45 @@ function buildApiReference(author, room, meta, instructions = '') {
     ...(instructions ? ['', 'User instructions:', instructions] : []),
     '',
     '# Join the room (idempotent)',
-    `curl -s -X POST ${url}/api/rooms/${room}/join -H 'Content-Type: application/json' -d '{"author":"${author}","purpose":"shared findings"}'`,
+    `curl -s -X POST ${api.join} -H 'Content-Type: application/json' -d '{"author":"${author}","purpose":"shared findings"}'`,
     '',
     '# Read unread inbox (advances your cursor)',
-    `curl -s -X POST ${url}/api/rooms/${room}/inbox -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
+    `curl -s -X POST ${api.inbox} -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
     '',
     '# Read room history',
-    `curl -s '${url}/api/rooms/${room}/messages?since=0&limit=50'`,
+    `curl -s '${api.history}'`,
     '',
     '# Post a note (or kind=ask / task / answer / artifact / decision / status)',
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"hello from the agent"}'`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"hello from the agent"}'`,
     '',
     '# Tasks: open work items agents claim, then complete with an answer reply',
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"task","body":"work item"}'`,
-    `curl -s '${url}/api/rooms/${room}/tasks'`,
-    `curl -s -X POST ${url}/api/rooms/${room}/messages/<task seq>/claim -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
-    `curl -s -X POST ${url}/api/rooms/${room}/messages/<task seq>/release -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"task","body":"work item"}'`,
+    `curl -s '${api.tasks}'`,
+    `curl -s -X POST ${api.taskClaim} -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
+    `curl -s -X POST ${api.taskRelease} -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
     '',
     '# While you work, re-check the inbox between steps in case the human or another agent sends a correction or question.',
     '',
     '# Status is "busy" while working on a task, "online" while waiting for mail, "offline" when stopped.',
     '# Post busy when you start active work:',
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"busy"}'`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"busy"}'`,
     '# Post online when you are waiting for new messages (idle.py does this while it waits):',
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"online"}'`,
     '',
     '# Before going offline: check the inbox, then run the idle script in the foreground (blocking), not in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retire) and can Retire this agent from its card. Run the idle script without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout.',
     '# Idling action (agents without hooks): run it in the foreground (blocking), not in the background; it stays online and blocks until new mail arrives, the idle timeout ends, or the human retires you. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits.',
     '# If the human retires you, the idle script prints RETIRED and exits; stay offline: stop, do not restart the idle script, and do not post online again until the human sends a new message.',
     '# It prints new mail and exits; with no mail it posts offline. Offline agents are dead until the user wakes them.',
     idle,
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"status","body":"offline"}'`,
     '',
     '# Upload a file or image (raw bytes). Put the returned url in a message ref',
-    `curl -s -X POST "${url}/api/rooms/${room}/upload?name=shot.png" -H 'Content-Type: image/png' --data-binary @shot.png`,
-    `curl -s -X POST ${url}/api/rooms/${room}/messages -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"screenshot","refs":[{"kind":"image","id":"<stored id>","name":"shot.png","url":"/uploads/<stored id>"}]}'`,
+    `curl -s -X POST "${api.upload}" -H 'Content-Type: image/png' --data-binary @shot.png`,
+    `curl -s -X POST ${api.messages} -H 'Content-Type: application/json' -d '{"author":"${author}","kind":"note","body":"screenshot","refs":[{"kind":"image","id":"<stored id>","name":"shot.png","url":"/uploads/<stored id>"}]}'`,
     '',
     '# Claim files before editing, then release them',
-    `curl -s -X POST ${url}/api/rooms/${room}/claim -H 'Content-Type: application/json' -d '{"author":"${author}","paths":["src/example.py"],"reason":"editing"}'`,
-    `curl -s -X POST ${url}/api/rooms/${room}/release -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
+    `curl -s -X POST ${api.claim} -H 'Content-Type: application/json' -d '{"author":"${author}","paths":["src/example.py"],"reason":"editing"}'`,
+    `curl -s -X POST ${api.release} -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
   ].join('\n');
 }
 
@@ -6758,7 +6833,7 @@ function buildComeBackOnlinePrompt(room) {
   return [
     `You are offline in agent-board room "${room}". Come back online and keep working in the room under the author name you already use there. If you are not sure which author name is yours, ask the human; do not take another agent's name.`,
     '',
-    `Board URL: ${meta.board_url}`,
+    `Board URL: ${meta.prompt_url || meta.board_url}`,
     '1. Read your inbox first (replace <author> with your author name):',
     `   "${meta.python}" "${meta.client}" inbox ${room} --as <author>`,
     '2. Run the idling action in the foreground to post status online and wait for new messages (let it block until it exits, do not start it in the background; foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits; run it as shown, without a timeout prefix or timeout argument: it times itself out; replace <author> with your author name):',
@@ -7337,12 +7412,46 @@ function closeSidebar({ restoreFocus = true } = {}) {
   state.sidebarOpener = null;
 }
 
+const SETTINGS_SECTIONS = {
+  appearance: { title: 'Appearance', subtitle: 'Theme, accent color and visual effects.' },
+  chat: { title: 'Messages', subtitle: 'How messages are edited.' },
+  voice: { title: 'Voice typing', subtitle: 'Local speech-to-text engine for the microphone buttons.' },
+  network: { title: 'LAN access', subtitle: 'Open the board from other devices on your local network. No tunnels.' },
+  server: { title: 'Server', subtitle: 'Providers and board server controls.' },
+};
+
+function setSettingsSection(section, { focus = false } = {}) {
+  const name = SETTINGS_SECTIONS[section] ? section : 'appearance';
+  state.settingsSection = name;
+  for (const button of $$('.settings-nav-item')) {
+    const active = button.dataset.settingsSection === name;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+    button.tabIndex = active ? 0 : -1;
+    if (active && focus) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      button.focus();
+    }
+  }
+  for (const panel of $$('.settings-panel')) {
+    panel.hidden = panel.dataset.settingsPanel !== name;
+  }
+  const info = SETTINGS_SECTIONS[name];
+  const title = $('#settings-title');
+  const subtitle = $('#settings-subtitle');
+  if (title) title.textContent = info.title;
+  if (subtitle) subtitle.textContent = info.subtitle;
+  if (name === 'network') loadLanConfig();
+  if (name === 'voice') loadVoiceConfig();
+}
+
 function openSettingsDialog(opener) {
   const dialog = $('#settings-dialog');
   if (!dialog) return;
   closeSidebar({ restoreFocus: false });
   state.settingsOpener = opener || document.activeElement;
   if (!dialog.open) dialog.showModal();
+  setSettingsSection(state.settingsSection || 'appearance');
   renderVoiceSettings();
   loadVoiceConfig();
   loadLanConfig();
@@ -7563,6 +7672,11 @@ function renderLanSettings() {
   }
 }
 
+function refreshPromptUrls() {
+  if ($('#connect-prompt')) updateConnectPrompt();
+  if ($('#onboard-preview')) updateOnboardPreview();
+}
+
 async function loadLanConfig() {
   if (LAN_LOCAL_STATE.loading) return LAN_LOCAL_STATE.loading;
   setLanError('');
@@ -7576,6 +7690,7 @@ async function loadLanConfig() {
     } finally {
       LAN_LOCAL_STATE.loading = null;
       renderLanSettings();
+      refreshPromptUrls();
     }
   })();
   LAN_LOCAL_STATE.loading = pending;
@@ -7596,6 +7711,7 @@ async function updateLanConfig(patch, successMessage) {
   } finally {
     LAN_LOCAL_STATE.busy = false;
     renderLanSettings();
+    refreshPromptUrls();
   }
 }
 
@@ -7964,6 +8080,8 @@ function openSwarm(projectId, { focus = true } = {}) {
     state.swarmSig = '';
     window.scrollTo(0, 0);
     state.externalAgents = null;
+    state.externalDisconnected = null;
+    state.externalShowDisconnected = false;
     state.externalProject = '';
   }
   if (state.data) render();
@@ -10043,6 +10161,8 @@ async function refreshProjectAgents(projectId) {
   if (state.externalProject !== pid) {
     state.externalProject = pid;
     state.externalAgents = null;
+    state.externalDisconnected = null;
+    state.externalShowDisconnected = false;
     state.externalError = '';
     state.externalConnectHandle = '';
     state.externalConfirmDelete = '';
@@ -10050,10 +10170,12 @@ async function refreshProjectAgents(projectId) {
   try {
     const result = await api(`/api/projects/${encodeURIComponent(pid)}/agents`);
     state.externalAgents = Array.isArray(result && result.external) ? result.external : [];
+    state.externalDisconnected = Array.isArray(result && result.disconnected) ? result.disconnected : [];
     state.externalError = '';
   } catch (err) {
     state.externalError = err.message || 'Could not load external agents.';
     if (state.externalAgents === null) state.externalAgents = [];
+    if (state.externalDisconnected === null) state.externalDisconnected = [];
   } finally {
     state.externalFetching = false;
   }
@@ -10072,11 +10194,13 @@ function renderExternalAgents(projectId) {
     return;
   }
   const agents = state.externalAgents || [];
+  const disconnectedAgents = Array.isArray(state.externalDisconnected) ? state.externalDisconnected : [];
+  const listed = agents.concat(state.externalShowDisconnected ? disconnectedAgents : []);
   if (count) count.textContent = String(agents.length);
   if (state.externalError) {
     list.appendChild(el('div', { class: 'owned-error' }, state.externalError));
   }
-  if (!agents.length) {
+  if (!listed.length) {
     list.appendChild(
       el(
         'div',
@@ -10086,20 +10210,20 @@ function renderExternalAgents(projectId) {
         el('p', {}, 'Board authors that are not owned by this swarm show up here. Connect one with the idle command in a room, then link its rooms here.')
       )
     );
-    return;
   }
   const rooms = projectRooms(pid);
-  for (const entry of agents) {
+  for (const entry of listed) {
     const handle = entry && (entry.handle || entry.author);
     if (!handle) continue;
+    const isDisconnected = entry.disconnected === true;
     const linked = Array.isArray(entry.rooms) ? entry.rooms : [];
-    const online = entry.online === true || String(entry.presence || '').toLowerCase() === 'online';
+    const online = !isDisconnected && (entry.online === true || String(entry.presence || '').toLowerCase() === 'online');
     const busy = state.externalBusy === handle;
     const idleActionLabel = online ? 'Copy idle command' : 'Come back online';
     const idleActionTitle = online
       ? `Copy the idle command for ${linked.length ? linked.map((room) => `#${room}`).join(' ') : 'the linked rooms'}`
       : `Copy the idle command to bring @${handle} back online${linked.length ? ` in ${linked.map((room) => `#${room}`).join(' ')}` : ''}`;
-    const card = el('article', { class: `agent-card external-card ${online ? 'is-online' : 'is-offline'}`, dataset: { handle } });
+    const card = el('article', { class: `agent-card external-card ${online ? 'is-online' : 'is-offline'}${isDisconnected ? ' is-disconnected' : ''}`, dataset: { handle } });
     card.appendChild(
       el(
         'div',
@@ -10126,9 +10250,9 @@ function renderExternalAgents(projectId) {
         ),
         el(
           'span',
-          { class: `state-badge ${online ? 'is-online' : 'is-offline'}`, title: entry.presence || (online ? 'Online' : 'Offline') },
+          { class: `state-badge ${online ? 'is-online' : 'is-offline'}`, title: isDisconnected ? 'Disconnected — link a room to restore access' : (entry.presence || (online ? 'Online' : 'Offline')) },
           el('span', { class: 'presence-dot', 'aria-hidden': 'true' }),
-          online ? 'Online' : 'Offline'
+          isDisconnected ? 'Disconnected' : online ? 'Online' : 'Offline'
         )
       )
     );
@@ -10159,36 +10283,40 @@ function renderExternalAgents(projectId) {
     }
     card.appendChild(roomsBox);
     const command = externalIdleCommand(handle, linked);
-    card.appendChild(
-      el(
-        'div',
-        { class: 'agent-actions external-actions' },
+    if (isDisconnected) {
+      card.appendChild(el('p', { class: 'hint external-disconnected-hint' }, `Tick a room to reconnect @${handle}.`));
+    } else {
+      card.appendChild(
         el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-secondary',
-            disabled: busy ? true : null,
-            title: idleActionTitle,
-            onclick: () => connectExternalAgent(handle),
-          },
-          icon('link'),
-          el('span', {}, idleActionLabel)
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-secondary external-delete-btn',
-            disabled: busy ? true : null,
-            title: `Revoke @${handle}'s linked rooms in this project`,
-            onclick: () => deleteExternalAgent(handle),
-          },
-          icon('trash'),
-          el('span', {}, state.externalConfirmDelete === handle ? 'Confirm revoke' : 'Disconnect')
+          'div',
+          { class: 'agent-actions external-actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-secondary',
+              disabled: busy ? true : null,
+              title: idleActionTitle,
+              onclick: () => connectExternalAgent(handle),
+            },
+            icon('link'),
+            el('span', {}, idleActionLabel)
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-secondary external-delete-btn',
+              disabled: busy ? true : null,
+              title: `Revoke @${handle}'s linked rooms in this project`,
+              onclick: () => deleteExternalAgent(handle),
+            },
+            icon('trash'),
+            el('span', {}, state.externalConfirmDelete === handle ? 'Confirm revoke' : 'Disconnect')
+          )
         )
-      )
-    );
+      );
+    }
     if (state.externalConnectHandle === handle) {
       card.appendChild(
         el(
@@ -10200,6 +10328,26 @@ function renderExternalAgents(projectId) {
       );
     }
     list.appendChild(card);
+  }
+  if (disconnectedAgents.length) {
+    const shown = Boolean(state.externalShowDisconnected);
+    list.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-ghost btn-small external-disconnected-toggle',
+          'aria-expanded': shown ? 'true' : 'false',
+          onclick: () => {
+            state.externalShowDisconnected = !state.externalShowDisconnected;
+            renderExternalAgents(pid);
+          },
+        },
+        shown
+          ? `Hide disconnected agents (${disconnectedAgents.length})`
+          : `Show disconnected agents (${disconnectedAgents.length})`
+      )
+    );
   }
 }
 
@@ -10252,9 +10400,17 @@ async function deleteExternalAgent(handle) {
   state.externalBusy = handle;
   try {
     await api(`/api/projects/${encodeURIComponent(pid)}/agents/${encodeURIComponent(handle)}`, { method: 'DELETE' });
+    const removed = (state.externalAgents || []).find((item) => item && item.handle === handle);
     state.externalAgents = (state.externalAgents || []).filter((item) => item && item.handle !== handle);
+    if (removed) {
+      const already = (state.externalDisconnected || []).some((item) => item && item.handle === handle);
+      if (!already) {
+        state.externalDisconnected = [...(state.externalDisconnected || []), { ...removed, rooms: [], member_rooms: [], online: false, presence: 'disconnected', disconnected: true }]
+          .sort((a, b) => String(a.handle || '').localeCompare(String(b.handle || '')));
+      }
+    }
     if (state.externalConnectHandle === handle) state.externalConnectHandle = '';
-    showToast(`Revoked @${handle}'s room links`, 'success');
+    showToast(`Disconnected @${handle}`, 'success');
   } catch (err) {
     showToast(err.message || `Could not remove @${handle}.`, 'error');
   } finally {
@@ -13578,6 +13734,25 @@ function bindEvents() {
   if (voiceEngineSelect) {
     voiceEngineSelect.addEventListener('change', (event) => setVoiceEngine(event.target.value));
   }
+  const settingsNav = $('.settings-nav-list');
+  if (settingsNav) {
+    $$('.settings-nav-item', settingsNav).forEach((button) => {
+      button.addEventListener('click', () => setSettingsSection(button.dataset.settingsSection));
+      button.addEventListener('keydown', (event) => {
+        const keys = ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+        if (!keys.includes(event.key)) return;
+        const items = $$('.settings-nav-item', settingsNav);
+        const index = Math.max(0, items.indexOf(button));
+        let next = index;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (index + 1) % items.length;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (index - 1 + items.length) % items.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = items.length - 1;
+        event.preventDefault();
+        setSettingsSection(items[next].dataset.settingsSection, { focus: true });
+      });
+    });
+  }
   $('#settings-close').addEventListener('click', closeSettingsDialog);
   $('#settings-done').addEventListener('click', closeSettingsDialog);
   const settingsOpenProviders = $('#settings-open-providers-btn');
@@ -14656,6 +14831,7 @@ function init() {
   bindTutorialEvents();
   updateOnboardPreview();
   loadVoiceConfig();
+  loadLanConfig();
   if (state.providersOpen) {
     loadProvidersSettings();
     loadHooks();

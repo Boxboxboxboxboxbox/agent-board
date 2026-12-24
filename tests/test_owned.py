@@ -914,13 +914,85 @@ class ProjectToolsTest(MasterServiceTestCase):
 
             status, data = self.http_request(base, "DELETE", "/api/projects/proj/agents/ext-1")
             self.assertEqual(status, 200, data)
+            # A disconnected external agent leaves the main external list
+            # instead of lingering forever as an offline card with no rooms.
             status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
-            ext = next(item for item in data["external"] if item["handle"] == "ext-1")
-            self.assertEqual(ext["rooms"], [])
-            self.assertEqual(ext["member_rooms"], [])
+            self.assertNotIn("ext-1", [item["handle"] for item in data["external"]])
+            gone = next(item for item in data["disconnected"] if item["handle"] == "ext-1")
+            self.assertTrue(gone["disconnected"])
+            self.assertEqual(gone["rooms"], [])
+            self.assertEqual(gone["member_rooms"], [])
+            # The old empty link row from earlier versions stays out of the
+            # main list too.
+            board._write(
+                lambda con: con.execute(
+                    "INSERT OR REPLACE INTO project_agent_links (project, handle, rooms, updated_at) "
+                    "VALUES ('proj', 'ghost-1', '[]', ?)",
+                    (board._now_iso(),),
+                )
+            )
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertNotIn("ghost-1", [item["handle"] for item in data["external"]])
+            self.assertIn("ghost-1", [item["handle"] for item in data["disconnected"]])
 
             status, data = self.http_request(base, "GET", "/api/projects/nope/git/status")
             self.assertEqual(status, 404, data)
+
+    def test_disconnected_external_agent_hidden_but_history_kept(self):
+        board.board_join({"room": "room1", "author": "ext-r", "project": "proj"})
+        board.board_post({"room": "room1", "author": "ext-r", "kind": "note", "body": "keep this history"})
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertEqual(status, 200, data)
+            self.assertIn("ext-r", [item["handle"] for item in data["external"]])
+            status, data = self.http_request(base, "DELETE", "/api/projects/proj/agents/ext-r")
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertEqual(status, 200, data)
+            self.assertNotIn("ext-r", [item["handle"] for item in data["external"]])
+            self.assertIn("ext-r", [item["handle"] for item in data["disconnected"]])
+            # Old messages stay in the room history; the agent leaves Connected.
+            status, state = self.http_request(base, "GET", "/api/state?room=room1")
+            self.assertEqual(status, 200, state)
+            roster = [entry["author"] for entry in state["room"]["roster"]]
+            self.assertNotIn("ext-r", roster)
+            bodies = [msg.get("body") for msg in state["room"]["messages"]]
+            self.assertIn("keep this history", bodies)
+            # Revoked access still holds until the human re-grants rooms.
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post({"room": "room1", "author": "ext-r", "kind": "note", "body": "blocked"})
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-r", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertIn("ext-r", [item["handle"] for item in data["external"]])
+            self.assertNotIn("ext-r", [item["handle"] for item in data["disconnected"]])
+            ext = next(item for item in data["external"] if item["handle"] == "ext-r")
+            self.assertEqual(ext["rooms"], ["room1"])
+
+    def test_retired_owned_agent_leaves_room_roster(self):
+        board.board_join({"room": "room1", "author": "human", "project": "proj"})
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, state, spawned_by, created_at) "
+                "VALUES ('owned-ret', 'proj', 'room1', 'worker', 'fake', 'fake-model', 'idle', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        with self.running_server(with_master=False) as (base, httpd):
+            status, state = self.http_request(base, "GET", "/api/state?room=room1")
+            self.assertEqual(status, 200, state)
+            roster = [entry["author"] for entry in state["room"]["roster"]]
+            self.assertIn("owned-ret", roster)
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE owned_agents SET state = 'retired', stop_reason = 'human' WHERE handle = 'owned-ret'"
+                )
+            )
+            status, state = self.http_request(base, "GET", "/api/state?room=room1")
+            roster = [entry["author"] for entry in state["room"]["roster"]]
+            self.assertNotIn("owned-ret", roster)
 
     def test_external_agent_room_links_enforce_access(self):
         board.board_join({"room": "room1", "author": "ext-2", "project": "proj"})
@@ -935,9 +1007,11 @@ class ProjectToolsTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertEqual(data["link"]["rooms"], [])
             status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
-            ext = next(item for item in data["external"] if item["handle"] == "ext-2")
-            self.assertEqual(ext["rooms"], [])
-            self.assertEqual(ext["member_rooms"], [])
+            self.assertNotIn("ext-2", [item["handle"] for item in data["external"]])
+            gone = next(item for item in data["disconnected"] if item["handle"] == "ext-2")
+            self.assertEqual(gone["rooms"], [])
+            self.assertEqual(gone["member_rooms"], [])
+            self.assertTrue(gone["disconnected"])
             with self.assertRaisesRegex(board.BoardError, "no access to room"):
                 board.board_post({"room": "room1", "author": "ext-2", "kind": "note", "body": "blocked"})
             with self.assertRaisesRegex(board.BoardError, "no access to room"):

@@ -1355,8 +1355,25 @@ class BoardHandler(BaseHTTPRequestHandler):
                     seen = entry.get("seen_at")
                     if seen and (not info["last_seen"] or str(seen) > str(info["last_seen"])):
                         info["last_seen"] = seen
+            disconnected: dict = {}
             for handle, room_list in link_map.items():
                 if handle in owned or handle == HUMAN_AUTHOR:
+                    continue
+                # A disconnected agent keeps an empty link row so its access
+                # stays revoked, but it must not linger as an always-offline
+                # card in the main external list. Keep it in a separate
+                # "disconnected" list that the Swarm view can reveal on demand
+                # so rooms can be re-granted later.
+                if not room_list and handle not in candidates:
+                    disconnected[handle] = {
+                        "handle": handle,
+                        "online": False,
+                        "presence": "disconnected",
+                        "last_seen": updated_map.get(handle) or None,
+                        "rooms": [],
+                        "member_rooms": [],
+                        "disconnected": True,
+                    }
                     continue
                 info = candidates.setdefault(
                     handle,
@@ -1379,9 +1396,10 @@ class BoardHandler(BaseHTTPRequestHandler):
                     # where this author is already a member.
                     info["rooms"] = list(info.get("member_rooms") or [])
             out = [candidates[handle] for handle in sorted(candidates)]
+            gone = [disconnected[handle] for handle in sorted(disconnected)]
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "project": pid, "rooms": rooms, "external": out},
+                {"ok": True, "project": pid, "rooms": rooms, "external": out, "disconnected": gone},
             )
             return
         if len(parts) == 5:
