@@ -716,6 +716,8 @@ API endpoints (JSON):
 | `POST /api/rooms` | create/join a room (`room`, `purpose`, `author`, `project` required for a new room, optional `session`, `takeover`) |
 | `PATCH /api/rooms/<room>` | edit the room directive (`purpose`); posts a notice in the room |
 | `DELETE /api/rooms/<room>` | delete a room with its messages, open asks, members and private note (project claims stay) |
+| `POST /api/rooms/<room>/rename` | rename a room (`name`); moves its messages, members, note, stars, owned-agent home rooms and external links to the new slug |
+| `POST /api/rooms/<room>/clear` | clear the room's chat history (all messages); the room, its members and its private note stay |
 | `POST /api/rooms/<room>/join` | join a room (`author`, optional `project`, `session`, `takeover`) |
 | `POST /api/rooms/<room>/inbox` | read unread inbox (`author`, optional `peek`, `limit`, `project`, `session`, `takeover`) |
 | `GET /api/rooms/<room>/messages` | read messages (`since`, `limit`, `kind`, `author`, `to`) |

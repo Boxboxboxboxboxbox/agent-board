@@ -1043,6 +1043,109 @@ class BoardHandler(BaseHTTPRequestHandler):
             )
             raise ApiError(status, message) from None
 
+    def _rename_room(self, raw_room: str, raw_name) -> dict:
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise board.BoardError("a new room name is required")
+            new_name = board._normalise_room(raw_name)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+
+        def work(con):
+            row = con.execute(
+                "SELECT id, created_at, purpose, project, idle_timeout_s FROM rooms WHERE id = ?",
+                (room,),
+            ).fetchone()
+            if row is None:
+                raise board.BoardError(f"room {room} does not exist")
+            if new_name == room:
+                raise board.BoardError("that is already the room name")
+            taken = con.execute("SELECT 1 FROM rooms WHERE id = ?", (new_name,)).fetchone()
+            if taken is not None:
+                raise board.BoardError(f"room {new_name} already exists")
+            # Insert the new row first: child rows reference rooms(id) and
+            # foreign_keys is ON, so the new id must exist before they move.
+            con.execute(
+                "INSERT INTO rooms (id, created_at, purpose, project, idle_timeout_s) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (new_name, row["created_at"], row["purpose"], row["project"], row["idle_timeout_s"]),
+            )
+            moved = {
+                "messages": con.execute(
+                    "UPDATE messages SET room = ? WHERE room = ?", (new_name, room)
+                ).rowcount,
+                "members": con.execute(
+                    "UPDATE members SET room = ? WHERE room = ?", (new_name, room)
+                ).rowcount,
+            }
+            con.execute("UPDATE room_notes SET room = ? WHERE room = ?", (new_name, room))
+            con.execute("UPDATE room_removed_agents SET room = ? WHERE room = ?", (new_name, room))
+            con.execute("UPDATE room_starred_agents SET room = ? WHERE room = ?", (new_name, room))
+            con.execute("UPDATE owned_agents SET room = ? WHERE room = ?", (new_name, room))
+            for link in con.execute("SELECT project, rooms FROM project_agent_links").fetchall():
+                try:
+                    linked = json.loads(link["rooms"] or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(linked, list) or room not in linked:
+                    continue
+                updated = []
+                for item in linked:
+                    if item == room:
+                        if new_name not in linked:
+                            updated.append(new_name)
+                    else:
+                        updated.append(item)
+                con.execute(
+                    "UPDATE project_agent_links SET rooms = ? WHERE project = ?",
+                    (json.dumps(updated), link["project"]),
+                )
+            con.execute("DELETE FROM rooms WHERE id = ?", (room,))
+            return {"room": new_name, "old": room, "new": new_name, "moved": moved}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
+    def _clear_room_history(self, raw_room: str) -> dict:
+        board = self.board
+        try:
+            room = board._normalise_room(raw_room)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+
+        def work(con):
+            row = con.execute("SELECT id FROM rooms WHERE id = ?", (room,)).fetchone()
+            if row is None:
+                raise board.BoardError(f"room {room} does not exist")
+            cleared = con.execute(
+                "SELECT COUNT(*) FROM messages WHERE room = ?", (room,)
+            ).fetchone()[0]
+            con.execute("DELETE FROM messages WHERE room = ?", (room,))
+            # Inbox cursors restart so the empty room starts fresh.
+            con.execute("UPDATE members SET cursor = 0 WHERE room = ?", (room,))
+            return {"room": room, "cleared": cleared}
+
+        try:
+            return board._write(work)
+        except board.BoardError as exc:
+            message = str(exc)
+            status = (
+                HTTPStatus.NOT_FOUND
+                if message.endswith(" does not exist")
+                else HTTPStatus.BAD_REQUEST
+            )
+            raise ApiError(status, message) from None
+
     def _delete_project(self, raw_project: str) -> dict:
         board = self.board
         try:
@@ -2320,6 +2423,36 @@ class BoardHandler(BaseHTTPRequestHandler):
             if body.get("session") is not None:
                 args["session"] = body["session"]
             self._send_json(HTTPStatus.OK, self._tool("board_set_idle_timeout", args))
+            return
+
+        if action == "rename":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            data = self._rename_room(room, body.get("name"))
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "text": f"room {data['old']} renamed to {data['new']}",
+                    "data": data,
+                },
+            )
+            return
+
+        if action == "clear":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            self._read_json()
+            data = self._clear_room_history(room)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "text": f"cleared {data['cleared']} messages from {data['room']}",
+                    "data": data,
+                },
+            )
             return
 
         if action == "upload":

@@ -157,6 +157,12 @@ const state = {
   deleteRoomId: '',
   deleteRoomOpener: null,
   deletingRoom: false,
+  renameRoomId: '',
+  renameRoomOpener: null,
+  renamingRoom: false,
+  clearRoomId: '',
+  clearRoomOpener: null,
+  clearingRoom: false,
   deleteProjectId: '',
   deleteProjectOpener: null,
   deletingProject: false,
@@ -7160,6 +7166,142 @@ function closeRoomMenu({ restoreFocus = false } = {}) {
   }
 }
 
+function openRenameRoomDialog(roomId, opener) {
+  const dialog = $('#rename-room-dialog');
+  state.renameRoomId = roomId;
+  state.renameRoomOpener = opener || document.activeElement;
+  state.renamingRoom = false;
+  const input = $('#rename-room-input');
+  input.value = roomId || '';
+  const errorEl = $('#rename-room-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#rename-room-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Rename chat';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 0);
+}
+
+function closeRenameRoomDialog() {
+  const dialog = $('#rename-room-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function handleRenameRoomSubmit(event) {
+  event.preventDefault();
+  if (state.renamingRoom || !state.renameRoomId) return;
+  const roomId = state.renameRoomId;
+  const input = $('#rename-room-input');
+  const name = input.value.trim();
+  const errorEl = $('#rename-room-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  if (!name) {
+    errorEl.textContent = 'Enter a new room name.';
+    errorEl.hidden = false;
+    input.focus();
+    return;
+  }
+  const button = $('#rename-room-confirm');
+  state.renamingRoom = true;
+  setButtonBusy(button, true, 'Renaming…');
+  try {
+    const result = await api(`/api/rooms/${encodeURIComponent(roomId)}/rename`, {
+      method: 'POST',
+      body: { name },
+    });
+    const data = (result && result.data) || {};
+    const oldId = data.old || roomId;
+    const newId = data.new || name;
+    closeRenameRoomDialog();
+    if (state.selectedRoom === oldId) {
+      state.selectedRoom = newId;
+      localStorage.setItem('ab-room', newId);
+      writeHash(newId);
+      if (state.inlineEdit) state.inlineEdit.room = newId;
+      if (state.editMessageRoom) state.editMessageRoom = newId;
+    }
+    state.lastRenderedRoom = '';
+    state.firstMessageRender = true;
+    resetRenderSignatures();
+    await refreshState({ silent: true });
+    showToast(oldId === newId ? 'Room name unchanged' : `Renamed #${oldId} to #${newId}`, 'success');
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not rename the room.';
+    errorEl.hidden = false;
+    input.focus();
+  } finally {
+    state.renamingRoom = false;
+    setButtonBusy(button, false);
+    button.querySelector('span').textContent = 'Rename chat';
+  }
+}
+
+function openClearRoomDialog(roomId, opener) {
+  const dialog = $('#clear-room-dialog');
+  state.clearRoomId = roomId;
+  state.clearRoomOpener = opener || document.activeElement;
+  state.clearingRoom = false;
+  $('#clear-room-name').textContent = `#${roomId}`;
+  const errorEl = $('#clear-room-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#clear-room-confirm');
+  button.disabled = false;
+  button.querySelector('span').textContent = 'Clear history';
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => $('#clear-room-cancel').focus(), 0);
+}
+
+function closeClearRoomDialog() {
+  const dialog = $('#clear-room-dialog');
+  if (dialog.open) dialog.close();
+}
+
+async function confirmClearRoom() {
+  if (state.clearingRoom || !state.clearRoomId) return;
+  const roomId = state.clearRoomId;
+  const errorEl = $('#clear-room-error');
+  errorEl.hidden = true;
+  errorEl.textContent = '';
+  const button = $('#clear-room-confirm');
+  state.clearingRoom = true;
+  setButtonBusy(button, true, 'Clearing…');
+  try {
+    const result = await api(`/api/rooms/${encodeURIComponent(roomId)}/clear`, {
+      method: 'POST',
+      body: {},
+    });
+    const cleared = (result && result.data && Number(result.data.cleared)) || 0;
+    closeClearRoomDialog();
+    if (state.selectedRoom === roomId) {
+      state.inlineEdit = null;
+      state.replyTo = null;
+      state.replyAuthor = '';
+      state.firstMessageRender = true;
+    }
+    resetRenderSignatures();
+    await refreshState({ silent: true });
+    showToast(
+      cleared
+        ? `Cleared ${cleared} message${cleared === 1 ? '' : 's'} from #${roomId}`
+        : `#${roomId} already had no messages`,
+      'success'
+    );
+  } catch (err) {
+    errorEl.textContent = err.message || 'Could not clear the chat history.';
+    errorEl.hidden = false;
+  } finally {
+    state.clearingRoom = false;
+    setButtonBusy(button, false);
+    button.querySelector('span').textContent = 'Clear history';
+  }
+}
+
 function openDeleteRoomDialog(roomId, opener) {
   const dialog = $('#delete-room-dialog');
   state.deleteRoomId = roomId;
@@ -8201,6 +8343,7 @@ function closeControl() {
   if (!state.controlOpen) return;
   state.controlOpen = false;
   state.controlSig = '';
+  stopGitPoll();
   stopMasterPoll();
   closeTerminalSession();
   state.controlMode = 'chat';
@@ -8240,6 +8383,7 @@ function renderControl() {
   renderTerminal();
   renderGitPanel();
   if (state.git.project !== pid && !state.git.loading) loadGit(pid);
+  startGitPoll();
 }
 
 function providerReady(info) {
@@ -9049,19 +9193,30 @@ function gitResetState(projectId) {
     changesOpen: true,
     commitMessage: '',
     initVisibility: 'private',
+    sig: '',
   };
 }
 
 let gitLoadToken = 0;
+const GIT_POLL_MS = 5000;
 
-async function loadGit(projectId, { silent = false } = {}) {
+function gitDataSig() {
+  const git = state.git;
+  try {
+    return JSON.stringify([git.status, git.branches, git.graph, git.graphHead, git.graphCurrent, git.graphDetached, git.graphHasMore, git.auth]);
+  } catch (err) {
+    return '';
+  }
+}
+
+async function loadGit(projectId, { silent = false, force = false } = {}) {
   const pid = projectId || gitProject();
   if (!pid) return;
   if (state.git.project !== pid) gitResetState(pid);
   const token = ++gitLoadToken;
   state.git.loading = true;
   if (!silent) state.git.error = '';
-  renderGitPanel();
+  if (!silent) renderGitPanel();
   try {
     const status = await api(gitRoute(pid, '/status'));
     if (token !== gitLoadToken || gitProject() !== pid) return;
@@ -9094,7 +9249,39 @@ async function loadGit(projectId, { silent = false } = {}) {
   } finally {
     if (token === gitLoadToken) state.git.loading = false;
   }
-  renderGitPanel();
+  const sig = gitDataSig();
+  const changed = sig !== state.git.sig;
+  state.git.sig = sig;
+  if (!silent || force || changed) renderGitPanel();
+}
+
+function gitInputFocused() {
+  const body = $('#git-body');
+  const active = document.activeElement;
+  if (!body || !active || !body.contains(active)) return false;
+  return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA';
+}
+
+function pollGit() {
+  if (!state.controlOpen) {
+    stopGitPoll();
+    return;
+  }
+  if (document.hidden) return;
+  const pid = gitProject();
+  if (!pid || state.git.busy || state.git.loading) return;
+  if (gitInputFocused()) return;
+  loadGit(pid, { silent: true });
+}
+
+function startGitPoll() {
+  if (state.gitPollTimer) return;
+  state.gitPollTimer = window.setInterval(pollGit, GIT_POLL_MS);
+}
+
+function stopGitPoll() {
+  if (state.gitPollTimer) window.clearInterval(state.gitPollTimer);
+  state.gitPollTimer = null;
 }
 
 async function gitAction(key, suffix, options, onDone) {
@@ -9119,7 +9306,8 @@ async function gitAction(key, suffix, options, onDone) {
   } finally {
     state.git.busy = '';
   }
-  await loadGit(pid, { silent: true });
+  renderGitPanel();
+  await loadGit(pid, { silent: true, force: true });
 }
 
 function gitStage(paths) {
@@ -9172,7 +9360,7 @@ async function gitLoadMoreGraph() {
   const pid = gitProject();
   if (!pid || state.git.loading) return;
   state.git.graphLimit = Math.min(1000, (Number(state.git.graphLimit) || 150) + 150);
-  await loadGit(pid, { silent: true });
+  await loadGit(pid, { silent: true, force: true });
 }
 
 async function gitCreateBranch() {
@@ -11296,6 +11484,9 @@ async function handleMasterSend(event) {
       await pollMaster();
       renderMasterLog({ forceScroll: true });
       syncMasterStop(master);
+      if (result.action === 'push' || result.action === 'pull') {
+        loadGit(state.controlProject || state.git.project, { silent: true, force: true });
+      }
     } else {
       store.pending = true;
       store.pendingAfter = store.lastId;
@@ -14009,13 +14200,59 @@ function bindEvents() {
   document.addEventListener('scroll', () => closeMessageMenu(), true);
   window.addEventListener('blur', () => closeMessageMenu());
 
-  // room context menu + delete dialog
+  // room context menu + rename, clear, delete dialogs
   $('#room-menu').addEventListener('contextmenu', (event) => event.preventDefault());
+  $('#room-menu-rename').addEventListener('click', () => {
+    const info = state.roomMenu;
+    if (!info) return;
+    closeRoomMenu({ restoreFocus: false });
+    openRenameRoomDialog(info.roomId, info.opener);
+  });
+  $('#room-menu-clear').addEventListener('click', () => {
+    const info = state.roomMenu;
+    if (!info) return;
+    closeRoomMenu({ restoreFocus: false });
+    openClearRoomDialog(info.roomId, info.opener);
+  });
   $('#room-menu-delete').addEventListener('click', () => {
     const info = state.roomMenu;
     if (!info) return;
     closeRoomMenu({ restoreFocus: false });
     openDeleteRoomDialog(info.roomId, info.opener);
+  });
+  const renameRoomDialog = $('#rename-room-dialog');
+  $('#rename-room-close').addEventListener('click', closeRenameRoomDialog);
+  $('#rename-room-cancel').addEventListener('click', closeRenameRoomDialog);
+  $('#rename-room-form').addEventListener('submit', handleRenameRoomSubmit);
+  renameRoomDialog.addEventListener('cancel', (event) => {
+    if (state.renamingRoom) event.preventDefault();
+  });
+  renameRoomDialog.addEventListener('click', (event) => {
+    if (event.target === renameRoomDialog && !state.renamingRoom) closeRenameRoomDialog();
+  });
+  renameRoomDialog.addEventListener('close', () => {
+    if (state.renameRoomOpener && document.contains(state.renameRoomOpener)) {
+      state.renameRoomOpener.focus();
+    }
+    state.renameRoomOpener = null;
+    state.renameRoomId = '';
+  });
+  const clearRoomDialog = $('#clear-room-dialog');
+  $('#clear-room-close').addEventListener('click', closeClearRoomDialog);
+  $('#clear-room-cancel').addEventListener('click', closeClearRoomDialog);
+  $('#clear-room-confirm').addEventListener('click', confirmClearRoom);
+  clearRoomDialog.addEventListener('cancel', (event) => {
+    if (state.clearingRoom) event.preventDefault();
+  });
+  clearRoomDialog.addEventListener('click', (event) => {
+    if (event.target === clearRoomDialog && !state.clearingRoom) closeClearRoomDialog();
+  });
+  clearRoomDialog.addEventListener('close', () => {
+    if (state.clearRoomOpener && document.contains(state.clearRoomOpener)) {
+      state.clearRoomOpener.focus();
+    }
+    state.clearRoomOpener = null;
+    state.clearRoomId = '';
   });
   document.addEventListener('pointerdown', (event) => {
     const menu = $('#room-menu');

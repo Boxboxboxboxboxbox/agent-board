@@ -2193,6 +2193,51 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertEqual(data["data"]["purpose"], "new directive")
 
+    def test_room_rename_and_clear_history(self):
+        board.board_join({"room": "room1", "author": "worker-1", "project": "proj"})
+        board.board_post({"room": "room1", "author": "human", "kind": "note", "body": "first"})
+        board.board_post({"room": "room1", "author": "worker-1", "kind": "note", "body": "second"})
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/rename", {"name": "Renamed Chat"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["data"]["old"], "room1")
+            self.assertEqual(data["data"]["new"], "renamed-chat")
+            rooms = self.query("SELECT id FROM rooms WHERE project = 'proj'")
+            self.assertEqual([row["id"] for row in rooms], ["renamed-chat"])
+            messages = self.query("SELECT room FROM messages ORDER BY seq")
+            self.assertEqual({row["room"] for row in messages}, {"renamed-chat"})
+            members = self.query("SELECT room FROM members")
+            self.assertEqual({row["room"] for row in members}, {"renamed-chat"})
+            # same name and existing names are refused
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/renamed-chat/rename", {"name": "renamed-chat"}
+            )
+            self.assertEqual(status, 400, data)
+            board.board_join({"room": "other-room", "author": "human", "project": "proj"})
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/renamed-chat/rename", {"name": "other-room"}
+            )
+            self.assertEqual(status, 400, data)
+            # clear history removes the messages but keeps the room and members
+            status, data = self.http_request(base, "POST", "/api/rooms/renamed-chat/clear", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["data"]["cleared"], 2)
+            self.assertEqual(self.query("SELECT COUNT(*) AS n FROM messages WHERE room = 'renamed-chat'")[0]["n"], 0)
+            self.assertEqual(self.query("SELECT COUNT(*) AS n FROM rooms WHERE id = 'renamed-chat'")[0]["n"], 1)
+            self.assertEqual(self.query("SELECT COUNT(*) AS n FROM members WHERE room = 'renamed-chat'")[0]["n"], 2)
+            # posting still works after the clear and the rename can be undone
+            posted = board.board_post(
+                {"room": "renamed-chat", "author": "human", "kind": "note", "body": "fresh"}
+            )
+            self.assertEqual(posted[1]["room"], "renamed-chat")
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/renamed-chat/rename", {"name": "room1"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(self.query("SELECT COUNT(*) AS n FROM rooms WHERE id = 'room1'")[0]["n"], 1)
+
     def test_unmark_task_reopens_it_for_human_and_master(self):
         board.board_join({"room": "room1", "author": "worker-1", "project": "proj"})
         board.board_join({"room": "room1", "author": "master-1", "project": "proj"})

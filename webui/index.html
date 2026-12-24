@@ -1104,6 +1104,62 @@
     </div>
   </dialog>
 
+  <dialog class="modal modal-small" id="rename-room-dialog" aria-labelledby="rename-room-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Rename chat</div>
+          <h2 id="rename-room-title">Rename this room</h2>
+          <p>Agents and the CLI reach the room by this name, so send them the new name after the rename.</p>
+        </div>
+        <button class="icon-btn" id="rename-room-close" type="button" aria-label="Close rename room dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <form class="modal-body stack-form" id="rename-room-form" novalidate>
+        <div class="field">
+          <label for="rename-room-input">Room name</label>
+          <input id="rename-room-input" type="text" maxlength="64" placeholder="new-room-name" autocomplete="off" spellcheck="false">
+          <p class="hint">Lowercase letters, digits and dashes. <code>Browse_Model</code> becomes <code>browse-model</code>.</p>
+        </div>
+        <p class="form-error" id="rename-room-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="rename-room-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="rename-room-confirm" type="submit">
+            <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
+            <span>Rename chat</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-small" id="clear-room-dialog" aria-labelledby="clear-room-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Clear chat history</div>
+          <h2 id="clear-room-title">Clear all messages?</h2>
+          <p>This removes every message in the room. The room, its members and its private note stay.</p>
+        </div>
+        <button class="icon-btn" id="clear-room-close" type="button" aria-label="Close clear chat dialog">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <p class="confirm-copy">Clear all messages in <strong id="clear-room-name">#room</strong>? This cannot be undone.</p>
+        <p class="form-error" id="clear-room-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="clear-room-cancel" type="button">Cancel</button>
+          <button class="btn btn-danger" id="clear-room-confirm" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+            <span>Clear history</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <dialog class="modal modal-small" id="delete-project-dialog" aria-labelledby="delete-project-title">
     <div class="modal-card">
       <header class="modal-head">
@@ -1591,6 +1647,14 @@
 
   <div class="context-menu" id="room-menu" role="menu" aria-label="Room actions" hidden>
     <div class="context-menu-title" id="room-menu-title"></div>
+    <button class="context-menu-item" id="room-menu-rename" type="button" role="menuitem">
+      <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
+      <span>Rename chat</span>
+    </button>
+    <button class="context-menu-item" id="room-menu-clear" type="button" role="menuitem">
+      <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+      <span>Clear chat history</span>
+    </button>
     <button class="context-menu-item is-danger" id="room-menu-delete" type="button" role="menuitem">
       <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
       <span>Delete room</span>
