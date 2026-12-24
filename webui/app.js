@@ -84,6 +84,8 @@ const state = {
   shutDown: false,
   shutdownArmTimer: null,
   brandOpen: false,
+  brandVisitChecked: false,
+  brandSeenPosted: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
   accent: localStorage.getItem('ab-accent') || 'blue',
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
@@ -656,8 +658,45 @@ function writeHash(room) {
   }
 }
 
+function rememberBrandSeen() {
+  try {
+    localStorage.setItem('ab-brand-seen', '1');
+  } catch {}
+  if (state.brandSeenPosted) return;
+  state.brandSeenPosted = true;
+  api('/api/brand-seen', { method: 'POST', body: { seen: true } }).catch(() => {
+    state.brandSeenPosted = false;
+  });
+}
+
+function maybeShowFirstVisitBrand(data) {
+  if (state.brandVisitChecked) return;
+  state.brandVisitChecked = true;
+  if (data && data.brand_seen) {
+    try {
+      localStorage.setItem('ab-brand-seen', '1');
+    } catch {}
+    return;
+  }
+  let localSeen = null;
+  try {
+    localSeen = localStorage.getItem('ab-brand-seen');
+  } catch {}
+  if (localSeen !== null) {
+    // Seen on this device before the server flag existed: record it for the other clients.
+    rememberBrandSeen();
+    return;
+  }
+  if (window.location.hash) return;
+  history.replaceState(null, '', '#brand');
+  state.brandOpen = true;
+  applyBrandView();
+  document.title = 'agent-board · all your agents, one command deck';
+}
+
 function applyBrandView() {
   const open = Boolean(state.brandOpen);
+  if (open) rememberBrandSeen();
   document.body.classList.toggle('is-brand', open);
   const page = $('#brand-page');
   if (page) page.hidden = !open;
@@ -1113,6 +1152,7 @@ function applyState(data) {
     state.messagesSig = '';
   }
   state.data = data;
+  maybeShowFirstVisitBrand(data);
 
   if (data.room && data.room.id) {
     state.selectedRoom = data.room.id;
@@ -15076,9 +15116,6 @@ function init() {
   applyGlassBlur(state.glassBlur);
   applyEditInComposer(state.editInComposer, false);
   setConnectTab('agent', false);
-  const firstVisit = localStorage.getItem('ab-brand-seen') === null;
-  localStorage.setItem('ab-brand-seen', '1');
-  if (firstVisit && !window.location.hash) history.replaceState(null, '', '#brand');
   if ((window.location.hash || '') === '#brand') {
     state.brandOpen = true;
     applyBrandView();

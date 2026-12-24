@@ -1678,6 +1678,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, **theme})
             return
 
+        if parts == ["api", "brand-seen"]:
+            if method == "GET":
+                self._send_json(HTTPStatus.OK, {"ok": True, "seen": self.board.read_brand_seen()})
+                return
+            if method == "POST":
+                self.board.mark_brand_seen()
+                self._send_json(HTTPStatus.OK, {"ok": True, "seen": True})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
         if parts == ["api", "health"]:
             if method != "GET":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -2761,6 +2771,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             "now": board._now_iso(),
             "url": board_url(port=port),
             "meta": _json_meta(board, port),
+            "brand_seen": board.read_brand_seen(),
             "restart_needed": restart["needed"],
             "stale_files": restart["files"],
             "projects": projects,

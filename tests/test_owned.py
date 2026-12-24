@@ -2136,6 +2136,29 @@ class WebApiTest(MasterServiceTestCase):
             )
             self.assertEqual(status, 400, data)
 
+    def test_brand_seen_is_shared_across_clients(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/state")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["brand_seen"], data)
+            status, data = self.http_request(base, "GET", "/api/brand-seen")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["seen"], data)
+            status, data = self.http_request(base, "POST", "/api/brand-seen", {"seen": True})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["seen"], data)
+            # A second client sees the shared flag, and marking again is harmless.
+            status, data = self.http_request(base, "GET", "/api/brand-seen")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["seen"], data)
+            status, data = self.http_request(base, "GET", "/api/state")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["brand_seen"], data)
+            status, data = self.http_request(base, "POST", "/api/brand-seen", {"seen": True})
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/brand-seen")
+            self.assertTrue(data["seen"], data)
+
     def test_health_and_state_report_stale_server(self):
         with self.running_server(with_master=False) as (base, httpd):
             status, data = self.http_request(base, "GET", "/api/health")

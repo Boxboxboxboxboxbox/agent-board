@@ -379,6 +379,35 @@ def update_hook_features(patch: dict) -> dict:
     return _write(work)
 
 
+def read_brand_seen(con: sqlite3.Connection | None = None) -> bool:
+    """True once the brand page has been shown on any client of this board."""
+    def load(conn):
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'brand_seen'"
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            return bool(json.loads(row["value"]))
+        except (TypeError, ValueError):
+            return False
+
+    return load(con) if con is not None else _read(load)
+
+
+def mark_brand_seen() -> bool:
+    """Remember the brand page was shown so other clients skip it."""
+    def work(con):
+        con.execute(
+            "INSERT INTO settings (key, value) VALUES ('brand_seen', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(True),),
+        )
+        return True
+
+    return _write(work)
+
+
 # Local voice typing engines. Weights are open (Apache-2.0) and run through the
 # optional voice_service.py sidecar; granite is the default, cohere is the most
 # accurate. The selected engine is stored in settings as JSON.

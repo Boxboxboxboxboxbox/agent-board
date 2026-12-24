@@ -487,8 +487,11 @@ chat, git and terminal) that dims the page, outlines the real button to click at
 each step and points at it with an animated ghost cursor. It works on both a fresh
 and a populated board. Browser Back
 or any `#room=<id>` link also returns.
-A browser's first visit opens on the brand page. The favicon follows the theme
-color.
+A visitor's first visit on any client (browser or Electron) opens on the brand
+page. That is tracked on the board server (`settings` key `brand_seen`), so it
+shows only the first time across all clients; later visits and other clients go
+straight to the board, and the brand logo still opens the page. The favicon
+follows the theme color.
 
 In the page the sidebar groups rooms under collapsible project headings;
 collapse state is remembered in the browser. Each project heading shows its
@@ -686,7 +689,9 @@ API endpoints (JSON):
 |---|---|
 | `GET /api/lan` | LAN access status: enabled, key (when enabled), LAN IP, link URL, whether the server listens on LAN |
 | `PATCH /api/lan` | `{"enabled": true}` or `{"enabled": false}` to turn LAN access on/off (key created once and reused), or `{"rotate": true}` to reset the key and invalidate old links/cookies |
-| `GET /api/state?room=<room>` | rooms list grouped under `projects` + selected room timeline, roster, asks, open tasks, project claims |
+| `GET /api/state?room=<room>` | rooms list grouped under `projects` + selected room timeline, roster, asks, open tasks, project claims, `brand_seen` |
+| `GET /api/brand-seen` | `{"seen": bool}`: whether the brand page was already shown on this board |
+| `POST /api/brand-seen` | mark the brand page as shown (`{"seen": true}`) so other clients skip it |
 | `GET /api/projects` | list projects with their rooms, open-ask counts and live-claim counts |
 | `POST /api/projects` | create a project (`name`, optional `purpose`, `root_path`, `id`) |
 | `PATCH /api/projects/<project>` | edit a project's `name`, `purpose` (directive) or `root_path`; posts a notice in its rooms |
