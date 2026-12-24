@@ -180,6 +180,76 @@ def _parse_status_files(text: str) -> list[dict]:
     return files
 
 
+def _parse_numstat(text: str) -> dict[str, dict]:
+    stats: dict[str, dict] = {}
+    for line in (text or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        adds_raw, dels_raw, path = parts[0], parts[1], parts[2]
+        path = path.strip()
+        if not path:
+            continue
+        binary = adds_raw == "-" or dels_raw == "-"
+        try:
+            adds = 0 if binary else int(adds_raw)
+            dels = 0 if binary else int(dels_raw)
+        except ValueError:
+            continue
+        stats[path] = {"additions": adds, "deletions": dels, "binary": binary}
+    return stats
+
+
+def _numstat(cwd: Path, cached: bool = False) -> dict[str, dict]:
+    args = ["diff", "--numstat", "--no-renames", "--no-color"]
+    if cached:
+        args.append("--cached")
+    proc = _git(cwd, *args, timeout=30.0)
+    if proc.returncode not in (0, 1):
+        return {}
+    return _parse_numstat(proc.stdout or "")
+
+
+_MAX_COUNT_BYTES = 2 * 1024 * 1024
+
+
+def _untracked_stat(cwd: Path, rel: str) -> dict:
+    full = cwd / rel
+    empty = {"additions": 0, "deletions": 0, "binary": False}
+    try:
+        if not full.is_file() or full.stat().st_size > _MAX_COUNT_BYTES:
+            return {**empty, "binary": True}
+        data = full.read_bytes()
+    except OSError:
+        return {**empty, "binary": True}
+    if b"\x00" in data[:8000]:
+        return {**empty, "binary": True}
+    if not data:
+        return empty
+    lines = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    return {"additions": lines, "deletions": 0, "binary": False}
+
+
+def _file_stats(cwd: Path, files: list[dict]) -> None:
+    if not files:
+        return
+    worked = _numstat(cwd)
+    staged_map = _numstat(cwd, cached=True)
+    zero = {"additions": 0, "deletions": 0, "binary": False}
+    for entry in files:
+        if entry["untracked"]:
+            change = _untracked_stat(cwd, entry["path"])
+        else:
+            change = worked.get(entry["path"]) or zero
+        entry["additions"] = change["additions"]
+        entry["deletions"] = change["deletions"]
+        entry["binary"] = change["binary"]
+        stage = staged_map.get(entry["path"]) or zero
+        entry["staged_additions"] = stage["additions"]
+        entry["staged_deletions"] = stage["deletions"]
+        entry["staged_binary"] = stage["binary"]
+
+
 def status(cwd: Path) -> dict:
     user = _user_identity(cwd)
     repo = is_repo(cwd)
@@ -190,6 +260,7 @@ def status(cwd: Path) -> dict:
     ahead, behind = _ahead_behind(cwd, upstream)
     proc = _git(cwd, "status", "--porcelain=v1", "--untracked-files=all", timeout=30.0)
     files = _parse_status_files(proc.stdout or "") if proc.returncode == 0 else []
+    _file_stats(cwd, files)
     return {
         "ok": True,
         "repo": True,

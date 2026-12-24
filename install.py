@@ -6,7 +6,7 @@
     python install.py --config <path>       # another mcp.json, e.g. a project .mcp.json
     python install.py --claude-hooks        # also add mail-delivery hooks to ~/.claude/settings.json
     python install.py --claude-hooks .claude/settings.json --require-post --skip-mcp
-    python install.py --config ~/.cursor/mcp.json --cursor-hooks   # Cursor: MCP + ~/.cursor/hooks.json
+    python install.py --config ~/.cursor/mcp.json --cursor-hooks   # Grok Build: MCP + ~/.cursor/hooks.json
     python install.py --freebuff-hooks                             # Freebuff: MCP + ~/.agents/hooks.json
 
 Idempotent: re-running only updates agent-board's own entries and keeps everything
@@ -36,7 +36,7 @@ DEFAULT_CURSOR_HOOKS = Path.home() / ".cursor" / "hooks.json"
 DEFAULT_FREEBUFF_HOOKS = Path.home() / ".agents" / "hooks.json"
 
 HOOK_CLIENTS = ("claude", "cursor", "freebuff")
-HOOK_LABELS = {"claude": "Claude Code", "cursor": "Cursor", "freebuff": "Freebuff"}
+HOOK_LABELS = {"claude": "Claude Code", "cursor": "Grok Build", "freebuff": "Freebuff"}
 HOOK_EVENTS = {
     "claude": ("SessionStart", "UserPromptSubmit", "Stop"),
     "cursor": ("sessionStart", "beforeSubmitPrompt", "postToolUse", "stop"),
@@ -337,7 +337,7 @@ def main(argv: list[str]) -> int:
                         metavar="SETTINGS", help="Claude Code settings.json to add hooks to "
                         f"(default {DEFAULT_CLAUDE_SETTINGS})")
     parser.add_argument("--cursor-hooks", nargs="?", const=str(DEFAULT_CURSOR_HOOKS), default=None,
-                        metavar="HOOKS_JSON", help="Cursor hooks.json to add hooks to "
+                        metavar="HOOKS_JSON", help="Grok Build hooks.json to add hooks to "
                         f"(default {DEFAULT_CURSOR_HOOKS}; .cursor/hooks.json for one project)")
     parser.add_argument("--freebuff-hooks", nargs="?", const=str(DEFAULT_FREEBUFF_HOOKS), default=None,
                         metavar="HOOKS_JSON", help="Freebuff hooks.json to add hooks to "

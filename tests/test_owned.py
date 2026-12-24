@@ -673,6 +673,8 @@ class ProjectToolsTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertEqual([item["path"] for item in data["files"]], ["a.txt"])
             self.assertTrue(data["files"][0]["untracked"])
+            self.assertEqual(data["files"][0]["additions"], 1)
+            self.assertEqual(data["files"][0]["deletions"], 0)
 
             status, data = self.http_request(
                 base, "POST", "/api/projects/gitproj/git/stage", {"paths": ["a.txt"]}
@@ -680,6 +682,8 @@ class ProjectToolsTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             entry = next(item for item in data["status"]["files"] if item["path"] == "a.txt")
             self.assertTrue(entry["staged"])
+            self.assertEqual(entry["staged_additions"], 1)
+            self.assertEqual(entry["staged_deletions"], 0)
 
             status, data = self.http_request(
                 base, "GET", "/api/projects/gitproj/git/diff?path=a.txt&staged=1"
@@ -736,6 +740,11 @@ class ProjectToolsTest(MasterServiceTestCase):
             self.assertEqual([item["name"] for item in data["branches"]], [branch])
 
             (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/status")
+            self.assertEqual(status, 200, data)
+            changed = next(item for item in data["files"] if item["path"] == "a.txt")
+            self.assertEqual(changed["additions"], 1)
+            self.assertEqual(changed["deletions"], 1)
             status, data = self.http_request(
                 base, "POST", "/api/projects/gitproj/git/discard", {"path": "a.txt"}
             )

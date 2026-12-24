@@ -33,8 +33,8 @@ const TAB_COPY = {
     note: 'Run the commands in a terminal, then restart Claude Code.',
   },
   cursor: {
-    label: 'CURSOR SETUP',
-    note: 'Run the commands in a terminal, then restart Cursor.',
+    label: 'GROK BUILD SETUP',
+    note: 'Run the commands in a terminal, then restart Grok Build.',
   },
   api: {
     label: 'HTTP API REFERENCE',
@@ -6046,7 +6046,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
   const isCursor = client === 'cursor';
   const commands = isCursor
     ? [
-        '# 1) Register the MCP server and wire Cursor hooks',
+        '# 1) Register the MCP server and wire Grok Build hooks',
         `cd "${meta.root}"`,
         `"${meta.python}" "${meta.install}" --config ~/.cursor/mcp.json --cursor-hooks`,
       ]
@@ -6055,7 +6055,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
         `cd "${meta.root}"`,
         `"${meta.python}" "${meta.install}" --claude-hooks`,
       ];
-  const clientName = isCursor ? 'Cursor' : 'Claude Code';
+  const clientName = isCursor ? 'Grok Build' : 'Claude Code';
   return [
     ...commands,
     '',
@@ -8132,6 +8132,8 @@ function applyControlPanelMode() {
   }
   const label = $('#control-terminal-toggle-label');
   if (label) label.textContent = terminal ? 'Back to chat' : 'Terminal';
+  const toggleIcon = toggle ? toggle.querySelector('use') : null;
+  if (toggleIcon) toggleIcon.setAttribute('href', terminal ? '#i-chat' : '#i-terminal');
   const term = $('#control-terminal');
   if (term) term.hidden = !terminal;
 }
@@ -9241,6 +9243,30 @@ function gitFileLetter(file) {
   return file && file.staged ? 'S' : 'M';
 }
 
+function gitStatNode(adds, dels, binary) {
+  if (binary) return null;
+  const a = Number(adds) || 0;
+  const d = Number(dels) || 0;
+  if (!a && !d) return null;
+  const wrap = el('span', { class: 'git-file-stat' });
+  if (a) wrap.appendChild(el('span', { class: 'git-stat-add', title: `${a} added line${a === 1 ? '' : 's'}` }, `+${a}`));
+  if (d) wrap.appendChild(el('span', { class: 'git-stat-del', title: `${d} removed line${d === 1 ? '' : 's'}` }, `-${d}`));
+  return wrap;
+}
+
+function gitSumStat(files, mode) {
+  let adds = 0;
+  let dels = 0;
+  const staged = mode === 'staged';
+  for (const file of files || []) {
+    if (!file) continue;
+    if (staged ? file.staged_binary : file.binary) continue;
+    adds += Number(staged ? file.staged_additions : file.additions) || 0;
+    dels += Number(staged ? file.staged_deletions : file.deletions) || 0;
+  }
+  return { adds, dels };
+}
+
 function gitHelpNode(auth) {
   if (!auth) return null;
   const steps = Array.isArray(auth.help) ? auth.help : [];
@@ -10019,15 +10045,24 @@ function renderGitPanel() {
     shell.appendChild(detailBox);
   }
 
+  const stagedSum = gitSumStat(staged, 'staged');
+  const changeSum = gitSumStat(unstaged, 'work');
+  const totalAdds = stagedSum.adds + changeSum.adds;
+  const totalDels = stagedSum.dels + changeSum.dels;
+
   const fileRow = (file, mode) => {
     const path = file.path || '';
     const row = el('div', { class: 'git-file-row' });
+    const statNode = mode === 'staged'
+      ? gitStatNode(file.staged_additions, file.staged_deletions, file.staged_binary)
+      : gitStatNode(file.additions, file.deletions, file.binary);
     row.appendChild(
       el(
         'button',
         { type: 'button', class: 'git-file-open', title: `Show diff for ${path}`, onclick: () => gitShowDiff(path, mode === 'staged') },
         el('span', { class: 'git-file-status' }, gitFileLetter(file)),
-        el('span', { class: 'git-file-path' }, path)
+        el('span', { class: 'git-file-path' }, path),
+        statNode
       )
     );
     const actions = el('div', { class: 'git-file-actions' });
@@ -10060,7 +10095,8 @@ function renderGitPanel() {
       el('span', { class: 'git-changes-chevron' }, git.changesOpen ? '▾' : '▸'),
       el('span', { class: 'git-section-title' }, `Changes (${files.length})`),
       staged.length ? el('span', { class: 'git-changes-count' }, `${staged.length} staged`) : null,
-      !staged.length && unstaged.length ? el('span', { class: 'git-changes-count' }, `${unstaged.length} unstaged`) : null
+      !staged.length && unstaged.length ? el('span', { class: 'git-changes-count' }, `${unstaged.length} unstaged`) : null,
+      gitStatNode(totalAdds, totalDels, false)
     )
   );
   changesDock.appendChild(changesHead);
@@ -10071,7 +10107,7 @@ function renderGitPanel() {
         el(
           'div',
           { class: 'git-changes-head' },
-          el('span', {}, `Staged (${staged.length})`),
+          el('span', { class: 'git-changes-label' }, `Staged (${staged.length})`, gitStatNode(stagedSum.adds, stagedSum.dels, false)),
           el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitUnstage(staged.map((file) => file.path)) }, 'Unstage all')
         )
       );
@@ -10082,7 +10118,7 @@ function renderGitPanel() {
         el(
           'div',
           { class: 'git-changes-head' },
-          el('span', {}, `Changes (${unstaged.length})`),
+          el('span', { class: 'git-changes-label' }, `Changes (${unstaged.length})`, gitStatNode(changeSum.adds, changeSum.dels, false)),
           el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitStage(unstaged.map((file) => file.path)) }, 'Stage all')
         )
       );

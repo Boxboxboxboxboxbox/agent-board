@@ -9630,6 +9630,39 @@ html[data-blur="off"] .brand-badge {
   overflow-wrap: anywhere;
 }
 
+.git-file-stat {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.git-stat-add {
+  color: var(--green);
+}
+
+.git-stat-del {
+  color: var(--red);
+}
+
+.git-changes-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.git-changes-label .git-file-stat {
+  margin-left: 0;
+  padding-left: 0;
+}
+
 .git-danger {
   color: var(--rose);
 }

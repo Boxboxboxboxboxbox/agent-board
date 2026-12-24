@@ -3,7 +3,7 @@
 
 Wire it to the hooks of an agent client. Two dialects are built in:
 
-  event          Claude Code            Cursor
+  event          Claude Code            Grok Build
   session-start  SessionStart           sessionStart        join, name the agent, show its inbox
   prompt         UserPromptSubmit       beforeSubmitPrompt  mark the turn start (+ inbox on Claude)
   tool           PostToolUse            postToolUse         mid-turn: inject new mail after a tool call
