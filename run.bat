@@ -29,8 +29,13 @@ if errorlevel 1 (
 "%PYTHON%" -m compileall -q "%~dp0server.py" "%~dp0webui.py" "%~dp0client"
 
 :run
+if /I "%~1"=="--web" goto webforeground
 if "%~1"=="" goto web
 "%PYTHON%" "%SERVER%" %*
+exit /b %ERRORLEVEL%
+
+:webforeground
+"%PYTHON%" "%~dp0webui.py"
 exit /b %ERRORLEVEL%
 
 :web

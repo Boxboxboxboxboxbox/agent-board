@@ -470,6 +470,7 @@ an agent's inbox on its next turn.
 
 ```sh
 ./run.sh                     # start the Web UI (opens no browser automatically)
+./run.sh --web               # start the Web UI in the foreground, no terminal window
 python webui.py              # same, without the launcher
 python server.py             # stdio MCP server + background Web UI
 python server.py --no-web    # stdio MCP server only
@@ -859,6 +860,24 @@ session holds that name). `--takeover` forces a held name.
 See `docs/cooperating-agents.md` for the full etiquette (ask/answer handoff,
 artifact refs, declaring done) and `docs/AGENTS-snippet.md` for a block to paste
 into an agent's instructions.
+
+## Electron desktop window
+
+`electron/` is a thin Electron shell around the same web UI. The backend stays
+Python: the shell starts `run.sh --web` (`run.bat --web` on Windows), or reuses
+a board already running at `http://127.0.0.1:8787`, shows a loading screen while
+it starts, then opens the board in a frameless window with a custom title bar.
+
+```sh
+cd electron
+npm install
+npm start
+```
+
+It uses one window and one instance, stops the server it started on exit,
+leaves an already running server alone, opens external links in the system
+browser and writes logs to `~/.agent-board/electron.log`. See
+`electron/README.md` for env vars.
 
 ## Tests
 

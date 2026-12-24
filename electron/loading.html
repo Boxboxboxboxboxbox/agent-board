@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+  <title>agent-board</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ab-bg: #070a0f;
+      --ab-panel: #0d1117;
+      --ab-line: #1d2735;
+      --ab-text: #f5f9fe;
+      --ab-muted: #98a2b0;
+      --ab-accent: #5aa7ff;
+    }
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+    }
+    body {
+      background:
+        radial-gradient(1100px 560px at 50% 0%, rgba(90, 167, 255, 0.1), transparent 60%),
+        var(--ab-bg);
+      color: var(--ab-text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    .ab-loading {
+      display: grid;
+      place-items: center;
+      height: 100vh;
+      padding: 32px;
+      box-sizing: border-box;
+    }
+    .ab-loading-card {
+      width: min(420px, 100%);
+      padding: 36px 32px 28px;
+      text-align: center;
+      background: color-mix(in srgb, var(--ab-panel) 90%, transparent);
+      border: 1px solid var(--ab-line);
+      border-radius: 18px;
+    }
+    .ab-loading-logo {
+      display: block;
+      width: 78px;
+      height: 78px;
+      margin: 0 auto 14px;
+    }
+    .ab-loading-card h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      font-weight: 650;
+      letter-spacing: 0.04em;
+    }
+    .ab-loading-lede {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ab-muted);
+    }
+    .ab-loading-spinner {
+      width: 36px;
+      height: 36px;
+      margin: 16px auto 8px;
+      border: 3px solid var(--ab-line);
+      border-top-color: var(--ab-accent);
+      border-radius: 50%;
+      animation: ab-boot-spin 0.8s linear infinite;
+    }
+    @keyframes ab-boot-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    .ab-loading-hint {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ab-muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="ab-loading" role="status" aria-live="polite">
+    <section class="ab-loading-card">
+      <svg class="ab-loading-logo" viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="9" fill="#06080c"/>
+        <rect x="3" y="3" width="30" height="30" rx="9" fill="none" stroke="#5aa7ff" stroke-width="1.6"/>
+        <circle cx="12" cy="12" r="2.4" fill="#5aa7ff"/>
+        <circle cx="24" cy="12" r="2.4" fill="#5aa7ff"/>
+        <circle cx="12" cy="24" r="2.4" fill="#5aa7ff"/>
+        <circle cx="24" cy="24" r="2.4" fill="#5aa7ff"/>
+        <path d="M12 12h12M12 12v12M24 24h-4M24 24v-6" fill="none" stroke="#5aa7ff" stroke-width="1.4" stroke-linecap="round"/>
+      </svg>
+      <h1>agent-board</h1>
+      <p class="ab-loading-lede">Starting agent-board…</p>
+      <div class="ab-loading-spinner" aria-hidden="true"></div>
+      <p class="ab-loading-hint">Loading</p>
+    </section>
+  </main>
+</body>
+</html>

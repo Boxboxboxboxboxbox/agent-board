@@ -694,7 +694,7 @@ function enterBoardFromBrand() {
 
 function scrollBrandToShowcase() {
   const target = $('#brand-showcase');
-  if (target) target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function renderBrand(data) {
@@ -832,10 +832,6 @@ function agentBusy(agent) {
   if (!agentOnline(agent)) return false;
   if (typeof agent.busy === 'boolean') return agent.busy;
   return String(agent.status || '').trim().toLowerCase() === 'busy';
-}
-
-function reducedMotion() {
-  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function isLoopbackBoardHost(hostname) {
@@ -1895,7 +1891,7 @@ function scrollFeedToBottom() {
   const scroller = $('#message-scroll');
   if (!scroller) return;
   if (typeof scroller.scrollTo === 'function') {
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
   } else {
     scroller.scrollTop = scroller.scrollHeight;
   }
@@ -2806,7 +2802,7 @@ function scrollToMessage(seq) {
     showToast(`Message #${seq} is not in the loaded history.`, 'error');
     return;
   }
-  card.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
+  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   card.focus({ preventScroll: true });
   card.classList.remove('is-jump-target');
   void card.offsetWidth;
@@ -3441,7 +3437,7 @@ function focusComposerInput() {
 function scrollComposerIntoView() {
   if (window.innerWidth <= 1020) {
     const feed = document.querySelector('.feed-panel');
-    if (feed) feed.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    if (feed) feed.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 }
 
@@ -15076,7 +15072,6 @@ function init() {
   applyProviderCardCollapsed();
   applyTheme(state.theme);
   applyAccent(state.accent);
-  if (localStorage.getItem('ab-fx-code') === null && reducedMotion()) state.codeFx = false;
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
   applyEditInComposer(state.editInComposer, false);

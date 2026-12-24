@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # agent-board launcher: creates .venv on first run, then starts the local web UI.
 #   ./run.sh              start the Web UI (http://127.0.0.1:8787)
+#   ./run.sh --web        start the Web UI in the foreground without a terminal
 #   ./run.sh --serve      start the stdio MCP server (Web UI also starts in background)
 #   ./run.sh --self-test  show board status
 set -euo pipefail
@@ -34,6 +35,12 @@ fi
 # Bare interactive run: show the Web UI.
 if [[ $# -eq 0 && -t 0 && -t 1 ]]; then
     exec "$PYTHON" "$ROOT/webui.py"
+fi
+
+# Foreground Web UI without a terminal window (used by the Electron shell).
+if [[ "${1:-}" == "--web" ]]; then
+    shift
+    exec "$PYTHON" "$ROOT/webui.py" "$@"
 fi
 
 # Flags and piped calls go to server.py (--serve, --self-test, MCP stdio).

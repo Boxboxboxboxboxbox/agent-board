@@ -1,0 +1,345 @@
+'use strict';
+
+// Thin Electron shell for agent-board.
+// The UI is still the static web UI in ../webui, served by the Python
+// backend (../webui.py). This file only starts (or reuses) that backend and
+// shows it in a desktop window.
+
+const { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } = require('electron');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  APP_ID,
+  DESKTOP_FILE,
+  installLinuxDesktopEntry,
+  installWindowsStartMenuShortcut,
+} = require('./shortcuts');
+
+const ROOT = path.resolve(__dirname, '..');
+const HOST = process.env.AGENT_BOARD_ELECTRON_HOST || '127.0.0.1';
+const PORT = Number(
+  process.env.AGENT_BOARD_ELECTRON_PORT || process.env.AGENT_BOARD_PORT || 8787
+);
+const BASE_URL = `http://${HOST}:${PORT}`;
+const STATE_DIR = process.env.AGENT_BOARD_HOME || path.join(os.homedir(), '.agent-board');
+const LOG_FILE = path.join(STATE_DIR, 'electron.log');
+const LOADING_PAGE = path.join(__dirname, 'loading.html');
+const HEALTH_TIMEOUT_MS = 1500;
+const START_TIMEOUT_MS = 45000;
+
+let backend = null; // Python child we started; null when we reuse a running board
+let win = null;
+let quitting = false;
+let boardReady = false;
+
+app.setName('agent-board');
+if (process.platform === 'linux') app.setDesktopName(DESKTOP_FILE);
+if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
+
+function logLine(message) {
+  console.log(`[agent-board] ${message}`);
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${message}\n`);
+  } catch {
+    // Logging must never break the app.
+  }
+}
+
+function checkHealth() {
+  return new Promise((resolve) => {
+    const req = http.get(`${BASE_URL}/api/health`, { timeout: HEALTH_TIMEOUT_MS }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        resolve(false);
+        return;
+      }
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(body);
+          resolve(Boolean(data && data.name === 'agent-board'));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+  });
+}
+
+function logStream(prefix, stream) {
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk) => {
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line.trim()) logLine(`${prefix} ${line}`);
+    }
+  });
+}
+
+function startBackend() {
+  const isWin = process.platform === 'win32';
+  const launcher = path.join(ROOT, isWin ? 'run.bat' : 'run.sh');
+  if (!fs.existsSync(launcher)) {
+    throw new Error(`${path.basename(launcher)} not found at ${launcher}`);
+  }
+  logLine(`starting backend: ${launcher} --web`);
+  const options = {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      AGENT_BOARD_HOST: HOST,
+      AGENT_BOARD_PORT: String(PORT),
+      PYTHONUNBUFFERED: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  };
+  // run.sh / run.bat build .venv on first run and then exec webui.py --web.
+  const child = isWin
+    ? spawn('cmd.exe', ['/d', '/s', '/c', `""${launcher}" --web"`], {
+        ...options,
+        windowsVerbatimArguments: true,
+      })
+    : spawn('bash', [launcher, '--web'], options);
+  if (child.stdout) logStream('webui:', child.stdout);
+  if (child.stderr) logStream('webui!', child.stderr);
+  child.on('error', (err) => logLine(`backend failed: ${err.message}`));
+  child.on('exit', (code, signal) => {
+    logLine(`backend exited (code=${code}, signal=${signal})`);
+    if (backend === child) backend = null;
+    if (quitting) return;
+    // Stopped from Settings > Shut down board, or crashed.
+    const message =
+      code === 0
+        ? 'The board was shut down. Start the desktop app again to reopen it.'
+        : 'The Python server stopped with an error. See ~/.agent-board/electron.log.';
+    dialog
+      .showMessageBox(win, { type: 'info', title: 'agent-board', message: 'The agent-board server stopped.', detail: message })
+      .finally(() => app.quit());
+  });
+  return child;
+}
+
+function stopBackend() {
+  const child = backend;
+  backend = null;
+  if (!child || child.exitCode !== null) return;
+  logLine('stopping backend');
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // Already gone.
+  }
+  const timer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  }, 4000);
+  if (timer.unref) timer.unref();
+}
+
+async function ensureBackend() {
+  if (await checkHealth()) {
+    logLine(`reusing the board already running at ${BASE_URL}`);
+    return true;
+  }
+  backend = startBackend();
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline && backend) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (await checkHealth()) {
+      logLine('backend is ready');
+      return true;
+    }
+  }
+  if (!backend) {
+    // The child exited during startup; its handler shows the message and quits.
+    return false;
+  }
+  quitting = true;
+  stopBackend();
+  throw new Error(
+    `agent-board did not answer at ${BASE_URL}/api/health within ${START_TIMEOUT_MS / 1000}s. See ${LOG_FILE}.`
+  );
+}
+
+function isInternal(url) {
+  return url === BASE_URL || url.startsWith(`${BASE_URL}/`);
+}
+
+function openExternal(url) {
+  try {
+    const parsed = new URL(url);
+    if (['http:', 'https:', 'mailto:'].includes(parsed.protocol)) shell.openExternal(url);
+  } catch {
+    // Not a URL we can open.
+  }
+}
+
+function configureSession() {
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const origin = (details && details.requestingUrl) || webContents.getURL() || '';
+    callback(permission === 'media' && origin.startsWith(BASE_URL));
+  });
+}
+
+function sendWindowState(target) {
+  if (!target || target.isDestroyed()) return;
+  target.webContents.send('agent-board:window-state', { maximized: target.isMaximized() });
+}
+
+function wireWindowActions() {
+  ipcMain.handle('agent-board:window-action', (event, action) => {
+    const target = BrowserWindow.fromWebContents(event.sender);
+    if (!target || target.isDestroyed()) return;
+    if (action === 'min') target.minimize();
+    else if (action === 'max') {
+      if (target.isMaximized()) target.unmaximize();
+      else target.maximize();
+    } else if (action === 'close') target.close();
+  });
+  ipcMain.handle('agent-board:window-state', (event) => {
+    const target = BrowserWindow.fromWebContents(event.sender);
+    return { maximized: Boolean(target && !target.isDestroyed() && target.isMaximized()) };
+  });
+}
+
+function installLaunchers() {
+  try {
+    if (process.platform === 'linux') {
+      const file = installLinuxDesktopEntry();
+      if (file) logLine(`desktop entry: ${file}`);
+    } else if (process.platform === 'win32') {
+      const file = installWindowsStartMenuShortcut();
+      logLine(
+        file
+          ? `start menu shortcut: ${file}`
+          : 'start menu shortcut could not be created',
+      );
+    }
+  } catch (err) {
+    logLine(`launcher registration failed: ${err.message}`);
+  }
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 980,
+    minHeight: 620,
+    title: 'agent-board',
+    backgroundColor: '#111318',
+    frame: false,
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+    },
+  });
+  Menu.setApplicationMenu(null);
+  win.once('ready-to-show', () => win.show());
+  win.on('closed', () => {
+    win = null;
+  });
+  win.webContents.on('did-finish-load', () => {
+    logLine(`window loaded ${win.webContents.getURL()}`);
+    sendWindowState(win);
+  });
+  win.on('maximize', () => sendWindowState(win));
+  win.on('unmaximize', () => sendWindowState(win));
+  win.on('enter-full-screen', () => sendWindowState(win));
+  win.on('leave-full-screen', () => sendWindowState(win));
+  win.webContents.on('did-fail-load', (event, code, description, url) => {
+    logLine(`load failed (${code}) ${description} ${url}`);
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isInternal(url)) win.loadURL(url);
+    else openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isInternal(url)) return;
+    event.preventDefault();
+    openExternal(url);
+  });
+  win.loadFile(LOADING_PAGE).catch((err) => logLine(`loading page failed: ${err.message}`));
+}
+
+function loadBoard() {
+  if (!win || win.isDestroyed()) return;
+  win.loadURL(BASE_URL).catch((err) => logLine(`loadURL failed: ${err.message}`));
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  app.whenReady().then(async () => {
+    configureSession();
+    wireWindowActions();
+    installLaunchers();
+    createWindow();
+    let ready = false;
+    try {
+      ready = await ensureBackend();
+    } catch (err) {
+      logLine(`startup failed: ${err.message}`);
+      dialog.showErrorBox('agent-board', String((err && err.message) || err));
+      quitting = true;
+      app.quit();
+      return;
+    }
+    if (!ready) return;
+    boardReady = true;
+    loadBoard();
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length !== 0) return;
+    createWindow();
+    if (boardReady) loadBoard();
+  });
+
+  app.on('before-quit', () => {
+    quitting = true;
+  });
+
+  app.on('will-quit', () => {
+    stopBackend();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      quitting = true;
+      app.quit();
+    });
+  }
+}
