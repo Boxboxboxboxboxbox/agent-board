@@ -1621,6 +1621,28 @@
     </div>
   </dialog>
 
+  <dialog class="modal history-modal" id="history-dialog" aria-labelledby="history-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <div class="eyebrow">Owned agent</div>
+          <h2 id="history-title">Chat history</h2>
+          <p id="history-subtitle">Every prompt this agent got and every reply it gave.</p>
+        </div>
+        <button class="btn btn-secondary btn-small history-stop" id="history-stop" type="button" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+          <span>Stop</span>
+        </button>
+        <button class="icon-btn" id="history-close" type="button" aria-label="Close chat history">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body history-body">
+        <div class="chat-log" id="history-log" role="log" aria-label="Chat history" tabindex="0"></div>
+      </div>
+    </div>
+  </dialog>
+
   <div class="context-menu message-menu" id="message-menu" role="menu" aria-label="Message actions" hidden>
     <div class="context-menu-title" id="message-menu-title"></div>
     <button class="context-menu-item" id="message-menu-copy" type="button" role="menuitem">

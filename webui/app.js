@@ -8753,6 +8753,17 @@ function renderSwarmAgents(agents, running, projectId) {
             'button',
             {
               type: 'button',
+              class: 'btn btn-secondary',
+              title: `Full chat history of @${agent.handle}`,
+              onclick: (event) => openHistoryDialog(agent.handle, event.currentTarget),
+            },
+            icon('clock'),
+            el('span', {}, 'History')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
               class: 'btn btn-secondary owned-retire-btn',
               title: `Disconnect @${agent.handle}`,
               onclick: (event) => openRetireOwnedDialog(agent.handle, event.currentTarget),
@@ -11443,7 +11454,9 @@ function renderMasterLog(options = {}) {
   if (log.dataset.sig === sig) return;
   const firstPaint = !log.dataset.sig;
   log.dataset.sig = sig;
-  renderChatLog(log, store.turns, master.handle, {
+  // Git push/pull notices stay in the full history dialog, not the live chat.
+  const turns = store.turns.filter((turn) => turn.source !== 'git');
+  renderChatLog(log, turns, master.handle, {
     thinking,
     live: store.live,
     liveTools: store.liveTools,
