@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$ROOT"
 PYTHON="$ROOT/.venv/bin/python"
 [ -x "$PYTHON" ] || PYTHON="python3"
-HOST="${AGENT_BOARD_HOST:-127.0.0.1}"
+HOST="${AGENT_BOARD_HOST:-0.0.0.0}"
 MODE="restart"
 if [ "${1:-}" = "--status" ]; then
     MODE="status"
@@ -30,14 +30,18 @@ STATE_DIR="${AGENT_BOARD_HOME:-$HOME/.agent-board}"
 LOG="$STATE_DIR/webui.log"
 PIDFILE="$STATE_DIR/webui-$PORT.pid"
 URL="http://$HOST:$PORT"
+DISPLAY_URL="$URL"
 HEALTH_URL="$URL/api/health"
 case "$HOST" in
-    0.0.0.0|"::") HEALTH_URL="http://127.0.0.1:$PORT/api/health" ;;
+    0.0.0.0|"::")
+        HEALTH_URL="http://127.0.0.1:$PORT/api/health"
+        DISPLAY_URL="http://127.0.0.1:$PORT (all interfaces)"
+        ;;
 esac
 if [ "$MODE" = "status" ]; then
     payload="$(curl -fsS -m 2 "$HEALTH_URL" 2>/dev/null || true)"
     if [ -z "$payload" ]; then
-        echo "status: $URL is not reachable" >&2
+        echo "status: $DISPLAY_URL is not reachable" >&2
         exit 1
     fi
     if ! printf '%s' "$payload" | grep -q '"name": *"agent-board"'; then
@@ -124,9 +128,9 @@ fi
 
 sleep 1
 if ! kill -0 "$new_pid" 2>/dev/null || ! curl -fsS -m 2 "$HEALTH_URL" >/dev/null 2>&1; then
-    echo "restart: server on $URL stopped right after start" >&2
+    echo "restart: server on $DISPLAY_URL stopped right after start" >&2
     tail -n 20 "$LOG" >&2
     exit 1
 fi
 
-echo "restart: agent-board is healthy at $URL (pid $new_pid, log $LOG)"
+echo "restart: agent-board is healthy at $DISPLAY_URL (pid $new_pid, log $LOG)"

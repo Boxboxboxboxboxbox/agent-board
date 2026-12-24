@@ -1266,6 +1266,36 @@
           </select>
           <p class="hint" id="voice-engine-hint">Engines run locally on this computer; audio never leaves the machine.</p>
         </div>
+        <div class="field" id="lan-access-field">
+          <div class="field-head">
+            <label>LAN access</label>
+            <span class="accent-current" id="lan-status">Checking…</span>
+          </div>
+          <div class="effect-toggles">
+            <button class="effect-toggle" id="lan-toggle" type="button" role="switch" aria-checked="false">
+              <span class="effect-toggle-copy">
+                <span class="effect-toggle-title">Allow local network access</span>
+                <span class="effect-toggle-desc">Open this board from other devices on your LAN with a key link. Localhost needs no key. No tunnels.</span>
+              </span>
+              <span class="switch" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div class="input-row" id="lan-link-row" hidden>
+            <input id="lan-link" type="text" readonly spellcheck="false" autocomplete="off" aria-label="LAN access link">
+            <button class="btn btn-secondary" id="lan-copy-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>Copy link</span>
+            </button>
+          </div>
+          <div class="lan-actions" id="lan-actions" hidden>
+            <button class="btn btn-ghost" id="lan-reset-btn" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
+              <span>Reset key</span>
+            </button>
+          </div>
+          <p class="hint" id="lan-hint">Turn this on to let other devices on your local network open the board with a key link. No tunnels.</p>
+          <p class="form-error" id="lan-error" role="alert" hidden></p>
+        </div>
         <button class="btn btn-secondary btn-block" id="settings-open-providers-btn" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-broadcast"></use></svg>
           <span>Manage providers</span>

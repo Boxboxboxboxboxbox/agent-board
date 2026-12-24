@@ -3880,6 +3880,46 @@ function buildVoiceDots(target) {
   }
 }
 
+function tentativeStartForInput(input) {
+  if (!input || typeof input._voiceTentativeStart !== 'number') return -1;
+  const start = input._voiceTentativeStart;
+  if (start < 0 || start >= (input.value || '').length) return -1;
+  return start;
+}
+
+// Draw the highlight overlay text and @mentions. Text after tentativeStart is
+// the not-yet-confirmed voice suffix; it gets a wavy underline until it commits.
+function appendHighlightContent(overlay, text, tokens, tentativeStart) {
+  const piece = (start, end, mark) => {
+    if (end <= start) return;
+    const split = tentativeStart >= 0 && end > tentativeStart;
+    const head = split ? Math.min(end, Math.max(start, tentativeStart)) : end;
+    if (mark) {
+      const firstTentative = tentativeStart >= 0 && start >= tentativeStart;
+      if (head > start) {
+        overlay.appendChild(el('mark', { class: `mention-mark${firstTentative ? ' is-tentative' : ''}` }, text.slice(start, head)));
+      }
+      if (split && end > head) {
+        overlay.appendChild(el('mark', { class: 'mention-mark is-tentative' }, text.slice(head, end)));
+      }
+      return;
+    }
+    if (split) {
+      if (head > start) overlay.appendChild(document.createTextNode(text.slice(start, head)));
+      if (end > head) overlay.appendChild(el('span', { class: 'voice-tentative' }, text.slice(head, end)));
+      return;
+    }
+    overlay.appendChild(document.createTextNode(text.slice(start, end)));
+  };
+  let cursor = 0;
+  for (const token of tokens) {
+    if (token.start > cursor) piece(cursor, token.start, false);
+    piece(token.start, token.end, true);
+    cursor = token.end;
+  }
+  if (cursor < text.length) piece(cursor, text.length, false);
+}
+
 function renderComposerHighlight() {
   const overlay = $('#composer-highlight');
   const input = $('#composer-body');
@@ -3895,13 +3935,7 @@ function renderComposerHighlight() {
     if (typeof input.setAttribute === 'function') input.setAttribute('spellcheck', 'true');
   }
   clear(overlay);
-  let cursor = 0;
-  for (const token of tokens) {
-    if (token.start > cursor) overlay.appendChild(document.createTextNode(text.slice(cursor, token.start)));
-    overlay.appendChild(el('mark', { class: 'mention-mark' }, text.slice(token.start, token.end)));
-    cursor = token.end;
-  }
-  if (cursor < text.length) overlay.appendChild(document.createTextNode(text.slice(cursor)));
+  appendHighlightContent(overlay, text, tokens, tentativeStartForInput(input));
   if (dots) overlay.appendChild(dots);
   overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
   overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
@@ -4034,6 +4068,7 @@ function voiceErrorMessage(code) {
 // --------------------------------------------------------------------------- local voice engines (Granite / Cohere)
 
 const VOICE_LOCAL_CONFIG = { loaded: false, data: null, loading: null, refreshTimer: null };
+const LAN_LOCAL_STATE = { data: null, loading: null, busy: false };
 let voiceStatusTimer = null;
 
 function startVoiceStatusPolling() {
@@ -4282,6 +4317,7 @@ function stopLocalDictation(voice) {
         if (voice.local !== local) return;
         if (text) voice.finals.push(text);
         voice.interim = '';
+        voice.tentative = '';
         local.committed = '';
         local.tentative = '';
         voice._commitText();
@@ -4312,6 +4348,7 @@ function localInterimPass(voice, local, segId) {
       local.tentative = words.slice(same).join(' ');
       local.prevHyp = words;
       voice.interim = [local.committed, local.tentative].filter(Boolean).join(' ');
+      voice.tentative = local.tentative;
       voice._commitText();
       if (typeof voice._onText === 'function') voice._onText();
     })
@@ -4335,6 +4372,7 @@ function endLocalSegment(voice, local) {
   const segId = local.segId;
   if (!chunks.length) {
     voice.interim = '';
+    voice.tentative = '';
     voice._commitText();
     return;
   }
@@ -4346,6 +4384,7 @@ function endLocalSegment(voice, local) {
       if (text) voice.finals.push(text);
       if (!local.stopped && !local.speaking && segId === local.segId) {
         voice.interim = '';
+        voice.tentative = '';
         local.committed = '';
         local.tentative = '';
         local.prevHyp = [];
@@ -4468,6 +4507,8 @@ async function startLocalDictation(voice, engine) {
   voice.base = inputEl ? inputEl.value : '';
   voice.finals = [];
   voice.interim = '';
+  voice.tentative = '';
+  if (inputEl) inputEl._voiceTentativeStart = -1;
   try {
     const source = ctx.createMediaStreamSource(stream);
     const node = ctx.createScriptProcessor(4096, 1, 1);
@@ -4503,6 +4544,7 @@ function createVoiceTyping(options) {
     base: '',
     finals: [],
     interim: '',
+    tentative: '',
     stopTimer: null,
     sendAfterVoice: false,
     sendCallback: null,
@@ -4526,6 +4568,8 @@ function createVoiceTyping(options) {
     voice.base = '';
     voice.finals = [];
     voice.interim = '';
+    voice.tentative = '';
+    if (input) input._voiceTentativeStart = -1;
     voice.sendAfterVoice = false;
     voice.sendCallback = null;
     if (voice.stopTimer) {
@@ -4537,7 +4581,21 @@ function createVoiceTyping(options) {
 
   const commitText = () => {
     if (!input) return;
-    const value = joinVoiceText(voice.base, voice.finals.join(' '), voice.interim || '', names);
+    const finalText = voice.finals.join(' ');
+    const interimText = voice.interim || '';
+    const value = joinVoiceText(voice.base, finalText, interimText, names);
+    let tentativeStart = -1;
+    if (voice.tentative && interimText.endsWith(voice.tentative)) {
+      const committedInterim = interimText.slice(0, interimText.length - voice.tentative.length).trimEnd();
+      const committedValue = joinVoiceText(voice.base, finalText, committedInterim, names);
+      let common = 0;
+      const limit = Math.min(value.length, committedValue.length);
+      while (common < limit && value[common] === committedValue[common]) common += 1;
+      let start = common;
+      if (value[start] === ' ') start += 1;
+      if (start < value.length) tentativeStart = start;
+    }
+    input._voiceTentativeStart = tentativeStart;
     if (input.value !== value) input.value = value;
     if (typeof input.scrollTop === 'number' && typeof input.scrollHeight === 'number') {
       input.scrollTop = input.scrollHeight;
@@ -4550,7 +4608,10 @@ function createVoiceTyping(options) {
     commitText();
     clear();
     if (typeof onEnd === 'function') onEnd(hadText);
-    if (callback) callback();
+    // Defer: when stopping finalizes synchronously inside the form's submit
+    // event, a nested form.requestSubmit() is ignored by the browser. Running
+    // the send callback on the next tick lets the first Send click send.
+    if (callback) window.setTimeout(callback, 0);
   };
 
   voice._commitText = commitText;
@@ -4604,6 +4665,8 @@ function createVoiceTyping(options) {
       voice.base = input.value;
       voice.finals = [];
       voice.interim = '';
+      voice.tentative = '';
+      input._voiceTentativeStart = -1;
       recognition.onresult = (event) => {
         if (voice.recognition !== recognition) return;
         let interim = '';
@@ -4616,6 +4679,7 @@ function createVoiceTyping(options) {
           else interim += `${text.trim()} `;
         }
         voice.interim = interim.trim();
+        voice.tentative = voice.interim;
         commitText();
         if (typeof onText === 'function') onText();
       };
@@ -7281,6 +7345,7 @@ function openSettingsDialog(opener) {
   if (!dialog.open) dialog.showModal();
   renderVoiceSettings();
   loadVoiceConfig();
+  loadLanConfig();
   startVoiceStatusPolling();
   window.setTimeout(() => $('#settings-close').focus(), 0);
 }
@@ -7443,6 +7508,94 @@ async function shutdownBoard() {
     disarmShutdown();
     errorEl.textContent = err.message || 'Could not shut down the board.';
     errorEl.hidden = false;
+  }
+}
+
+function setLanError(message) {
+  const errorEl = $('#lan-error');
+  if (!errorEl) return;
+  errorEl.textContent = message || '';
+  errorEl.hidden = !message;
+}
+
+function renderLanSettings() {
+  const data = LAN_LOCAL_STATE.data;
+  const busy = LAN_LOCAL_STATE.busy;
+  const enabled = Boolean(data && data.enabled);
+  const link = enabled && data && data.url ? data.url : '';
+  const toggle = $('#lan-toggle');
+  if (toggle) {
+    toggle.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    toggle.disabled = !data || busy;
+  }
+  const status = $('#lan-status');
+  if (status) {
+    let text = 'Checking…';
+    if (data) {
+      if (!enabled) text = 'Off';
+      else if (!data.listening) text = 'On · restart needed';
+      else text = data.lan_ip ? `On · ${data.lan_ip}:${data.port}` : 'On';
+    }
+    if (status.textContent !== text) status.textContent = text;
+  }
+  const row = $('#lan-link-row');
+  if (row) row.hidden = !link;
+  const input = $('#lan-link');
+  if (input && input.value !== link) input.value = link;
+  const actions = $('#lan-actions');
+  if (actions) actions.hidden = !enabled;
+  const copyBtn = $('#lan-copy-btn');
+  if (copyBtn) copyBtn.disabled = !link || busy;
+  const resetBtn = $('#lan-reset-btn');
+  if (resetBtn) resetBtn.disabled = !enabled || busy;
+  const hint = $('#lan-hint');
+  if (hint) {
+    let text = 'Turn this on to let other devices on your local network open the board with a key link. No tunnels.';
+    if (!data && !busy) text = 'LAN access settings are unavailable right now.';
+    else if (enabled) {
+      if (!data.listening) {
+        text = 'The board server is listening on localhost only. Restart it with ./restart.sh to listen on the LAN (unset AGENT_BOARD_HOST=127.0.0.1 if you set it), then reopen Settings.';
+      } else {
+        text = 'Open this link on a phone or another computer on the same LAN. The key stays the same across restarts until you reset it. Plain HTTP: use it on your local network only.';
+      }
+    }
+    if (hint.textContent !== text) hint.textContent = text;
+  }
+}
+
+async function loadLanConfig() {
+  if (LAN_LOCAL_STATE.loading) return LAN_LOCAL_STATE.loading;
+  setLanError('');
+  renderLanSettings();
+  const pending = (async () => {
+    try {
+      const data = await api('/api/lan');
+      if (data && data.ok) LAN_LOCAL_STATE.data = data;
+    } catch (err) {
+      setLanError(err.message || 'Could not load LAN access settings.');
+    } finally {
+      LAN_LOCAL_STATE.loading = null;
+      renderLanSettings();
+    }
+  })();
+  LAN_LOCAL_STATE.loading = pending;
+  return pending;
+}
+
+async function updateLanConfig(patch, successMessage) {
+  if (LAN_LOCAL_STATE.busy) return;
+  LAN_LOCAL_STATE.busy = true;
+  setLanError('');
+  renderLanSettings();
+  try {
+    const data = await api('/api/lan', { method: 'PATCH', body: patch });
+    if (data && data.ok) LAN_LOCAL_STATE.data = data;
+    if (successMessage) showToast(successMessage, 'success');
+  } catch (err) {
+    setLanError(err.message || 'Could not update LAN access.');
+  } finally {
+    LAN_LOCAL_STATE.busy = false;
+    renderLanSettings();
   }
 }
 
@@ -8740,6 +8893,14 @@ function gitResetState(projectId) {
     project: projectId || '',
     status: null,
     branches: [],
+    graph: [],
+    graphHead: null,
+    graphCurrent: null,
+    graphDetached: false,
+    graphHasMore: false,
+    graphLimit: 150,
+    graphScrollTop: 0,
+    graphScrollLeft: 0,
     log: [],
     logDetail: null,
     diff: null,
@@ -8750,6 +8911,10 @@ function gitResetState(projectId) {
     output: '',
     confirmDiscard: '',
     confirmBranch: '',
+    branchMenuOpen: false,
+    newBranchOpen: false,
+    newBranchName: '',
+    changesOpen: true,
     commitMessage: '',
     initVisibility: 'private',
   };
@@ -8770,14 +8935,25 @@ async function loadGit(projectId, { silent = false } = {}) {
     if (token !== gitLoadToken || gitProject() !== pid) return;
     state.git.status = status || null;
     const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
+    const limit = Math.max(20, Number(state.git.graphLimit) || 150);
     const results = await Promise.all([
       repo ? api(gitRoute(pid, '/branches')).catch(() => null) : Promise.resolve(null),
-      repo ? api(gitRoute(pid, '/log?limit=30')).catch(() => null) : Promise.resolve(null),
+      repo ? api(gitRoute(pid, `/graph?limit=${limit}`)).catch(() => null) : Promise.resolve(null),
       api(gitRoute(pid, '/auth')).catch(() => null),
     ]);
     if (token !== gitLoadToken || gitProject() !== pid) return;
-    state.git.branches = results[0] && Array.isArray(results[0].branches) ? results[0].branches : [];
-    state.git.log = results[1] && Array.isArray(results[1].commits) ? results[1].commits : [];
+    const graphResult = results[1] || null;
+    state.git.branches = results[0] && Array.isArray(results[0].branches)
+      ? results[0].branches
+      : graphResult && Array.isArray(graphResult.branches)
+        ? graphResult.branches
+        : [];
+    state.git.graph = graphResult && Array.isArray(graphResult.nodes) ? graphResult.nodes : [];
+    state.git.graphHead = graphResult ? graphResult.head || null : null;
+    state.git.graphCurrent = graphResult ? graphResult.current || null : null;
+    state.git.graphDetached = Boolean(graphResult && graphResult.detached);
+    state.git.graphHasMore = Boolean(graphResult && graphResult.has_more);
+    state.git.log = state.git.graph;
     state.git.auth = results[2] || null;
     state.git.error = '';
   } catch (err) {
@@ -8856,18 +9032,28 @@ function gitPull() {
 }
 
 function gitCheckout(branch) {
+  state.git.branchMenuOpen = false;
   return gitAction('checkout', '/checkout', { method: 'POST', body: { branch } });
+}
+
+async function gitLoadMoreGraph() {
+  const pid = gitProject();
+  if (!pid || state.git.loading) return;
+  state.git.graphLimit = Math.min(1000, (Number(state.git.graphLimit) || 150) + 150);
+  await loadGit(pid, { silent: true });
 }
 
 async function gitCreateBranch() {
   const input = $('#git-new-branch');
-  const name = ((input && input.value) || '').trim();
+  const name = ((input && input.value) || state.git.newBranchName || '').trim();
   if (!name) {
     showToast('Enter a branch name first.', 'error');
     if (input) input.focus();
     return;
   }
+  state.git.newBranchOpen = false;
   await gitAction('branch-create', '/branch-create', { method: 'POST', body: { name, checkout: true } }, () => {
+    state.git.newBranchName = '';
     if (input) input.value = '';
   });
 }
@@ -8879,6 +9065,7 @@ async function gitDeleteBranch(name) {
     return;
   }
   state.git.confirmBranch = '';
+  state.git.branchMenuOpen = false;
   await gitAction('branch-delete', '/branch-delete', { method: 'POST', body: { name, force: false } });
 }
 
@@ -8888,6 +9075,7 @@ async function gitShowDiff(path, staged) {
   try {
     const result = await api(gitRoute(pid, `/diff?path=${encodeURIComponent(path)}${staged ? '&staged=1' : ''}`));
     state.git.diff = { path, staged: Boolean(staged), diff: (result && result.diff) || '' };
+    state.git.changesOpen = true;
   } catch (err) {
     showToast(err.message || 'Could not load the diff.', 'error');
   }
@@ -8897,6 +9085,11 @@ async function gitShowDiff(path, staged) {
 async function gitShowCommit(hash) {
   const pid = gitProject();
   if (!pid || !hash) return;
+  if (state.git.logDetail && state.git.logDetail.hash === hash) {
+    state.git.logDetail = null;
+    renderGitPanel();
+    return;
+  }
   try {
     const result = await api(gitRoute(pid, `/log/${encodeURIComponent(hash)}`));
     state.git.logDetail = { hash, output: (result && result.output) || '' };
@@ -8941,7 +9134,7 @@ function gitHelpNode(auth) {
   return box;
 }
 
-function renderGitPanel() {
+function renderGitPanelLegacy() {
   if (!state.controlOpen) return;
   const pid = state.controlProject;
   const body = $('#git-body');
@@ -9196,6 +9389,642 @@ function renderGitPanel() {
   body.appendChild(historyBox);
 
   if (git.error) body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+}
+
+const GIT_GRAPH_LANE_WIDTH = 18;
+const GIT_GRAPH_ROW_HEIGHT = 40;
+const GIT_GRAPH_COLORS = ['#5ca8ff', '#50fa7b', '#ff79c6', '#f1fa8c', '#ff6e6e', '#9aedfe', '#c792ea', '#ffa657'];
+
+function gitSvg(tag, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const key of Object.keys(attrs || {})) node.setAttribute(key, attrs[key]);
+  return node;
+}
+
+function buildGitGraphRows(nodes) {
+  const lanes = [];
+  const rows = [];
+  let maxLanes = 1;
+  for (const commit of Array.isArray(nodes) ? nodes : []) {
+    if (!commit || !commit.hash) continue;
+    const before = lanes.slice();
+    let lane = before.indexOf(commit.hash);
+    if (lane === -1) {
+      lane = before.indexOf(null);
+      if (lane === -1) {
+        lane = before.length;
+        before.push(null);
+      }
+      while (lanes.length <= lane) lanes.push(null);
+      lanes[lane] = commit.hash;
+    }
+    const after = lanes.slice();
+    const parents = Array.isArray(commit.parents) ? commit.parents.filter(Boolean) : [];
+    if (!parents.length) {
+      after[lane] = null;
+    } else {
+      const primary = parents[0];
+      const otherIndex = before.findIndex((value, index) => index !== lane && value === primary);
+      after[lane] = otherIndex !== -1 ? null : primary;
+      for (const extra of parents.slice(1)) {
+        if (after.includes(extra)) continue;
+        let slot = after.indexOf(null);
+        if (slot === -1) {
+          slot = after.length;
+          after.push(extra);
+        } else {
+          after[slot] = extra;
+        }
+      }
+    }
+    const parentLanes = [];
+    for (const parent of parents) {
+      const index = after.indexOf(parent);
+      if (index !== -1 && !parentLanes.includes(index)) parentLanes.push(index);
+    }
+    lanes.length = 0;
+    for (const value of after) lanes.push(value);
+    maxLanes = Math.max(maxLanes, before.length, after.length);
+    rows.push({ commit, lane, before, after, parentLanes });
+  }
+  return { rows, maxLanes };
+}
+
+function gitGraphSvgForRow(row, maxLanes) {
+  const laneW = GIT_GRAPH_LANE_WIDTH;
+  const rowH = GIT_GRAPH_ROW_HEIGHT;
+  const centerY = rowH / 2;
+  const width = Math.max(1, maxLanes) * laneW;
+  const svg = gitSvg('svg', { width, height: rowH, viewBox: `0 0 ${width} ${rowH}`, 'aria-hidden': 'true' });
+  const xFor = (index) => index * laneW + laneW / 2;
+  const colorFor = (index) => GIT_GRAPH_COLORS[index % GIT_GRAPH_COLORS.length];
+  row.before.forEach((value, index) => {
+    if (value === null || value === undefined || index === row.lane) return;
+    svg.appendChild(
+      gitSvg('line', {
+        x1: xFor(index),
+        y1: 0,
+        x2: xFor(index),
+        y2: rowH,
+        stroke: colorFor(index),
+        'stroke-width': 2,
+        'stroke-opacity': 0.6,
+        'stroke-linecap': 'round',
+      })
+    );
+  });
+  if (row.before[row.lane] !== null && row.before[row.lane] !== undefined) {
+    svg.appendChild(
+      gitSvg('line', {
+        x1: xFor(row.lane),
+        y1: 0,
+        x2: xFor(row.lane),
+        y2: centerY,
+        stroke: colorFor(row.lane),
+        'stroke-width': 2,
+        'stroke-linecap': 'round',
+      })
+    );
+  }
+  row.parentLanes.forEach((parentLane) => {
+    const x1 = xFor(row.lane);
+    const x2 = xFor(parentLane);
+    const color = colorFor(parentLane);
+    if (parentLane === row.lane) {
+      svg.appendChild(
+        gitSvg('line', {
+          x1,
+          y1: centerY,
+          x2,
+          y2: rowH,
+          stroke: color,
+          'stroke-width': 2,
+          'stroke-linecap': 'round',
+        })
+      );
+    } else {
+      svg.appendChild(
+        gitSvg('path', {
+          d: `M ${x1} ${centerY} C ${x1} ${centerY + 10}, ${x2} ${rowH - 10}, ${x2} ${rowH}`,
+          fill: 'none',
+          stroke: color,
+          'stroke-width': 2,
+          'stroke-linecap': 'round',
+        })
+      );
+    }
+  });
+  svg.appendChild(
+    gitSvg('circle', {
+      cx: xFor(row.lane),
+      cy: centerY,
+      r: row.commit.head ? 5.4 : 4.2,
+      fill: colorFor(row.lane),
+      stroke: row.commit.head ? '#ffffff' : '#0b0d10',
+      'stroke-width': row.commit.head ? 2 : 1.5,
+    })
+  );
+  return svg;
+}
+
+function attachGitGraphDrag(viewport) {
+  let drag = null;
+  viewport.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || event.target.closest('button, input, textarea, pre, a, summary')) return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop, moved: false };
+    viewport.dataset.dragged = '0';
+    viewport.classList.add('is-dragging');
+    try {
+      viewport.setPointerCapture(event.pointerId);
+    } catch (err) {}
+  });
+  viewport.addEventListener('pointermove', (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+    if (drag.moved) {
+      event.preventDefault();
+      viewport.scrollLeft = drag.left - dx;
+      viewport.scrollTop = drag.top - dy;
+      viewport.dataset.dragged = '1';
+    }
+  });
+  const stop = (event) => {
+    if (!drag || (event && event.pointerId !== drag.id)) return;
+    const moved = drag.moved;
+    drag = null;
+    viewport.classList.remove('is-dragging');
+    try {
+      viewport.releasePointerCapture(event.pointerId);
+    } catch (err) {}
+    if (moved) window.setTimeout(() => { viewport.dataset.dragged = '0'; }, 0);
+  };
+  viewport.addEventListener('pointerup', stop);
+  viewport.addEventListener('pointercancel', stop);
+  viewport.addEventListener('click', (event) => {
+    if (viewport.dataset.dragged === '1') {
+      event.preventDefault();
+      event.stopPropagation();
+      viewport.dataset.dragged = '0';
+    }
+  }, true);
+}
+
+function renderGitPanel() {
+  if (!state.controlOpen) return;
+  const pid = state.controlProject;
+  const body = $('#git-body');
+  const chip = $('#git-branch-chip');
+  const meta = $('#git-meta');
+  if (!body) return;
+  const git = state.git;
+  const previousViewport = $('#git-graph-viewport');
+  if (previousViewport) {
+    git.graphScrollTop = previousViewport.scrollTop;
+    git.graphScrollLeft = previousViewport.scrollLeft;
+  }
+  if (git.project !== pid) {
+    if (chip) chip.hidden = true;
+    body.classList.remove('git-graph-layout');
+    clear(body);
+    return;
+  }
+  const status = git.status;
+  const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
+  if (meta) meta.textContent = status && status.root ? `Repository at ${status.root}` : 'Commit graph, changes and commits for this project.';
+  const files = status && Array.isArray(status.files) ? status.files : [];
+  if (chip) {
+    if (repo && status) {
+      const bits = [status.detached ? `detached ${status.branch || ''}`.trim() : status.branch || 'no branch'];
+      if (status.upstream) bits.push(`→ ${status.upstream}`);
+      if (Number(status.ahead)) bits.push(`↑${status.ahead}`);
+      if (Number(status.behind)) bits.push(`↓${status.behind}`);
+      bits.push(`${files.length} change${files.length === 1 ? '' : 's'}`);
+      chip.textContent = bits.join(' ');
+      chip.hidden = false;
+    } else chip.hidden = true;
+  }
+  body.classList.toggle('git-graph-layout', Boolean(repo));
+  clear(body);
+  if (git.loading && !status) {
+    body.appendChild(el('div', { class: 'rail-empty git-loading' }, 'Loading git status…'));
+    return;
+  }
+  if (git.error && !status) {
+    body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+    body.appendChild(el('button', { type: 'button', class: 'btn btn-secondary btn-small', onclick: () => loadGit(pid) }, 'Retry'));
+    return;
+  }
+  if (!repo) {
+    body.appendChild(
+      el(
+        'div',
+        { class: 'git-setup' },
+        el('p', { class: 'git-setup-copy' }, 'This folder is not a git repository yet. Set it up as a private or public repository. A remote on GitHub needs the GitHub CLI (gh) signed in.'),
+        el(
+          'div',
+          { class: 'git-setup-actions' },
+          el(
+            'button',
+            { type: 'button', class: 'btn btn-primary btn-small', disabled: git.busy ? true : null, onclick: () => gitInit('private') },
+            icon('shield', 'icon icon-sm'),
+            el('span', {}, 'Set up private repo')
+          ),
+          el(
+            'button',
+            { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, onclick: () => gitInit('public') },
+            icon('external', 'icon icon-sm'),
+            el('span', {}, 'Set up public repo')
+          )
+        ),
+        gitHelpNode(git.auth) || el('p', { class: 'hint' }, 'Git auth looks ready.')
+      )
+    );
+    if (git.output) body.appendChild(el('pre', { class: 'git-output' }, git.output));
+    if (git.error) body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+    return;
+  }
+
+  const staged = files.filter((file) => file && file.staged);
+  const unstaged = files.filter((file) => file && (file.unstaged || file.untracked));
+  const graphData = buildGitGraphRows(git.graph);
+  const shell = el('div', { class: 'git-graph-shell' });
+  const head = el('div', { class: 'git-graph-head' });
+  const headLeft = el('div', { class: 'git-graph-head-left' });
+  const currentName = status.detached ? `detached ${String(status.branch || '').slice(0, 7)}`.trim() : status.branch || 'no branch';
+  headLeft.appendChild(
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'git-branch-btn',
+        id: 'git-branch-btn',
+        title: 'Branches',
+        'aria-expanded': git.branchMenuOpen ? 'true' : 'false',
+        onclick: () => {
+          state.git.branchMenuOpen = !state.git.branchMenuOpen;
+          state.git.newBranchOpen = false;
+          renderGitPanel();
+        },
+      },
+      `${currentName} ▾`
+    )
+  );
+  headLeft.appendChild(
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-ghost btn-small',
+        title: 'Create a branch from HEAD',
+        onclick: () => {
+          state.git.newBranchOpen = !state.git.newBranchOpen;
+          state.git.branchMenuOpen = false;
+          renderGitPanel();
+        },
+      },
+      '+ Branch'
+    )
+  );
+  headLeft.appendChild(el('span', { class: 'git-graph-count' }, `${git.graph.length} commit${git.graph.length === 1 ? '' : 's'}${git.graphHasMore ? '+' : ''}`));
+  head.appendChild(headLeft);
+
+  const headActions = el('div', { class: 'git-graph-head-actions' });
+  const ahead = Number(status.ahead) || 0;
+  const behind = Number(status.behind) || 0;
+  if (status.upstream) {
+    headActions.appendChild(
+      el('span', { class: 'git-sync-state', title: `Upstream ${status.upstream}` }, `${status.upstream}${ahead ? ` ↑${ahead}` : ''}${behind ? ` ↓${behind}` : ''}`)
+    );
+  }
+  if (ahead > 0) {
+    headActions.appendChild(
+      el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, title: 'Push commits to the remote', onclick: () => gitPush() }, `Push ↑${ahead}`)
+    );
+  }
+  if (behind > 0) {
+    headActions.appendChild(
+      el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, title: 'Pull from the remote', onclick: () => gitPull() }, `Pull ↓${behind}`)
+    );
+  }
+  if (git.busy) headActions.appendChild(el('span', { class: 'git-busy' }, `${git.busy}…`));
+  head.appendChild(headActions);
+
+  if (git.branchMenuOpen) {
+    const pop = el('div', { class: 'git-menu-pop git-branch-pop' });
+    pop.appendChild(el('div', { class: 'git-menu-title' }, 'Switch branch'));
+    const branches = Array.isArray(git.branches) ? git.branches : [];
+    if (!branches.length) pop.appendChild(el('p', { class: 'hint' }, 'No branches found.'));
+    for (const branch of branches) {
+      if (!branch || !branch.name) continue;
+      const current = Boolean(branch.current) || branch.name === status.branch;
+      const row = el('div', { class: 'git-branch-menu-row' });
+      row.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `git-branch-pick${current ? ' is-current' : ''}`,
+            disabled: current || git.busy ? true : null,
+            title: current ? 'Current branch' : `Switch to ${branch.name}`,
+            onclick: () => gitCheckout(branch.name),
+          },
+          branch.name,
+          current ? el('span', { class: 'git-current-pill' }, 'current') : null
+        )
+      );
+      if (!current) {
+        row.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-ghost btn-small git-danger',
+              disabled: git.busy ? true : null,
+              title: `Delete branch ${branch.name}`,
+              onclick: () => gitDeleteBranch(branch.name),
+            },
+            git.confirmBranch === branch.name ? 'Confirm' : 'Delete'
+          )
+        );
+      }
+      pop.appendChild(row);
+    }
+    head.appendChild(pop);
+  }
+  if (git.newBranchOpen) {
+    const pop = el('div', { class: 'git-menu-pop git-new-branch-pop' });
+    pop.appendChild(el('div', { class: 'git-menu-title' }, 'New branch from HEAD'));
+    const input = el('input', {
+      type: 'text',
+      class: 'git-new-branch',
+      id: 'git-new-branch',
+      maxlength: '100',
+      placeholder: 'new-branch-name',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': 'New branch name',
+    });
+    input.value = git.newBranchName || '';
+    input.addEventListener('input', () => {
+      state.git.newBranchName = input.value;
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        gitCreateBranch();
+      } else if (event.key === 'Escape') {
+        state.git.newBranchOpen = false;
+        renderGitPanel();
+      }
+    });
+    pop.appendChild(input);
+    pop.appendChild(el('button', { type: 'button', class: 'btn btn-primary btn-small', disabled: git.busy ? true : null, onclick: () => gitCreateBranch() }, 'Create branch'));
+    head.appendChild(pop);
+  }
+  shell.appendChild(head);
+
+  const viewport = el('div', { class: 'git-graph-viewport', id: 'git-graph-viewport', tabindex: '0', 'aria-label': 'Git commit graph' });
+  const authHelp = gitHelpNode(git.auth);
+  if (authHelp) viewport.appendChild(authHelp);
+  const rowsWrap = el('div', { class: 'git-graph-rows' });
+  if (!graphData.rows.length) rowsWrap.appendChild(el('div', { class: 'rail-empty git-graph-empty' }, 'No commits yet.'));
+  for (const row of graphData.rows) {
+    const commit = row.commit;
+    const hash = commit.hash || commit.short || '';
+    const active = git.logDetail && git.logDetail.hash === hash;
+    const rowEl = el('div', {
+      class: `git-graph-row${active ? ' is-active' : ''}${commit.head ? ' is-head' : ''}`,
+      role: 'button',
+      tabindex: '0',
+      title: `Show commit ${commit.short || hash}`,
+      onclick: () => gitShowCommit(hash),
+    });
+    rowEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        gitShowCommit(hash);
+      }
+    });
+    const lanesEl = el('div', { class: 'git-graph-lanes' });
+    lanesEl.appendChild(gitGraphSvgForRow(row, graphData.maxLanes));
+    rowEl.appendChild(lanesEl);
+    const info = el('div', { class: 'git-graph-info' });
+    const topLine = el('div', { class: 'git-graph-top' });
+    topLine.appendChild(el('span', { class: 'git-graph-hash' }, commit.short || String(hash).slice(0, 7)));
+    topLine.appendChild(el('span', { class: 'git-graph-subject' }, commit.subject || '(no subject)'));
+    const refs = Array.isArray(commit.refs) ? commit.refs : [];
+    for (const ref of refs) {
+      if (!ref || !ref.name) continue;
+      const local = ref.kind === 'local';
+      const current = local && ref.current;
+      if (local && !current) {
+        topLine.appendChild(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'git-ref-pill is-local',
+              disabled: git.busy ? true : null,
+              title: `Switch to ${ref.name}`,
+              onclick: (event) => {
+                event.stopPropagation();
+                gitCheckout(ref.name);
+              },
+            },
+            ref.name
+          )
+        );
+      } else {
+        topLine.appendChild(
+          el('span', { class: `git-ref-pill ${local ? 'is-current' : 'is-remote'}`, title: local ? 'Current branch' : `Remote ${ref.name}` }, ref.name)
+        );
+      }
+    }
+    if (commit.head) topLine.appendChild(el('span', { class: 'git-head-pill' }, 'HEAD'));
+    info.appendChild(topLine);
+    info.appendChild(
+      el('div', { class: 'git-graph-meta' }, [commit.author ? `@${commit.author}` : '', commit.at ? relativeTime(commit.at) : ''].filter(Boolean).join(' · '))
+    );
+    rowEl.appendChild(info);
+    rowsWrap.appendChild(rowEl);
+  }
+  if (git.graphHasMore) {
+    rowsWrap.appendChild(
+      el(
+        'div',
+        { class: 'git-graph-footer' },
+        el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.loading ? true : null, onclick: () => gitLoadMoreGraph() }, git.loading ? 'Loading…' : 'Load more commits'),
+        el('span', {}, `Showing ${git.graph.length} commits`)
+      )
+    );
+  }
+  viewport.appendChild(rowsWrap);
+  attachGitGraphDrag(viewport);
+  shell.appendChild(viewport);
+
+  if (git.logDetail) {
+    const detailNode = (git.graph || []).find((item) => item && item.hash === git.logDetail.hash);
+    const detailBox = el('div', { class: 'git-commit-detail' });
+    const detailHead = el('div', { class: 'git-commit-detail-head' });
+    detailHead.appendChild(
+      el(
+        'div',
+        { class: 'git-commit-detail-title' },
+        el('span', { class: 'git-commit-detail-hash' }, detailNode ? detailNode.short : String(git.logDetail.hash).slice(0, 7)),
+        el('span', { class: 'git-commit-detail-subject' }, detailNode ? detailNode.subject || '' : '')
+      )
+    );
+    detailHead.appendChild(el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => { state.git.logDetail = null; renderGitPanel(); } }, 'Close'));
+    detailBox.appendChild(detailHead);
+    if (detailNode) {
+      detailBox.appendChild(
+        el('div', { class: 'git-commit-detail-meta' }, [detailNode.author ? `@${detailNode.author}` : '', detailNode.at ? relativeTime(detailNode.at) : ''].filter(Boolean).join(' · '))
+      );
+    }
+    const detailPre = el('pre', { class: 'git-output git-log-detail' });
+    detailPre.textContent = git.logDetail.output || '(no details)';
+    detailBox.appendChild(detailPre);
+    shell.appendChild(detailBox);
+  }
+
+  const fileRow = (file, mode) => {
+    const path = file.path || '';
+    const row = el('div', { class: 'git-file-row' });
+    row.appendChild(
+      el(
+        'button',
+        { type: 'button', class: 'git-file-open', title: `Show diff for ${path}`, onclick: () => gitShowDiff(path, mode === 'staged') },
+        el('span', { class: 'git-file-status' }, gitFileLetter(file)),
+        el('span', { class: 'git-file-path' }, path)
+      )
+    );
+    const actions = el('div', { class: 'git-file-actions' });
+    if (mode === 'staged') {
+      actions.appendChild(el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitUnstage([path]) }, 'Unstage'));
+    } else {
+      actions.appendChild(el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitStage([path]) }, 'Stage'));
+      actions.appendChild(
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small git-danger', disabled: git.busy ? true : null, title: `Discard changes in ${path}`, onclick: () => gitDiscard(path) }, git.confirmDiscard === path ? 'Confirm discard' : 'Discard')
+      );
+    }
+    row.appendChild(actions);
+    return row;
+  };
+
+  const changesDock = el('section', { class: `git-changes-dock${git.changesOpen ? ' is-open' : ''}` });
+  const changesHead = el('div', { class: 'git-changes-dock-head' });
+  changesHead.appendChild(
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'git-changes-toggle',
+        'aria-expanded': git.changesOpen ? 'true' : 'false',
+        onclick: () => {
+          state.git.changesOpen = !state.git.changesOpen;
+          renderGitPanel();
+        },
+      },
+      el('span', { class: 'git-changes-chevron' }, git.changesOpen ? '▾' : '▸'),
+      el('span', { class: 'git-section-title' }, `Changes (${files.length})`),
+      staged.length ? el('span', { class: 'git-changes-count' }, `${staged.length} staged`) : null,
+      !staged.length && unstaged.length ? el('span', { class: 'git-changes-count' }, `${unstaged.length} unstaged`) : null
+    )
+  );
+  changesDock.appendChild(changesHead);
+  if (git.changesOpen) {
+    const changesBody = el('div', { class: 'git-changes-body' });
+    if (staged.length) {
+      changesBody.appendChild(
+        el(
+          'div',
+          { class: 'git-changes-head' },
+          el('span', {}, `Staged (${staged.length})`),
+          el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitUnstage(staged.map((file) => file.path)) }, 'Unstage all')
+        )
+      );
+      staged.forEach((file) => changesBody.appendChild(fileRow(file, 'staged')));
+    }
+    if (unstaged.length) {
+      changesBody.appendChild(
+        el(
+          'div',
+          { class: 'git-changes-head' },
+          el('span', {}, `Changes (${unstaged.length})`),
+          el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitStage(unstaged.map((file) => file.path)) }, 'Stage all')
+        )
+      );
+      unstaged.forEach((file) => changesBody.appendChild(fileRow(file, 'change')));
+    }
+    if (!files.length) changesBody.appendChild(el('p', { class: 'hint git-clean' }, 'Working tree clean.'));
+    if (git.diff) {
+      const diffBox = el('div', { class: 'git-diff' });
+      diffBox.appendChild(
+        el(
+          'div',
+          { class: 'git-diff-head' },
+          el('h4', { class: 'git-section-title' }, `Diff · ${git.diff.path}${git.diff.staged ? ' (staged)' : ''}`),
+          el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => { state.git.diff = null; renderGitPanel(); } }, 'Close')
+        )
+      );
+      const pre = el('pre', { class: 'git-diff-pre' });
+      pre.textContent = git.diff.diff || '(no diff)';
+      diffBox.appendChild(pre);
+      changesBody.appendChild(diffBox);
+    }
+    changesDock.appendChild(changesBody);
+  }
+
+  const commitBar = el('section', { class: 'git-commit-bar' });
+  const messageBox = el('textarea', { id: 'git-commit-message', class: 'git-commit-message', rows: '2', maxlength: '2000', placeholder: 'Commit message' });
+  messageBox.value = git.commitMessage || '';
+  messageBox.addEventListener('input', () => {
+    state.git.commitMessage = messageBox.value;
+  });
+  messageBox.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && staged.length && !git.busy) {
+      event.preventDefault();
+      gitCommit(false);
+    }
+  });
+  commitBar.appendChild(messageBox);
+  commitBar.appendChild(
+    el(
+      'div',
+      { class: 'git-commit-actions' },
+      el('span', { class: 'git-commit-hint' }, staged.length ? `${staged.length} staged` : 'Stage files to commit'),
+      el(
+        'div',
+        { class: 'git-commit-buttons' },
+        el('button', { type: 'button', class: 'btn btn-primary btn-small', disabled: git.busy || !staged.length ? true : null, title: staged.length ? 'Commit staged changes' : 'Stage a file first', onclick: () => gitCommit(false) }, 'Commit'),
+        el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy || !staged.length ? true : null, title: staged.length ? 'Commit staged changes and push' : 'Stage a file first', onclick: () => gitCommit(true) }, 'Commit + Push')
+      )
+    )
+  );
+  if (git.output) {
+    const outBox = el('div', { class: 'git-output-drawer' });
+    outBox.appendChild(
+      el(
+        'div',
+        { class: 'git-diff-head' },
+        el('span', { class: 'git-section-title' }, 'Output'),
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => { state.git.output = ''; renderGitPanel(); } }, 'Clear')
+      )
+    );
+    const pre = el('pre', { class: 'git-output' });
+    pre.textContent = git.output;
+    outBox.appendChild(pre);
+    commitBar.appendChild(outBox);
+  }
+  if (git.error) commitBar.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+
+  body.appendChild(shell);
+  body.appendChild(changesDock);
+  body.appendChild(commitBar);
+  if (git.graphScrollTop) viewport.scrollTop = git.graphScrollTop;
+  if (git.graphScrollLeft) viewport.scrollLeft = git.graphScrollLeft;
 }
 
 // --------------------------------------------------------------------------- swarm: external agents + owned room access
@@ -10208,13 +11037,7 @@ function renderMasterHighlight() {
   const names = projectVoiceNames(master && master.project, master && master.handle);
   const tokens = mentionTokens(text, mentionNameLookup(names));
   clear(overlay);
-  let cursor = 0;
-  for (const token of tokens) {
-    if (token.start > cursor) overlay.appendChild(document.createTextNode(text.slice(cursor, token.start)));
-    overlay.appendChild(el('mark', { class: 'mention-mark' }, text.slice(token.start, token.end)));
-    cursor = token.end;
-  }
-  if (cursor < text.length) overlay.appendChild(document.createTextNode(text.slice(cursor)));
+  appendHighlightContent(overlay, text, tokens, tentativeStartForInput(input));
   if (dots) overlay.appendChild(dots);
   overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
   overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
@@ -12765,6 +13588,33 @@ function bindEvents() {
     });
   }
   $('#shutdown-btn').addEventListener('click', shutdownBoard);
+  const lanToggle = $('#lan-toggle');
+  if (lanToggle) {
+    lanToggle.addEventListener('click', async () => {
+      if (!LAN_LOCAL_STATE.data) await loadLanConfig();
+      if (!LAN_LOCAL_STATE.data || LAN_LOCAL_STATE.busy) return;
+      const next = !LAN_LOCAL_STATE.data.enabled;
+      await updateLanConfig({ enabled: next }, next ? 'LAN access enabled' : 'LAN access disabled');
+    });
+  }
+  const lanReset = $('#lan-reset-btn');
+  if (lanReset) {
+    lanReset.addEventListener('click', () => {
+      updateLanConfig({ rotate: true }, 'New LAN link created; the old link no longer works');
+    });
+  }
+  const lanCopy = $('#lan-copy-btn');
+  if (lanCopy) {
+    lanCopy.addEventListener('click', () => {
+      const input = $('#lan-link');
+      const url = (input && input.value) || '';
+      if (url) copyText(url, 'LAN link copied');
+    });
+  }
+  const lanLinkInput = $('#lan-link');
+  if (lanLinkInput) {
+    lanLinkInput.addEventListener('focus', () => lanLinkInput.select());
+  }
   settingsDialog.addEventListener('click', (event) => {
     if (event.target === settingsDialog) closeSettingsDialog();
   });

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import json
 import os
 import shutil
@@ -37,6 +38,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import server as board  # noqa: E402
+import lan_access  # noqa: E402
 import master_service as ms  # noqa: E402
 import webui  # noqa: E402
 from backends import FakeBackend, ModelInfo, RunResult, StreamMessage  # noqa: E402
@@ -660,6 +662,12 @@ class ProjectToolsTest(MasterServiceTestCase):
             branch = data["status"]["branch"]
             self.assertIn(branch, ("main", "master"))
 
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/graph")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["repo"])
+            self.assertIsInstance(data["nodes"], list)
+            self.assertFalse(data["has_more"])
+
             (repo / "a.txt").write_text("hello git\n", encoding="utf-8")
             status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/status")
             self.assertEqual(status, 200, data)
@@ -693,6 +701,21 @@ class ProjectToolsTest(MasterServiceTestCase):
             status, data = self.http_request(base, "GET", f"/api/projects/gitproj/git/log/{sha}")
             self.assertEqual(status, 200, data)
             self.assertIn("add a", data["output"])
+
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/graph?limit=50")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["repo"])
+            self.assertFalse(data["has_more"])
+            nodes_by_hash = {item["hash"]: item for item in data["nodes"]}
+            self.assertIn(sha, nodes_by_hash)
+            node = nodes_by_hash[sha]
+            self.assertEqual(node["subject"], "add a")
+            self.assertTrue(node["parents"])
+            self.assertTrue(node["head"])
+            self.assertTrue(
+                any(ref["name"] == branch and ref["kind"] == "local" and ref["current"] for ref in node["refs"])
+            )
+            self.assertEqual(data["current"], branch)
 
             status, data = self.http_request(
                 base, "POST", "/api/projects/gitproj/git/branch-create", {"name": "feature", "checkout": True}
@@ -2040,7 +2063,15 @@ class WebApiTest(MasterServiceTestCase):
                 status, data = self.http_request(base, "GET", "/api/health")
                 self.assertEqual(status, 200, data)
                 self.assertTrue(data["restart_needed"], data)
-                stale_files = ["git_service.py", "server.py", "voice_service.py", "voice_setup.py", "webui.py"]
+                stale_files = [
+                    "git_service.py",
+                    "lan_access.py",
+                    "server.py",
+                    "terminal_service.py",
+                    "voice_service.py",
+                    "voice_setup.py",
+                    "webui.py",
+                ]
                 self.assertEqual(sorted(data["stale_files"]), stale_files)
                 status, data = self.http_request(base, "GET", "/api/state")
                 self.assertEqual(status, 200, data)
@@ -4006,6 +4037,193 @@ class VoiceEnginesTest(MasterServiceTestCase):
             self.assertEqual(ctx.exception.code, 503)
             payload = json.loads(ctx.exception.read().decode("utf-8"))
             self.assertIn("voice_setup.py setup", payload["error"])
+
+
+class LanAccessTest(MasterServiceTestCase):
+    def raw_request(self, base, method, path, headers=None, body=None):
+        parsed = urlparse(base)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+        try:
+            payload = None if body is None else json.dumps(body)
+            request_headers = dict(headers or {})
+            if payload is not None:
+                request_headers.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=payload, headers=request_headers)
+            res = conn.getresponse()
+            raw = res.read().decode("utf-8")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = raw
+            return res.status, res.getheaders(), data
+        finally:
+            conn.close()
+
+    def test_lan_config_is_stable_and_private(self):
+        path = self.home / "lan.json"
+        default = lan_access.read_config(board.HOME)
+        self.assertFalse(default["enabled"])
+        self.assertEqual(default["key"], "")
+        self.assertFalse(path.exists())
+
+        enabled = lan_access.update_config(board.HOME, enabled=True)
+        self.assertTrue(enabled["enabled"])
+        self.assertGreaterEqual(len(enabled["key"]), 24)
+        self.assertTrue(path.exists())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+        # Stable across reads (restarts) until reset.
+        self.assertEqual(lan_access.read_config(board.HOME)["key"], enabled["key"])
+        # Disabling keeps the key stored but turns access off.
+        disabled = lan_access.update_config(board.HOME, enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["key"], enabled["key"])
+        self.assertFalse(lan_access.read_config(board.HOME)["enabled"])
+        # Re-enabling reuses the same key.
+        reenabled = lan_access.update_config(board.HOME, enabled=True)
+        self.assertEqual(reenabled["key"], enabled["key"])
+        # Reset rotates the key and keeps LAN access on.
+        rotated = lan_access.update_config(board.HOME, rotate=True)
+        self.assertTrue(rotated["enabled"])
+        self.assertNotEqual(rotated["key"], enabled["key"])
+        self.assertEqual(lan_access.read_config(board.HOME)["key"], rotated["key"])
+        # Link format matches the X-Files style ?key= token.
+        self.assertEqual(
+            lan_access.access_url("192.168.1.200", 8787, "abc_DEF-123"),
+            "http://192.168.1.200:8787/?key=abc_DEF-123",
+        )
+
+    def test_lan_routes_local_and_patch(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/lan")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["enabled"])
+            self.assertEqual(data["url"], "")
+            self.assertTrue(data["loopback_only"])
+            self.assertFalse(data["listening"])
+
+            status, data = self.http_request(base, "PATCH", "/api/lan", {"enabled": True})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["enabled"])
+            key = data["key"]
+            self.assertTrue(key)
+            self.assertTrue(data["url"].endswith("?key=" + key))
+
+            status, data = self.http_request(base, "GET", "/api/lan")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["key"], key)
+            self.assertEqual(data["url"].split("?key=")[1], key)
+
+            status, data = self.http_request(base, "PATCH", "/api/lan", {"rotate": True})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["enabled"])
+            new_key = data["key"]
+            self.assertNotEqual(new_key, key)
+
+            status, data = self.http_request(base, "PATCH", "/api/lan", {"enabled": False})
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["enabled"])
+            self.assertEqual(data["url"], "")
+            self.assertEqual(lan_access.read_config(board.HOME)["key"], new_key)
+
+            status, data = self.http_request(base, "PATCH", "/api/lan", {})
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(base, "PATCH", "/api/lan", {"enabled": "yes"})
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(base, "DELETE", "/api/lan")
+            self.assertEqual(status, 405, data)
+
+    def test_lan_gate_requires_key_and_sets_cookie(self):
+        with mock.patch.object(webui.BoardHandler, "_client_is_local", return_value=False):
+            with self.running_server(with_master=False) as (base, httpd):
+                # Off by default: LAN clients are refused (API and page).
+                status, headers, data = self.raw_request(base, "GET", "/api/health")
+                self.assertEqual(status, 403, data)
+                self.assertIn("LAN access is off", data["error"])
+                status, headers, data = self.raw_request(base, "GET", "/")
+                self.assertEqual(status, 403, data)
+
+                config = lan_access.update_config(board.HOME, enabled=True)
+                key = config["key"]
+
+                status, headers, data = self.raw_request(base, "GET", "/api/health")
+                self.assertEqual(status, 403, data)
+                self.assertIn("Access key required", data["error"])
+                status, headers, data = self.raw_request(base, "GET", "/api/health?key=wrong")
+                self.assertEqual(status, 403, data)
+                status, headers, data = self.raw_request(base, "GET", "/api/health", {"Cookie": "agent_board_lan_key=wrong"})
+                self.assertEqual(status, 403, data)
+                status, headers, data = self.raw_request(base, "POST", "/api/shutdown", body={})
+                self.assertEqual(status, 403, data)
+                self.assertFalse(httpd.stopped_by_request)
+
+                # Opening the ?key= link works and sets an HTTP-only cookie.
+                status, headers, data = self.raw_request(base, "GET", f"/?key={key}")
+                self.assertEqual(status, 200, data)
+                self.assertIn("<html", data)
+                cookies = [value for name, value in headers if name.lower() == "set-cookie"]
+                self.assertTrue(cookies, headers)
+                self.assertIn(f"agent_board_lan_key={key}", cookies[0])
+                self.assertIn("HttpOnly", cookies[0])
+                self.assertIn("SameSite=Lax", cookies[0])
+
+                # The cookie is enough for later API and asset requests.
+                status, headers, data = self.raw_request(
+                    base, "GET", "/api/health", {"Cookie": f"agent_board_lan_key={key}"}
+                )
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["ok"])
+                status, headers, data = self.raw_request(base, "GET", "/static/app.js", {"Cookie": f"agent_board_lan_key={key}"})
+                self.assertEqual(status, 200)
+                self.assertIn("function api", data)
+                status, headers, data = self.raw_request(base, "GET", f"/api/health?key={key}")
+                self.assertEqual(status, 200, data)
+                cookies = [value for name, value in headers if name.lower() == "set-cookie"]
+                self.assertTrue(cookies)
+
+                # Resetting the key invalidates the old link and cookie.
+                rotated = lan_access.update_config(board.HOME, rotate=True)
+                new_key = rotated["key"]
+                self.assertNotEqual(new_key, key)
+                status, headers, data = self.raw_request(base, "GET", "/api/health", {"Cookie": f"agent_board_lan_key={key}"})
+                self.assertEqual(status, 403, data)
+                status, headers, data = self.raw_request(base, "GET", f"/api/health?key={key}")
+                self.assertEqual(status, 403, data)
+                status, headers, data = self.raw_request(base, "GET", f"/api/health?key={new_key}")
+                self.assertEqual(status, 200, data)
+
+                # Disabling LAN access blocks even the current key.
+                lan_access.update_config(board.HOME, enabled=False)
+                status, headers, data = self.raw_request(base, "GET", f"/api/health?key={new_key}")
+                self.assertEqual(status, 403, data)
+
+    def test_lan_host_header_and_loopback_bypass(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            # Loopback without a key still works on every endpoint.
+            status, data = self.http_request(base, "GET", "/api/lan")
+            self.assertEqual(status, 200, data)
+            config = lan_access.update_config(board.HOME, enabled=True)
+            key = config["key"]
+            status, data = self.http_request(base, "GET", "/api/health")
+            self.assertEqual(status, 200, data)
+
+            with mock.patch.object(webui.BoardHandler, "_client_is_local", return_value=False), mock.patch.object(
+                lan_access, "local_ip_addresses", return_value={"192.168.1.200"}
+            ):
+                status, headers, data = self.raw_request(
+                    base, "GET", f"/?key={key}", {"Host": "192.168.1.200:8787"}
+                )
+                self.assertEqual(status, 200, data)
+                status, headers, data = self.raw_request(
+                    base, "GET", "/api/health", {"Host": "evil.example:8787"}
+                )
+                self.assertEqual(status, 403, data)
+                self.assertIn("is not this board", data["error"])
+                status, headers, data = self.raw_request(
+                    base, "GET", "/api/health", {"Host": "10.0.0.9:8787"}
+                )
+                self.assertEqual(status, 403, data)
+                self.assertIn("is not this board", data["error"])
 
 
 if __name__ == "__main__":

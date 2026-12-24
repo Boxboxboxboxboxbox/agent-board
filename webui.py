@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""webui.py - localhost command and control board for agent-board.
+"""webui.py - command and control board for agent-board.
 
 Serves a small single-page dashboard and a JSON API over the same SQLite
 board used by the MCP server and CLI. Standard library only.
 
-    python webui.py                 # foreground web server on 127.0.0.1:8787
+    python webui.py                 # foreground web server on 0.0.0.0:8787
     python webui.py --port 9000
     AGENT_BOARD_PORT=9000 python server.py    # MCP server + background web UI
 
 The UI is enabled by default when server.py runs. Set AGENT_BOARD_WEB=0 (or
 pass --no-web to server.py) to turn it off. Bind address and port come from
-AGENT_BOARD_HOST (default 127.0.0.1) and AGENT_BOARD_PORT (default 8787).
+AGENT_BOARD_HOST (default 0.0.0.0) and AGENT_BOARD_PORT (default 8787).
+
+Loopback clients (localhost) need no key. LAN clients must open the link from
+Settings > LAN access, which ends in ?key=...; the key is stored in
+~/.agent-board/lan.json and stays the same until reset in Settings. There are
+no tunnels. Set AGENT_BOARD_HOST=127.0.0.1 to keep the board loopback-only.
 """
 
 from __future__ import annotations
 
 import argparse
 import errno
+import hmac
 import ipaddress
 import json
 import mimetypes
@@ -32,13 +38,16 @@ import urllib.error
 import urllib.request
 import uuid
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import lan_access
+
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "webui"
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024
@@ -47,7 +56,17 @@ UPLOAD_DIRNAME = "uploads"
 VOICE_DIRNAME = ".venv-voice"
 VOICE_DEFAULT_PORT = 8791
 HUMAN_AUTHOR = "human"
-STALE_SOURCES = ("server.py", "webui.py", "git_service.py", "terminal_service.py", "voice_service.py", "voice_setup.py")
+LAN_COOKIE = "agent_board_lan_key"
+LAN_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
+STALE_SOURCES = (
+    "server.py",
+    "webui.py",
+    "lan_access.py",
+    "git_service.py",
+    "terminal_service.py",
+    "voice_service.py",
+    "voice_setup.py",
+)
 SERVER_STARTED_AT = time.time()
 
 
@@ -517,6 +536,14 @@ class BoardHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
+        if getattr(self, "_lan_set_cookie", False):
+            self._lan_set_cookie = False
+            lan_key = lan_access.read_config(self.board.HOME).get("key") or ""
+            if lan_key:
+                self.send_header(
+                    "Set-Cookie",
+                    f"{LAN_COOKIE}={lan_key}; Path=/; HttpOnly; SameSite=Lax; Max-Age={LAN_COOKIE_MAX_AGE}",
+                )
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -557,6 +584,55 @@ class BoardHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "JSON body must be an object")
         return data
 
+    def _client_is_local(self) -> bool:
+        """True only for loopback clients (same machine). LAN clients need the key."""
+        try:
+            raw = str(self.client_address[0] or "").split("%", 1)[0]
+            address = ipaddress.ip_address(raw)
+        except (ValueError, IndexError, TypeError):
+            return False
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        return address.is_loopback
+
+    def _cookie_value(self, name: str) -> str:
+        raw = self.headers.get("Cookie") or ""
+        if not raw:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except CookieError:
+            return ""
+        morsel = jar.get(name)
+        return morsel.value if morsel is not None else ""
+
+    def _lan_gate(self, parsed) -> None:
+        """Let loopback in freely; LAN clients need the saved key or its cookie."""
+        self._lan_set_cookie = False
+        if self._client_is_local():
+            return
+        config = lan_access.read_config(self.board.HOME)
+        expected = str(config.get("key") or "")
+        if not config.get("enabled") or not expected:
+            raise ApiError(
+                HTTPStatus.FORBIDDEN,
+                "LAN access is off on this board; enable it in Settings > LAN access on the board computer",
+            )
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        offered_query = (query.get("key") or [""])[0]
+        offered_cookie = self._cookie_value(LAN_COOKIE)
+        expected_bytes = expected.encode("utf-8")
+        if offered_query and hmac.compare_digest(offered_query.encode("utf-8"), expected_bytes):
+            self._lan_set_cookie = True
+            return
+        if offered_cookie and hmac.compare_digest(offered_cookie.encode("utf-8"), expected_bytes):
+            return
+        raise ApiError(
+            HTTPStatus.FORBIDDEN,
+            "Access key required; open this board with the LAN link (ends in ?key=...) from Settings > LAN access on the board computer",
+        )
+
     def _check_host(self):
         raw = self.headers.get("Host")
         if not raw or not raw.strip():
@@ -571,7 +647,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             hostname = host.rsplit(":", 1)[0] if ":" in host else host
         hostname = hostname.rstrip(".")
         bound = str(self.server.server_address[0] or "").strip("[]").lower()
-        allowed = {"localhost", "127.0.0.1", "::1"}
+        allowed = lan_access.local_host_names()
         if bound and bound not in ("0.0.0.0", "::"):
             allowed.add(bound)
         configured = (os.environ.get("AGENT_BOARD_HOST") or "").strip().strip("[]").lower()
@@ -583,8 +659,14 @@ class BoardHandler(BaseHTTPRequestHandler):
             address = ipaddress.ip_address(hostname)
         except ValueError:
             address = None
-        if address is not None and (address.is_loopback or bound in ("0.0.0.0", "::")):
-            return
+        if address is not None:
+            if address.is_loopback:
+                return
+            local_ips = lan_access.local_ip_addresses()
+            if str(address) in local_ips:
+                return
+            if address.version == 6 and address.ipv4_mapped and str(address.ipv4_mapped) in local_ips:
+                return
         port = self.server.server_address[1]
         raise ApiError(
             HTTPStatus.FORBIDDEN,
@@ -674,8 +756,9 @@ class BoardHandler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str):
         try:
-            self._check_host()
             parsed = urlparse(self.path)
+            self._check_host()
+            self._lan_gate(parsed)
             path = parsed.path or "/"
             if path.startswith("/api/"):
                 self._handle_api(method, parsed)
@@ -1148,6 +1231,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                     result = git.branches(cwd)
                 elif action == "diff":
                     result = git.diff(cwd, _first(qs, "path") or "", _qs_bool(qs, "staged"))
+                elif action == "graph":
+                    result = git.graph(cwd, _qs_int(qs, "limit") or 150)
                 elif action == "log" and len(parts) == 6:
                     result = git.log_show(cwd, parts[5])
                 elif action == "log":
@@ -1434,6 +1519,36 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if method in ("POST", "PUT", "PATCH", "DELETE"):
             self._check_origin()
+
+        if parts == ["api", "lan"]:
+            port = self.server.server_address[1]
+            bound = self.server.server_address[0]
+            if method == "GET":
+                payload = lan_access.lan_payload(self.board.HOME, port, bound)
+                self._send_json(HTTPStatus.OK, {"ok": True, **payload})
+                return
+            if method == "PATCH":
+                body = self._read_json()
+                enabled = body.get("enabled")
+                rotate = body.get("rotate")
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "enabled must be true or false")
+                if rotate is not None and not isinstance(rotate, bool):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "rotate must be true or false")
+                if enabled is None and not rotate:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "send enabled true/false or rotate true")
+                before = lan_access.read_config(self.board.HOME)
+                lan_access.update_config(self.board.HOME, enabled=enabled, rotate=bool(rotate))
+                if rotate:
+                    self.board.log("lan access key reset from settings")
+                elif enabled is True and not before["enabled"]:
+                    self.board.log("lan access enabled from settings")
+                elif enabled is False and before["enabled"]:
+                    self.board.log("lan access disabled from settings")
+                payload = lan_access.lan_payload(self.board.HOME, port, bound)
+                self._send_json(HTTPStatus.OK, {"ok": True, **payload})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
         if parts == ["api", "terminal", "theme"]:
             if method != "GET":
@@ -2638,6 +2753,12 @@ def main(argv: list[str] | None = None) -> int:
         board.log("master service failed to start:\n" + traceback.format_exc())
     print(f"agent-board {board.VERSION}")
     print(f"web ui: {board_url(host, bound_port)}")
+    lan_info = lan_access.lan_payload(board.HOME, bound_port, httpd.server_address[0])
+    if lan_info["listening"]:
+        if lan_info["enabled"] and lan_info["url"]:
+            print("lan access: enabled (open Settings > LAN access for the ?key= link)")
+        else:
+            print("lan access: off (enable it in Settings > LAN access for the ?key= link)")
     print(f"db: {board.DB_PATH}")
     print("press Ctrl+C to stop")
     print()

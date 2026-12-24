@@ -504,6 +504,120 @@ def log(cwd: Path, limit: int = 30) -> dict:
     return {"ok": True, "repo": True, "commits": commits}
 
 
+def graph(cwd: Path, limit: int = 150) -> dict:
+    """Commit graph for the Git manager: nodes with parents and branch refs."""
+    if not is_repo(cwd):
+        return {
+            "ok": True,
+            "repo": False,
+            "current": None,
+            "detached": False,
+            "head": None,
+            "nodes": [],
+            "branches": [],
+            "has_more": False,
+            "limit": 150,
+        }
+    try:
+        count = max(1, min(int(limit or 150), 500))
+    except (TypeError, ValueError):
+        count = 150
+    current, detached = _current_branch(cwd)
+    refs_by_hash: dict[str, list[dict]] = {}
+    local_branches: list[dict] = []
+    refs_proc = _git(
+        cwd,
+        "for-each-ref",
+        "--format=%(objectname)%00%(refname)%00%(refname:short)%00%(objecttype)",
+        "refs/heads",
+        "refs/remotes",
+        timeout=30.0,
+    )
+    if refs_proc.returncode == 0:
+        for line in (refs_proc.stdout or "").splitlines():
+            fields = line.split("\x00")
+            if len(fields) < 4:
+                continue
+            full_hash, refname, short, objtype = fields[:4]
+            if objtype != "commit":
+                continue
+            if refname.startswith("refs/remotes/"):
+                if refname.endswith("/HEAD"):
+                    continue
+                kind = "remote"
+            elif refname.startswith("refs/heads/"):
+                kind = "local"
+            else:
+                continue
+            is_current = kind == "local" and not detached and short == current
+            entry = {"name": short, "kind": kind, "current": is_current}
+            refs_by_hash.setdefault(full_hash, []).append(entry)
+            if kind == "local":
+                local_branches.append(
+                    {"name": short, "current": is_current, "hash": full_hash}
+                )
+    head_proc = _git(cwd, "rev-parse", "HEAD", timeout=20.0)
+    head_hash = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else None
+    if not _has_head(cwd):
+        return {
+            "ok": True,
+            "repo": True,
+            "current": current,
+            "detached": detached,
+            "head": None,
+            "nodes": [],
+            "branches": sorted(local_branches, key=lambda item: (not item["current"], item["name"])),
+            "has_more": False,
+            "limit": count,
+        }
+    proc = _git(
+        cwd,
+        "log",
+        "--all",
+        "--topo-order",
+        "--date-order",
+        f"-n{count + 1}",
+        "--parents",
+        "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%ad%x00%s",
+        "--date=iso-strict",
+        timeout=60.0,
+    )
+    if proc.returncode != 0:
+        raise ToolError(_out(proc) or "could not read git history")
+    raw_nodes: list[dict] = []
+    for line in (proc.stdout or "").splitlines():
+        fields = line.split("\x00")
+        if len(fields) < 7:
+            continue
+        full_hash, short, parents_raw, author, email, at, subject = fields[:7]
+        raw_nodes.append(
+            {
+                "hash": full_hash,
+                "short": short,
+                "parents": [part for part in parents_raw.split(" ") if part],
+                "author": author,
+                "email": email,
+                "at": at,
+                "subject": subject,
+                "refs": refs_by_hash.get(full_hash, []),
+                "head": full_hash == head_hash,
+            }
+        )
+    has_more = len(raw_nodes) > count
+    nodes = raw_nodes[:count]
+    return {
+        "ok": True,
+        "repo": True,
+        "current": current,
+        "detached": detached,
+        "head": head_hash,
+        "nodes": nodes,
+        "branches": sorted(local_branches, key=lambda item: (not item["current"], item["name"])),
+        "has_more": has_more,
+        "limit": count,
+    }
+
+
 def log_show(cwd: Path, ref: object) -> dict:
     if not is_repo(cwd):
         raise ToolError("project folder is not a git repository")

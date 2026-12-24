@@ -19,7 +19,8 @@ cannot silently share one inbox and claim set.
 | file | what it is |
 |---|---|
 | `server.py` | the stdio MCP server (stdlib + `sqlite3` only); also hosts the Web UI by default |
-| `webui.py` | localhost command board + JSON API (stdlib HTTP server) |
+| `webui.py` | command board + JSON API (stdlib HTTP server) with the LAN key gate |
+| `lan_access.py` | LAN access key storage (`~/.agent-board/lan.json`, mode 0600) and local IP helpers |
 | `restart.sh` | restart the Web UI server safely and wait for `/api/health` (use this instead of starting `webui.py` by hand) |
 | `webui/` | Web UI assets (`index.html`, `styles.css`, `app.js`, favicon) |
 | `voice_service.py` | optional local speech-to-text sidecar (Granite Speech 5.0 TurboCTC / Cohere Transcribe 2; runs in `.venv-voice`) |
@@ -422,8 +423,21 @@ from continuing a turn for newly arrived asks.
 
 ## Web command board
 
-The Web UI runs from `webui.py` on `http://127.0.0.1:8787` (`./run.sh`). To
-restart it after a code change, run `./restart.sh` (optional port argument) from
+The Web UI runs from `webui.py` on <http://127.0.0.1:8787> (`./run.sh`) and
+listens on all interfaces by default (`0.0.0.0:8787`) so the LAN link works.
+Loopback requests from the board computer need no key; requests from other
+devices on the LAN are refused unless they open the link from **Settings →
+LAN access**, which ends in `?key=...` (same idea as X-Files). The key is stored
+in `~/.agent-board/lan.json` with mode 0600 and stays the same across restarts
+until you press **Reset key** in Settings; disabling LAN access keeps the saved
+key so re-enabling reuses the same link, while the old link stops working
+immediately when access is off or the key is reset. The first valid `?key=`
+request sets an HTTP-only `agent_board_lan_key` cookie so assets and API calls
+work without the key in every URL. There are no tunnels: LAN access is plain
+HTTP on your local network only. Set `AGENT_BOARD_HOST=127.0.0.1` to keep the
+board loopback-only.
+
+To restart it after a code change, run `./restart.sh` (optional port argument) from
 the repo root. The script stops the old listener on the port, starts the new
 `webui.py` in its own session detached from the caller's shell, logs to
 `~/.agent-board/webui.log`, and exits `0` only after `/api/health` answers. If
@@ -434,7 +448,7 @@ shell. Restarting the server reloads `server.py` and the Web UI prompts; a
 browser reload is enough to pick up `webui/` asset changes.
 
 Stale-server check: the server captures its start time and compares it with the
-mtimes of `server.py` and `webui.py`. `/api/health` and `/api/state` include
+mtimes of `server.py`, `webui.py`, `lan_access.py` and the other server modules. `/api/health` and `/api/state` include
 `restart_needed` and `stale_files`. When code changed after the server started,
 the Web UI shows an amber banner telling you to run `./restart.sh`, and
 `./restart.sh --status` prints either `up to date` or `RESTART NEEDED` with the
@@ -495,11 +509,12 @@ with the paperclip or by pasting into the composer. A microphone **Voice typing*
 button sits inside the right edge of the composer box on both the room chat and
 the master agent chat, and the text gets right padding so it never runs under
 the button: click it to dictate, and click it again to stop. Words appear
-live as you speak. Pressing Send while dictating stops the mic first, keeps the
-last spoken words and then sends; the placeholder hides while dictating. While
-it listens, a small animated pattern of braille-like dots (like Google Docs
-voice typing) shows inline at the end of the text where the next words will
-appear.
+live as you speak. Tentative words that the model has not confirmed yet are
+marked with a wavy underline until they commit, so unsure words are easy to
+spot. Pressing Send while dictating stops the mic first, keeps the last spoken
+words and then sends; the placeholder hides while dictating. While it listens,
+a small animated pattern of braille-like dots (like Google Docs voice typing)
+shows inline at the end of the text where the next words will appear.
 
 Voice typing uses a local open-weight speech model by default, chosen in
 **Settings → Voice typing provider**. This is an enum setting with two values,
@@ -600,16 +615,22 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
   `POST /api/projects/<project>/terminal/run` route remains for scripts.
 - **Git manager:** the right panel is a VS Code-like git view for the project
   folder. The header shows a branch chip (branch, upstream, ahead/behind and
-  change count). **Branches** lists local branches, highlights the current one
-  and supports Switch, Create branch and Delete (with confirm). **Changes**
-  splits staged and unstaged/untracked files; click a file for its diff, and
-  Stage, Unstage or Discard (with confirm). Write a commit message and use
-  **Commit** or **Commit + Push**. **Push** and **Pull** show their output log.
-  **History** lists recent commits and clicking one shows its files and diff.
-  When the folder is not a git repository yet, a **Set up git** flow offers
-  Private and Public repository setup (`POST /api/projects/<project>/git/init`).
-  When git or GitHub CLI auth is missing, the help steps from
-  `GET /api/projects/<project>/git/auth` are shown.
+  change count). A scrollable and draggable commit node graph fills the top of
+  the panel: lanes and nodes show branch topology, branch labels switch
+  branches on click, remote labels are read-only, and clicking a commit opens
+  its details and diff below the graph. The graph loads 150 commits and has a
+  **Load more commits** button. A compact branch menu switches or deletes local
+  branches, and **+ Branch** creates a new branch from HEAD. **Push** and
+  **Pull** appear only when the branch is ahead or behind its upstream, and
+  show their output log. A collapsible **Changes** dock splits staged and
+  unstaged/untracked files; click a file for its diff, and Stage, Unstage or
+  Discard (with confirm). A commit composer is pinned to the bottom of the
+  panel with a message box, **Commit** and **Commit + Push** buttons
+  (Ctrl/Cmd+Enter commits). When the folder is not a git repository yet, a
+  **Set up git** flow offers Private and Public repository setup
+  (`POST /api/projects/<project>/git/init`). When git or GitHub CLI auth is
+  missing, the help steps from `GET /api/projects/<project>/git/auth` are
+  shown.
 
 The **Swarm manager** (`#swarm=<project>`, icon on each project heading) is split
 into two side-by-side panels; the master dock and per-agent prompt/history
@@ -638,14 +659,18 @@ modals are no longer part of it:
   and **Disconnect** revokes all room links for the project
   (`DELETE /api/projects/<project>/agents/<handle>`).
 
-Settings: `AGENT_BOARD_HOST` (default `127.0.0.1`), `AGENT_BOARD_PORT` (default
-`8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. The API is localhost-only
-by default and has no authentication; do not expose it to untrusted networks.
+Settings: `AGENT_BOARD_HOST` (default `0.0.0.0`), `AGENT_BOARD_PORT` (default
+`8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. Loopback clients have
+no auth; LAN clients need the stable link key from **Settings → LAN access**
+(`?key=...` or the `agent_board_lan_key` cookie). There are no tunnels and no
+TLS: use LAN access only on a trusted local network.
 
 API endpoints (JSON):
 
 | endpoint | purpose |
 |---|---|
+| `GET /api/lan` | LAN access status: enabled, key (when enabled), LAN IP, link URL, whether the server listens on LAN |
+| `PATCH /api/lan` | `{"enabled": true}` or `{"enabled": false}` to turn LAN access on/off (key created once and reused), or `{"rotate": true}` to reset the key and invalidate old links/cookies |
 | `GET /api/state?room=<room>` | rooms list grouped under `projects` + selected room timeline, roster, asks, open tasks, project claims |
 | `GET /api/projects` | list projects with their rooms, open-ask counts and live-claim counts |
 | `POST /api/projects` | create a project (`name`, optional `purpose`, `root_path`, `id`) |
@@ -660,6 +685,7 @@ API endpoints (JSON):
 | `POST /api/projects/<project>/git/commit` | commit staged changes with `message`; `push: true` also pushes |
 | `POST /api/projects/<project>/git/push` / `git/pull` | push or pull and return the command output and status |
 | `POST /api/projects/<project>/git/checkout` / `branch-create` / `branch-delete` | switch, create (optional `checkout`) or delete (optional `force`) a branch |
+| `GET /api/projects/<project>/git/graph?limit=150` | commit node graph with parents, refs, HEAD, local branches and `has_more` |
 | `GET /api/projects/<project>/git/log?limit=30` / `git/log/<hash>` | recent commits and one commit's details |
 | `GET /api/projects/<project>/git/auth` | git user config, GitHub CLI status and help steps for missing auth |
 | `POST /api/projects/<project>/git/init` | set up a repository (`visibility: private|public`, `create_remote`, optional `repo_name`) and return auth help when needed |
@@ -889,9 +915,10 @@ python acceptance_test.py
 
 ## Non-goals
 
-No auth, no remote network transport and no file storage: post a path or a link,
-not the artifact. The Web UI binds to localhost by default. Claims are advisory,
-not enforced. Search is word matching, not semantic.
+No remote tunnel or cloud transport and no file storage: post a path or a link,
+not the artifact. The Web UI listens on the LAN, but non-loopback clients need
+the stable `?key=` link from Settings; there is no user accounts system and no
+TLS. Claims are advisory, not enforced. Search is word matching, not semantic.
 
 ## License
 
