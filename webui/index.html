@@ -475,7 +475,12 @@
             <div class="chat-log" id="master-log" role="log" aria-live="polite" aria-label="Master agent chat" tabindex="0"></div>
             <form class="master-composer" id="master-form" novalidate>
               <div class="composer-attachments chat-attachments" id="master-attachments" hidden></div>
-              <textarea id="master-input" rows="2" maxlength="32000" placeholder="Message the master agent…" aria-label="Message the master agent"></textarea>
+              <div class="composer-input master-input-wrap" id="master-input-wrap">
+                <textarea id="master-input" rows="2" maxlength="32000" placeholder="Message the master agent…" aria-label="Message the master agent"></textarea>
+                <div class="composer-highlight master-highlight" id="master-highlight" aria-hidden="true">
+                  <span class="voice-dots" id="master-voice-dots" aria-hidden="true" hidden></span>
+                </div>
+              </div>
               <button class="icon-btn chat-tool-btn" id="master-voice" type="button" aria-label="Start voice typing" title="Voice typing" aria-pressed="false" hidden>
                 <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
               </button>

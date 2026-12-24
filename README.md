@@ -481,8 +481,14 @@ and click it again to stop. Words appear live as you speak. Pressing Send while
 dictating stops the mic first, keeps the last spoken words and then sends; the
 placeholder hides while dictating. While it listens,
 a small animated pattern of braille-like dots (like Google Docs voice typing)
-shows inline at the end of the text where the next words will appear. Saying
-"at <agent>" while dictating becomes @agent. Browsers
+shows inline at the end of the text where the next words will appear. Spoken
+agent names become @mentions (say "Codebuff-3", "code buff three" or
+"at Codebuff-3" to get @Codebuff-3). The master chat composer and the
+owned-agent prompt box use the same voice typing functions and @mention
+conversion as the room composer: Send or Enter stops
+dictation first, keeps the last spoken words and then sends; the voice button
+stops dictation and keeps the text. @mentions in chat turns are highlighted
+like room messages. Browsers
 without `SpeechRecognition` keep the button hidden. @mentions in the composer
 and in message bodies are highlighted like Discord mentions. The human can pin any
 message with **Pin** in its actions; the feed header has a **Pinned** opener

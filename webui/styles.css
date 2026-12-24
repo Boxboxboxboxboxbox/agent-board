@@ -8214,6 +8214,20 @@ html[data-blur="off"] .brand-badge {
   border-top: 1px solid var(--border);
 }
 
+.master-composer .master-input-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.master-composer .master-input-wrap textarea {
+  width: 100%;
+}
+
+.master-composer .master-highlight {
+  padding: 9px 11px;
+  font-size: 13px;
+}
+
 .master-composer textarea {
   flex: 1;
   min-height: 40px;

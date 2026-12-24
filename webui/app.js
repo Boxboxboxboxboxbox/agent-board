@@ -101,13 +101,6 @@ const state = {
   noteSaving: false,
   notePromise: null,
   noteTimer: null,
-  voice: null,
-  voiceListening: false,
-  voiceBase: '',
-  voiceFinalParts: [],
-  voiceInterim: '',
-  sendAfterVoice: false,
-  voiceStopTimer: null,
   agentsSig: '',
   idleTimeoutSig: '',
   savingIdleTimeout: false,
@@ -987,7 +980,7 @@ async function refreshState({ silent = false } = {}) {
 
 function applyState(data) {
   const previousRoomId = state.lastRenderedRoom;
-  if (state.voice && data.room && previousRoomId && data.room.id !== previousRoomId) {
+  if (composerVoice && composerVoiceEngine().active() && data.room && previousRoomId && data.room.id !== previousRoomId) {
     cancelVoiceTyping();
   }
   if (state.editMessageSeq && data.room && data.room.id && data.room.id !== state.editMessageRoom) {
@@ -2294,33 +2287,55 @@ function linkTokens(text) {
   return tokens;
 }
 
-function renderMessageBody(body) {
-  const text = String(body || '');
-  const urls = linkTokens(text);
-  const mentions = mentionTokens(text, mentionNames(currentRoom()))
+function mentionNameLookup(names) {
+  if (names instanceof Map) return names;
+  if (Array.isArray(names)) {
+    const map = new Map();
+    for (const entry of names) {
+      const name = typeof entry === 'string' ? entry : entry && entry.author;
+      if (name) map.set(String(name).toLowerCase(), String(name));
+    }
+    return map;
+  }
+  if (names && Array.isArray(names.roster)) return mentionNames(names);
+  return mentionNames(currentRoom());
+}
+
+function richTextTokens(text, names) {
+  const source = String(text || '');
+  const urls = linkTokens(source);
+  const mentions = mentionTokens(source, mentionNameLookup(names))
     .filter((token) => !urls.some((url) => token.start < url.end && token.end > url.start))
     .map((token) => ({ ...token, type: 'mention' }));
-  const tokens = [...urls, ...mentions].sort((a, b) => a.start - b.start);
-  const node = el('p', { class: 'message-body' });
+  return [...urls, ...mentions].sort((a, b) => a.start - b.start);
+}
+
+function renderRichText(text, className, names) {
+  const source = String(text || '');
+  const node = el('p', { class: className });
   let cursor = 0;
-  for (const token of tokens) {
+  for (const token of richTextTokens(source, names)) {
     if (token.start < cursor) continue;
-    if (token.start > cursor) node.appendChild(document.createTextNode(text.slice(cursor, token.start)));
+    if (token.start > cursor) node.appendChild(document.createTextNode(source.slice(cursor, token.start)));
     if (token.type === 'url') {
       node.appendChild(
         el(
           'a',
           { class: 'message-link', href: token.url, target: '_blank', rel: 'noopener noreferrer', title: token.url },
-          text.slice(token.start, token.end)
+          source.slice(token.start, token.end)
         )
       );
     } else {
-      node.appendChild(el('span', { class: 'message-mention' }, text.slice(token.start, token.end)));
+      node.appendChild(el('span', { class: 'message-mention' }, source.slice(token.start, token.end)));
     }
     cursor = token.end;
   }
-  if (cursor < text.length) node.appendChild(document.createTextNode(text.slice(cursor)));
+  if (cursor < source.length) node.appendChild(document.createTextNode(source.slice(cursor)));
   return node;
+}
+
+function renderMessageBody(body) {
+  return renderRichText(body, 'message-body', currentRoom());
 }
 
 function renderTaskBar(msg, isOpen) {
@@ -3585,8 +3600,9 @@ function setSending(sending) {
 
 async function handleComposerSubmit(event) {
   event.preventDefault();
-  if (state.sending || state.sendAfterVoice) return;
-  if (state.voice) {
+  const voice = composerVoiceEngine();
+  if (state.sending || voice.sendingAfterVoice()) return;
+  if (voice.active()) {
     requestVoiceStopForSend();
     return;
   }
@@ -3665,8 +3681,8 @@ function voiceSupported() {
 
 const VOICE_DOT_COLUMNS = 12;
 
-function buildVoiceDots() {
-  const dots = $('#voice-dots');
+function buildVoiceDots(target) {
+  const dots = target && typeof target !== 'string' ? target : $(target || '#voice-dots');
   if (!dots || typeof dots.appendChild !== 'function') return;
   if (dots.childElementCount === VOICE_DOT_COLUMNS * 2) return;
   clear(dots);
@@ -3735,43 +3751,88 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function voiceMentionText(text) {
-  const source = String(text || '');
-  const room = currentRoom();
-  const names = [];
-  for (const entry of (room && room.roster) || []) {
-    if (entry && entry.author && !names.includes(entry.author)) names.push(entry.author);
+const VOICE_NUMBER_WORDS = {
+  0: 'zero',
+  1: 'one',
+  2: 'two',
+  3: 'three',
+  4: 'four',
+  5: 'five',
+  6: 'six',
+  7: 'seven',
+  8: 'eight',
+  9: 'nine',
+  10: 'ten',
+};
+
+// Pattern for a spoken agent name: "Codebuff-3" matches "Codebuff-3",
+// "code buff 3" and "code buff three".
+function voiceNamePattern(name) {
+  const chars = Array.from(String(name || ''));
+  const parts = [];
+  chars.forEach((ch, index) => {
+    let piece;
+    if (/[-\s_]/.test(ch)) piece = '(?:[-_]\\s*|\\s+dash\\s+|\\s+)';
+    else if (/[0-9]/.test(ch)) {
+      const word = VOICE_NUMBER_WORDS[ch];
+      piece = word ? `(?:${ch}|${word})` : ch;
+    } else piece = escapeRegExp(ch);
+    if (index < chars.length - 1 && !/[-\s_]/.test(ch)) piece += '\\s*';
+    parts.push(piece);
+  });
+  return parts.join('');
+}
+
+function voiceNameList(names) {
+  let source = names;
+  if (typeof source === 'function') {
+    try {
+      source = source();
+    } catch (err) {
+      source = undefined;
+    }
   }
-  if (!names.length) return source;
-  names.sort((a, b) => b.length - a.length);
-  const alternatives = names.map((name) => escapeRegExp(name).replace(/-/g, '(?:-|\\s+dash\\s+|\\s+)'));
-  const pattern = new RegExp(`(^|[^A-Za-z0-9_])at\\s+(${alternatives.join('|')})(?=$|[^A-Za-z0-9_.:-])`, 'gi');
+  let list = null;
+  if (source instanceof Map) list = Array.from(source.values());
+  else if (Array.isArray(source)) list = source.slice();
+  else if (source && typeof source === 'object' && Array.isArray(source.roster)) {
+    list = source.roster.map((entry) => entry && entry.author);
+  } else if (source == null && currentRoom()) {
+    list = (currentRoom().roster || []).map((entry) => entry && entry.author);
+  }
+  if (!list) return [];
+  const human = String(HUMAN || '').toLowerCase();
+  const unique = [];
+  for (const raw of list) {
+    const name = String(raw || '').trim();
+    if (!name || name.toLowerCase() === human) continue;
+    if (!unique.some((item) => item.toLowerCase() === name.toLowerCase())) unique.push(name);
+  }
+  return unique.sort((a, b) => b.length - a.length);
+}
+
+// Turn spoken agent names into @mentions. Both the room composer and the
+// agent chats use this, so "Codebuff-3", "at Codebuff-3" and "code buff three"
+// all become @Codebuff-3. Existing @mentions are kept as they are.
+function voiceMentionText(text, names) {
+  const source = String(text || '');
+  const list = voiceNameList(names);
+  if (!list.length) return source;
+  const alternatives = list.map((name) => voiceNamePattern(name)).join('|');
+  const pattern = new RegExp(`(^|[^A-Za-z0-9_@])(?:@\\s*)?(?:at\\s+)?(${alternatives})(?=$|[^A-Za-z0-9_-])`, 'gi');
   return source.replace(pattern, (match, prefix, spoken) => {
-    const key = spoken.toLowerCase().replace(/\s+dash\s+/g, '-').replace(/\s+/g, '-');
-    const author = names.find((name) => name.toLowerCase() === key);
-    return `${prefix}@${author || spoken}`;
+    const trimmed = spoken.trim();
+    const author = list.find((name) => new RegExp(`^${voiceNamePattern(name)}$`, 'i').test(trimmed));
+    return `${prefix}@${author || trimmed}`;
   });
 }
 
-function joinVoiceText(base, finalText, interimText) {
+function joinVoiceText(base, finalText, interimText, names) {
   const rawSpoken = `${finalText || ''}${finalText && interimText ? ' ' : ''}${interimText || ''}`;
-  const spoken = voiceMentionText(rawSpoken);
+  const spoken = voiceMentionText(rawSpoken, names);
   if (!spoken) return base || '';
   const sep = base && !/\s$/.test(base) ? ' ' : '';
   return `${base || ''}${sep}${spoken}`;
-}
-
-function updateVoiceText() {
-  const input = $('#composer-body');
-  if (!input) return;
-  const value = joinVoiceText(state.voiceBase, state.voiceFinalParts.join(' '), state.voiceInterim);
-  if (input.value !== value) input.value = value;
-  if (typeof input.scrollTop === 'number' && typeof input.scrollHeight === 'number') {
-    input.scrollTop = input.scrollHeight;
-  }
-  renderComposerHighlight();
-  const room = currentRoom();
-  if (room) syncComposer(room);
 }
 
 function voiceErrorMessage(code) {
@@ -3784,156 +3845,203 @@ function voiceErrorMessage(code) {
   return `Voice typing stopped (${code || 'error'}).`;
 }
 
-function clearVoiceSendWait() {
-  state.sendAfterVoice = false;
-  if (state.voiceStopTimer) {
-    window.clearTimeout(state.voiceStopTimer);
-    state.voiceStopTimer = null;
-  }
+// Shared voice typing engine for the room composer and the agent chat boxes.
+function createVoiceTyping(options) {
+  const { input, button, names, onState, onText, onEnd } = options || {};
+  const voice = {
+    recognition: null,
+    base: '',
+    finals: [],
+    interim: '',
+    stopTimer: null,
+    sendAfterVoice: false,
+    sendCallback: null,
+  };
+
+  const setButton = (listening) => {
+    if (button) {
+      button.classList.toggle('is-listening', listening);
+      button.setAttribute('aria-pressed', listening ? 'true' : 'false');
+      button.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
+      button.title = listening ? 'Stop voice typing' : 'Voice typing';
+    }
+    if (typeof onState === 'function') onState(listening);
+  };
+
+  const clear = () => {
+    voice.recognition = null;
+    voice.base = '';
+    voice.finals = [];
+    voice.interim = '';
+    voice.sendAfterVoice = false;
+    voice.sendCallback = null;
+    if (voice.stopTimer) {
+      window.clearTimeout(voice.stopTimer);
+      voice.stopTimer = null;
+    }
+    setButton(false);
+  };
+
+  const commitText = () => {
+    if (!input) return;
+    const value = joinVoiceText(voice.base, voice.finals.join(' '), voice.interim || '', names);
+    if (input.value !== value) input.value = value;
+    if (typeof input.scrollTop === 'number' && typeof input.scrollHeight === 'number') {
+      input.scrollTop = input.scrollHeight;
+    }
+  };
+
+  const finalize = () => {
+    const hadText = Boolean(voice.finals.length || voice.interim);
+    const callback = voice.sendAfterVoice ? voice.sendCallback : null;
+    commitText();
+    clear();
+    if (typeof onEnd === 'function') onEnd(hadText);
+    if (callback) callback();
+  };
+
+  return {
+    active: () => Boolean(voice.recognition),
+    sendingAfterVoice: () => voice.sendAfterVoice,
+    toggle: () => {
+      if (voice.recognition) {
+        try {
+          voice.recognition.stop();
+        } catch (err) {
+          if (voice.recognition) finalize();
+        }
+        return;
+      }
+      const Ctor = voiceRecognitionCtor();
+      if (!Ctor || !input) {
+        showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
+        return;
+      }
+      const recognition = new Ctor();
+      recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      voice.recognition = recognition;
+      voice.base = input.value;
+      voice.finals = [];
+      voice.interim = '';
+      recognition.onresult = (event) => {
+        if (voice.recognition !== recognition) return;
+        let interim = '';
+        const results = (event && event.results) || [];
+        for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
+          const result = results[i];
+          const text = result && result[0] ? result[0].transcript || '' : '';
+          if (!text.trim()) continue;
+          if (result.isFinal) voice.finals.push(text.trim());
+          else interim += `${text.trim()} `;
+        }
+        voice.interim = interim.trim();
+        commitText();
+        if (typeof onText === 'function') onText();
+      };
+      recognition.onerror = (event) => {
+        if (voice.recognition !== recognition) return;
+        const code = (event && event.error) || '';
+        if (code !== 'aborted') showToast(voiceErrorMessage(code), 'error');
+      };
+      recognition.onend = () => {
+        if (voice.recognition !== recognition) return;
+        finalize();
+      };
+      try {
+        recognition.start();
+        setButton(true);
+        if (input && typeof input.focus === 'function') input.focus();
+      } catch (err) {
+        clear();
+        showToast('Could not start voice typing.', 'error');
+      }
+    },
+    stopForSend: (callback) => {
+      const recognition = voice.recognition;
+      if (!recognition) return false;
+      if (voice.sendAfterVoice) return true;
+      voice.sendAfterVoice = true;
+      voice.sendCallback = typeof callback === 'function' ? callback : null;
+      if (voice.stopTimer) window.clearTimeout(voice.stopTimer);
+      voice.stopTimer = window.setTimeout(() => {
+        voice.stopTimer = null;
+        if (!voice.sendAfterVoice) return;
+        if (voice.recognition === recognition) finalize();
+        else if (voice.sendCallback) voice.sendCallback();
+      }, 2500);
+      try {
+        recognition.stop();
+      } catch (err) {
+        if (voice.recognition === recognition) finalize();
+        else if (voice.sendCallback) voice.sendCallback();
+      }
+      return true;
+    },
+    cancel: () => {
+      const recognition = voice.recognition;
+      clear();
+      if (recognition) {
+        try {
+          recognition.abort();
+        } catch (err) {
+          /* already stopped */
+        }
+      }
+    },
+  };
 }
 
-function flushVoiceSendIfNeeded() {
-  if (!state.sendAfterVoice) return;
-  clearVoiceSendWait();
-  const form = $('#composer');
-  if (form && typeof form.requestSubmit === 'function' && currentRoom()) {
-    form.requestSubmit();
+let composerVoice = null;
+
+function composerVoiceEngine() {
+  if (!composerVoice) {
+    composerVoice = createVoiceTyping({
+      input: $('#composer-body'),
+      button: $('#composer-voice'),
+      names: () => currentRoom(),
+      onState: (listening) => setVoiceUi(listening),
+      onText: () => {
+        renderComposerHighlight();
+        const room = currentRoom();
+        if (room) syncComposer(room);
+      },
+      onEnd: (hadText) => {
+        const input = $('#composer-body');
+        if (input && hadText) {
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.focus();
+        }
+      },
+    });
   }
+  return composerVoice;
 }
 
 function requestVoiceStopForSend() {
-  if (!state.voice) return;
-  state.sendAfterVoice = true;
-  const recognition = state.voice;
-  if (state.voiceStopTimer) window.clearTimeout(state.voiceStopTimer);
-  state.voiceStopTimer = window.setTimeout(() => {
-    state.voiceStopTimer = null;
-    if (!state.sendAfterVoice) return;
-    if (state.voice === recognition) finalizeVoiceTyping();
-    else flushVoiceSendIfNeeded();
-  }, 2500);
-  try {
-    recognition.stop();
-  } catch (err) {
-    if (state.voice === recognition) finalizeVoiceTyping();
-    else flushVoiceSendIfNeeded();
-  }
-}
-
-function finalizeVoiceTyping() {
-  const input = $('#composer-body');
-  const finalText = state.voiceFinalParts.join(' ');
-  const interimText = state.voiceInterim || '';
-  const hadText = Boolean(finalText || interimText);
-  state.voice = null;
-  state.voiceListening = false;
-  if (input) {
-    const value = joinVoiceText(state.voiceBase, finalText, interimText);
-    if (input.value !== value) input.value = value;
-    if (hadText) {
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
+  return composerVoiceEngine().stopForSend(() => {
+    const form = $('#composer');
+    if (form && typeof form.requestSubmit === 'function' && currentRoom()) {
+      form.requestSubmit();
     }
-  }
-  state.voiceBase = '';
-  state.voiceFinalParts = [];
-  state.voiceInterim = '';
-  setVoiceUi(false);
-  flushVoiceSendIfNeeded();
+  });
 }
 
 function cancelVoiceTyping() {
-  const recognition = state.voice;
-  state.voice = null;
-  state.voiceListening = false;
-  state.voiceBase = '';
-  state.voiceFinalParts = [];
-  state.voiceInterim = '';
-  clearVoiceSendWait();
-  if (recognition) {
-    try {
-      recognition.abort();
-    } catch (err) {
-      /* already stopped */
-    }
-  }
-  setVoiceUi(false);
+  if (composerVoice) composerVoice.cancel();
 }
 
 function startVoiceTyping() {
-  const Ctor = voiceRecognitionCtor();
-  const input = $('#composer-body');
-  if (!Ctor || !input) {
-    showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
-    return;
-  }
-  if (state.voice) {
-    try {
-      state.voice.stop();
-    } catch (err) {
-      /* already stopped */
-    }
-    return;
-  }
-  const recognition = new Ctor();
-  recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
-  state.voice = recognition;
-  state.voiceBase = input.value;
-  state.voiceFinalParts = [];
-  state.voiceInterim = '';
-  recognition.onstart = () => {
-    if (state.voice !== recognition) return;
-    state.voiceListening = true;
-    setVoiceUi(true);
-    input.focus();
-  };
-  recognition.onresult = (event) => {
-    if (state.voice !== recognition) return;
-    let interim = '';
-    const results = (event && event.results) || [];
-    for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
-      const result = results[i];
-      const text = result && result[0] ? result[0].transcript || '' : '';
-      if (!text.trim()) continue;
-      if (result.isFinal) state.voiceFinalParts.push(text.trim());
-      else interim += `${text.trim()} `;
-    }
-    state.voiceInterim = interim.trim();
-    updateVoiceText();
-  };
-  recognition.onerror = (event) => {
-    if (state.voice !== recognition) return;
-    const code = (event && event.error) || '';
-    if (code === 'aborted') return;
-    showToast(voiceErrorMessage(code), 'error');
-  };
-  recognition.onend = () => {
-    if (state.voice !== recognition) return;
-    finalizeVoiceTyping();
-  };
-  try {
-    recognition.start();
-    state.voiceListening = true;
-    setVoiceUi(true);
-  } catch (err) {
-    state.voice = null;
-    state.voiceListening = false;
-    state.voiceBase = '';
-    state.voiceFinalParts = [];
-    state.voiceInterim = '';
-    setVoiceUi(false);
-    showToast('Could not start voice typing.', 'error');
-  }
+  composerVoiceEngine().toggle();
 }
 
 // --------------------------------------------------------------------------- owned-agent chat attachments and voice
 
 // Attach/paste files and voice typing for an owned-agent prompt box. Uploads land in
 // the agent's home room; the server turns them into file paths the agent can open.
-function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, onError }) {
+function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, voiceNames, voiceDots, voiceWrap, onError }) {
   const extras = { attachments: [], uploading: 0, recognition: null };
 
   const render = () => {
@@ -3991,85 +4099,32 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
     }
   };
 
-  const setListening = (listening) => {
-    if (!voiceBtn) return;
-    voiceBtn.classList.toggle('is-listening', listening);
-    voiceBtn.setAttribute('aria-pressed', listening ? 'true' : 'false');
-    voiceBtn.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
-    voiceBtn.title = listening ? 'Stop voice typing' : 'Voice typing';
-  };
+  const voiceTyping = createVoiceTyping({
+    input,
+    button: voiceBtn,
+    names: typeof voiceNames === 'function' ? voiceNames : () => voiceNames,
+    onState: (listening) => {
+      if (voiceDots) {
+        if (listening) buildVoiceDots(voiceDots);
+        voiceDots.hidden = !listening;
+      }
+      if (voiceWrap) voiceWrap.classList.toggle('is-dictating', listening);
+    },
+    onText: () => {
+      if (input) input.dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    onEnd: (hadText) => {
+      if (input && hadText) {
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      }
+    },
+  });
 
-  extras.stopVoice = () => {
-    const recognition = extras.recognition;
-    extras.recognition = null;
-    setListening(false);
-    if (recognition) {
-      try {
-        recognition.abort();
-      } catch (err) {
-        /* already stopped */
-      }
-    }
-  };
-
-  const toggleVoice = () => {
-    if (extras.recognition) {
-      try {
-        extras.recognition.stop();
-      } catch (err) {
-        extras.stopVoice();
-      }
-      return;
-    }
-    const Ctor = voiceRecognitionCtor();
-    if (!Ctor) {
-      showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
-      return;
-    }
-    const recognition = new Ctor();
-    recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-    const base = input.value;
-    const finals = [];
-    recognition.onresult = (event) => {
-      if (extras.recognition !== recognition) return;
-      let interim = '';
-      const results = (event && event.results) || [];
-      for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
-        const result = results[i];
-        const text = result && result[0] ? result[0].transcript || '' : '';
-        if (!text.trim()) continue;
-        if (result.isFinal) finals.push(text.trim());
-        else interim += `${text.trim()} `;
-      }
-      input.value = joinVoiceText(base, finals.join(' '), interim.trim());
-      input.scrollTop = input.scrollHeight;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    };
-    recognition.onerror = (event) => {
-      if (extras.recognition !== recognition) return;
-      const code = (event && event.error) || '';
-      if (code !== 'aborted') showToast(voiceErrorMessage(code), 'error');
-    };
-    recognition.onend = () => {
-      if (extras.recognition !== recognition) return;
-      extras.recognition = null;
-      setListening(false);
-      input.focus();
-    };
-    extras.recognition = recognition;
-    try {
-      recognition.start();
-      setListening(true);
-      input.focus();
-    } catch (err) {
-      extras.recognition = null;
-      setListening(false);
-      showToast('Could not start voice typing.', 'error');
-    }
-  };
+  extras.voiceActive = () => voiceTyping.active();
+  extras.requestVoiceStopForSend = (callback) => voiceTyping.stopForSend(callback);
+  extras.toggleVoice = () => voiceTyping.toggle();
+  extras.stopVoice = () => voiceTyping.cancel();
 
   extras.refs = () => extras.attachments.map(({ kind, id, name }) => ({ kind, id, name }));
 
@@ -4106,7 +4161,7 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
   }
   if (voiceBtn && voiceSupported()) {
     voiceBtn.hidden = false;
-    voiceBtn.addEventListener('click', toggleVoice);
+    voiceBtn.addEventListener('click', () => extras.toggleVoice());
   }
   return extras;
 }
@@ -4484,7 +4539,7 @@ function startComposerEdit(msg) {
   if (state.sending || state.savingEditMessage) return;
   const room = currentRoom();
   if (!room) return;
-  if (state.voice) cancelVoiceTyping();
+  cancelVoiceTyping();
   state.replyTo = null;
   state.replyAuthor = '';
   clearAttachments();
@@ -4691,7 +4746,7 @@ function renderInlineEditor(msg) {
 function startInlineEdit(msg) {
   if (!msg || msg.author !== HUMAN) return;
   closeAllCustomDropdowns();
-  if (state.voice) cancelVoiceTyping();
+  cancelVoiceTyping();
   cancelComposerEdit();
   if (state.inlineEdit) {
     closeMentionPopup();
@@ -7326,6 +7381,24 @@ function renderSwarmAgents(agents, running, projectId) {
 const TURN_SOURCE_LABELS = { human: 'You', wake: 'Board wake-up', brief: 'Brief', intro: 'Board intro', git: 'Git' };
 const CHAT_POLL_MS = 1500;
 
+function projectVoiceNames(projectId, handle) {
+  const names = [];
+  const room = currentRoom();
+  if (room && (!projectId || room.project === projectId)) {
+    for (const entry of room.roster || []) {
+      if (entry && entry.author) names.push(entry.author);
+    }
+  }
+  const owned = (state.owned && state.owned.owned) || [];
+  for (const agent of owned) {
+    if (!agent || !agent.handle) continue;
+    if (projectId && agent.project && agent.project !== projectId) continue;
+    names.push(agent.handle);
+  }
+  if (handle) names.push(handle);
+  return names;
+}
+
 function projectMaster(projectId) {
   const list = (state.owned && state.owned.owned) || [];
   return list.find((agent) => agent && agent.project === projectId && agent.role === 'master' && agent.state !== 'retired') || null;
@@ -7377,23 +7450,9 @@ function toolListNode(events) {
   );
 }
 
-function chatTurnBodyNode(text) {
-  const node = el('p', { class: 'chat-turn-body' });
-  let cursor = 0;
-  for (const token of linkTokens(text)) {
-    if (token.start < cursor) continue;
-    if (token.start > cursor) node.appendChild(document.createTextNode(text.slice(cursor, token.start)));
-    node.appendChild(
-      el(
-        'a',
-        { class: 'message-link', href: token.url, target: '_blank', rel: 'noopener noreferrer', title: token.url },
-        text.slice(token.start, token.end)
-      )
-    );
-    cursor = token.end;
-  }
-  if (cursor < text.length) node.appendChild(document.createTextNode(text.slice(cursor)));
-  return node;
+function chatTurnBodyNode(text, handle) {
+  const agent = handle && state.ownedMap ? state.ownedMap[handle] : null;
+  return renderRichText(text, 'chat-turn-body', projectVoiceNames(agent && agent.project, handle));
 }
 
 function chatTurnNode(turn, handle) {
@@ -7414,7 +7473,7 @@ function chatTurnNode(turn, handle) {
       el('time', { class: 'chat-turn-time', datetime: turn.at, title: fullTime(turn.at) }, relativeTime(turn.at)),
       turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
     ),
-    chatTurnBodyNode(turn.text || (role === 'assistant' ? '(no text reply)' : ''))
+    chatTurnBodyNode(turn.text || (role === 'assistant' ? '(no text reply)' : ''), handle)
   );
 }
 
@@ -8058,12 +8117,42 @@ function masterGitCommand(text, hasAttachments) {
   return raw === 'push' || raw === 'pull' ? raw : '';
 }
 
+function renderMasterHighlight() {
+  const overlay = $('#master-highlight');
+  const input = $('#master-input');
+  const dots = $('#master-voice-dots');
+  if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
+  const text = input.value || '';
+  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const names = projectVoiceNames(master && master.project, master && master.handle);
+  const tokens = mentionTokens(text, mentionNameLookup(names));
+  clear(overlay);
+  let cursor = 0;
+  for (const token of tokens) {
+    if (token.start > cursor) overlay.appendChild(document.createTextNode(text.slice(cursor, token.start)));
+    overlay.appendChild(el('mark', { class: 'mention-mark' }, text.slice(token.start, token.end)));
+    cursor = token.end;
+  }
+  if (cursor < text.length) overlay.appendChild(document.createTextNode(text.slice(cursor)));
+  if (dots) overlay.appendChild(dots);
+  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
+  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+}
+
+function syncMasterHighlightScroll() {
+  const overlay = $('#master-highlight');
+  const input = $('#master-input');
+  if (!overlay || !input) return;
+  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
+  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+}
+
 async function handleMasterSend(event) {
   if (event) event.preventDefault();
   const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
   if (!master || state.masterSending) return;
   const extras = state.masterExtras;
-  if (extras) extras.stopVoice();
+  if (extras && extras.requestVoiceStopForSend(() => handleMasterSend())) return;
   const input = $('#master-input');
   const text = ((input && input.value) || '').trim();
   const errorEl = $('#master-error');
@@ -8552,11 +8641,11 @@ function closePromptDialog() {
 }
 
 async function handlePromptSubmit(event) {
-  event.preventDefault();
+  if (event) event.preventDefault();
   if (state.promptingOwned) return;
   const handle = state.promptHandle;
   const extras = state.promptExtras;
-  if (extras) extras.stopVoice();
+  if (extras && extras.requestVoiceStopForSend(() => handlePromptSubmit())) return;
   const input = $('#prompt-text');
   const text = ((input && input.value) || '').trim();
   const errorEl = $('#prompt-error');
@@ -10141,6 +10230,12 @@ function bindSwarmEvents() {
         const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
         return (master && master.room) || '';
       },
+      voiceNames: () => {
+        const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+        return projectVoiceNames(master && master.project, master && master.handle);
+      },
+      voiceDots: $('#master-voice-dots'),
+      voiceWrap: $('#master-input-wrap'),
       onError: (message) => {
         const error = $('#master-error');
         if (!error) return;
@@ -10148,6 +10243,8 @@ function bindSwarmEvents() {
         error.hidden = false;
       },
     });
+    masterInput.addEventListener('input', renderMasterHighlight);
+    masterInput.addEventListener('scroll', syncMasterHighlightScroll);
     masterInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -10248,6 +10345,10 @@ function bindSwarmEvents() {
       roomId: () => {
         const agent = state.ownedMap[state.promptHandle];
         return (agent && agent.room) || '';
+      },
+      voiceNames: () => {
+        const agent = state.ownedMap[state.promptHandle];
+        return projectVoiceNames(agent && agent.project, state.promptHandle);
       },
       onError: (message) => {
         const error = $('#prompt-error');
