@@ -174,6 +174,13 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL                 -- JSON; secrets never go here
 );
+CREATE TABLE IF NOT EXISTS project_agent_links (
+  project TEXT NOT NULL,              -- project id
+  handle TEXT NOT NULL,               -- external board author linked to rooms
+  rooms TEXT NOT NULL DEFAULT '[]',   -- JSON list of room ids
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project, handle)
+);
 """ + CLAIMS_TABLE
 
 # columns added after 1.0.0; the CLI creates the 1.0.0 shape, so add them lazily
@@ -1210,6 +1217,47 @@ def _owned_handle_reserved(con: sqlite3.Connection, author: str) -> bool:
     return row is not None and row["state"] != "retired"
 
 
+def _owned_handle_known(con: sqlite3.Connection, author: str) -> bool:
+    return con.execute("SELECT 1 FROM owned_agents WHERE handle = ?", (author,)).fetchone() is not None
+
+
+def _external_linked_rooms(con: sqlite3.Connection, project: str, author: str):
+    """Explicit linked rooms for an external author, or None when no link row exists."""
+    row = con.execute(
+        "SELECT rooms FROM project_agent_links WHERE project = ? AND handle = ?",
+        (project, author),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        items = json.loads(row["rooms"] or "[]")
+    except (TypeError, ValueError):
+        items = []
+    if not isinstance(items, list):
+        items = []
+    valid = {
+        room["id"] for room in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
+    }
+    return [str(item) for item in items if str(item) in valid]
+
+
+def _check_room_access(
+    con: sqlite3.Connection, room: str, author: str, project: str | None = None
+) -> None:
+    """Block an external author from a project room outside its explicit linked rooms."""
+    if author == "human" or _owned_handle_known(con, author):
+        return
+    project_id = project if project is not None else _project_for_room(con, room)
+    if not project_id:
+        return
+    linked = _external_linked_rooms(con, project_id, author)
+    if linked is None or room in linked:
+        return
+    raise BoardError(
+        f'author "{author}" has no access to room {room}; ask the human to link it in the swarm panel'
+    )
+
+
 def _touch_member(
     con: sqlite3.Connection,
     room: str,
@@ -1231,6 +1279,7 @@ def _touch_member(
         raise BoardError(
             f'room {room} does not exist; create it with board_join(room="{room}", project="<project>")'
         )
+    _check_room_access(con, room, author, room_row["project"])
     con.execute(
         "INSERT INTO members (room, author, joined_at, seen_at, session) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(room, author) DO UPDATE SET seen_at = excluded.seen_at, session = excluded.session",
@@ -1262,7 +1311,12 @@ def _touch_project_members(
         "WHERE mb.author = ? AND r.project = ?",
         (author, project),
     ).fetchall()
+    linked = None
+    if author != "human" and not _owned_handle_known(con, author):
+        linked = _external_linked_rooms(con, project, author)
     for row in rows:
+        if linked is not None and row["room"] not in linked:
+            continue
         _touch_member(con, row["room"], author, session, takeover=False)
 
 
@@ -1399,6 +1453,12 @@ def _ensure_room_project(
     if exists is None:
         raise BoardError(f"project {project} does not exist; create it first")
     if author is not None:
+        if author != "human" and not _owned_handle_known(con, author):
+            linked = _external_linked_rooms(con, project, author)
+            if linked is not None and not linked:
+                raise BoardError(
+                    f'author "{author}" has no linked rooms in project {project}; ask the human to link rooms in the swarm panel'
+                )
         _touch_project_members(con, project, author, session, takeover)
     return project
 
@@ -2096,6 +2156,18 @@ def _project_inbox(
             raise BoardError(
                 f'room {room_hint} does not exist; create it with board_join(room="{room_hint}", project="{project}")'
             )
+        if author != "human" and not _owned_handle_known(con, author):
+            linked = _external_linked_rooms(con, project, author)
+            if linked is not None:
+                if room_hint is not None and room_hint not in linked:
+                    raise BoardError(
+                        f'author "{author}" has no access to room {room_hint}; ask the human to link it in the swarm panel'
+                    )
+                room_ids = [rid for rid in room_ids if rid in linked]
+                if not room_ids:
+                    raise BoardError(
+                        f'author "{author}" has no linked rooms in project {project}; ask the human to link rooms in the swarm panel'
+                    )
 
         remaining = limit
         more = False

@@ -1610,6 +1610,26 @@ class MasterService:
             lambda con: [dict(row) for row in con.execute(sql, tuple(params))]
         )
 
+    def set_room(self, handle: Any, room: Any) -> dict[str, Any]:
+        """Change an owned agent's home room (must be a room in its project)."""
+        handle = self._norm(self.board._normalise_author, handle)
+        room = self._norm(self.board._normalise_room, room)
+        with self._lock:
+            current = self._get_agent(handle)
+            if current.get("state") == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            self._project_and_room(current["project"], room)
+            if handle in self._active or handle in self._waking:
+                raise MasterServiceError(
+                    f"@{handle} is busy — wait for its turn to end, then change its room", 409
+                )
+
+            def save(con):
+                con.execute("UPDATE owned_agents SET room = ? WHERE handle = ?", (room, handle))
+
+            self.board._write(save)
+            return self.agent_view(self._get_agent(handle))
+
     def spawn(
         self,
         project: Any,

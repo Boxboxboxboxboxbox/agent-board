@@ -167,6 +167,36 @@ const state = {
   swarmOpen: false,
   swarmProject: '',
   swarmSig: '',
+  controlOpen: false,
+  controlProject: '',
+  controlSig: '',
+  controlMode: 'chat',
+  externalProject: '',
+  externalAgents: null,
+  externalError: '',
+  externalFetching: false,
+  externalBusy: '',
+  externalConnectHandle: '',
+  externalConfirmDelete: '',
+  ownedRoomBusy: '',
+  git: {
+    project: '',
+    status: null,
+    branches: [],
+    log: [],
+    logDetail: null,
+    diff: null,
+    auth: null,
+    loading: false,
+    error: '',
+    busy: '',
+    output: '',
+    confirmDiscard: '',
+    confirmBranch: '',
+    commitMessage: '',
+    initVisibility: 'private',
+  },
+  terminal: { command: '', running: false, result: null, error: '' },
   owned: null,
   ownedMap: {},
   ownedError: '',
@@ -593,12 +623,22 @@ function readHashSwarm() {
   }
 }
 
+function readHashControl() {
+  const raw = window.location.hash || '';
+  if (!raw.startsWith('#control=')) return '';
+  try {
+    return decodeURIComponent(raw.slice('#control='.length));
+  } catch (err) {
+    return '';
+  }
+}
+
 function readHashProviders() {
   return (window.location.hash || '') === '#providers';
 }
 
 function writeHash(room) {
-  if (state.brandOpen || state.swarmOpen || state.providersOpen) return;
+  if (state.brandOpen || state.swarmOpen || state.providersOpen || state.controlOpen) return;
   const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
   if (window.location.hash !== target) {
     history.replaceState(null, '', target);
@@ -1014,7 +1054,7 @@ function applyState(data) {
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
   if (state.tutorialOpen) renderTutorial();
-  if (state.swarmOpen || state.providersOpen || !state.owned) refreshOwned();
+  if (state.swarmOpen || state.providersOpen || state.controlOpen || !state.owned) refreshOwned();
 }
 
 // --------------------------------------------------------------------------- onboarding / room list
@@ -1114,7 +1154,7 @@ function syncProjectSelects(projects) {
 }
 
 function buildRoomItem(room) {
-  const active = !state.swarmOpen && room.id === state.selectedRoom;
+  const active = !state.swarmOpen && !state.controlOpen && room.id === state.selectedRoom;
   const detail =
     room.purpose || `${room.members || 1} member${(room.members || 1) === 1 ? '' : 's'}`;
   return el(
@@ -1182,7 +1222,37 @@ function buildRoomItem(room) {
   );
 }
 
+function buildControlRoomItem(project, active) {
+  const label = project.name || project.id;
+  return el(
+    'li',
+    {},
+    el(
+      'button',
+      {
+        type: 'button',
+        class: `room-item control-room-item${active ? ' is-active' : ''}`,
+        'aria-current': active ? 'true' : null,
+        title: `Control room for ${label}`,
+        onclick: () => openControl(project.id),
+      },
+      el(
+        'span',
+        { class: 'room-item-top' },
+        el('span', { class: 'room-hash control-room-icon', 'aria-hidden': 'true' }, icon('terminal', 'icon icon-sm')),
+        el('span', { class: 'room-name' }, 'Control room')
+      ),
+      el(
+        'span',
+        { class: 'room-meta-line' },
+        el('span', { class: 'room-purpose' }, 'Master chat, git and terminal')
+      )
+    )
+  );
+}
+
 function renderRooms(rooms, projects = []) {
+  if (state.controlOpen === undefined) state.controlOpen = false;
   const datalist = $('#room-options');
   if (datalist) {
     clear(datalist);
@@ -1219,6 +1289,7 @@ function renderRooms(rooms, projects = []) {
       project.purpose,
       project.root_path,
       state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
+      state.controlOpen && state.controlProject === project.id ? 'control-open' : '',
       state.owned
         ? projectOwnedAgents(project.id).map((agent) => [agent.handle, ownedEffective(agent).state]).join(',')
         : 'loading',
@@ -1249,6 +1320,7 @@ function renderRooms(rooms, projects = []) {
     const meta = project.purpose || '';
     const roomsId = `project-rooms-${project.id}`;
     const roomList = el('ul', { class: 'room-list', id: roomsId, hidden: collapsed || null });
+    roomList.appendChild(buildControlRoomItem(project, state.controlOpen && state.controlProject === project.id));
     for (const room of project.rooms || []) {
       roomList.appendChild(buildRoomItem(room));
     }
@@ -1387,6 +1459,12 @@ function selectRoom(roomId) {
     state.swarmOpen = false;
     applySwarmView();
   }
+  if (state.controlOpen) {
+    state.controlOpen = false;
+    state.controlSig = '';
+    stopMasterPoll();
+    applyControlView();
+  }
   if (state.providersOpen) {
     state.providersOpen = false;
     state.providersReturn = null;
@@ -1445,6 +1523,7 @@ function render() {
   const rooms = data.rooms || [];
   const hasRooms = rooms.length > 0;
   const swarmActive = Boolean(state.swarmOpen);
+  const controlActive = Boolean(state.controlOpen);
   const providersActive = Boolean(state.providersOpen);
 
   const projects = Array.isArray(data.projects) ? data.projects : [];
@@ -1457,10 +1536,12 @@ function render() {
   const onboarding = $('#onboarding');
   const dashboard = $('#dashboard');
   const swarmView = $('#swarm-view');
+  const controlView = $('#control-view');
   const providersView = $('#providers-view');
-  onboarding.hidden = hasRooms || swarmActive || providersActive;
-  dashboard.hidden = !hasRooms || !room || swarmActive || providersActive;
+  onboarding.hidden = hasRooms || swarmActive || controlActive || providersActive;
+  dashboard.hidden = !hasRooms || !room || swarmActive || controlActive || providersActive;
   if (swarmView) swarmView.hidden = !swarmActive;
+  if (controlView) controlView.hidden = !controlActive;
   if (providersView) providersView.hidden = !providersActive;
 
   if (providersActive) {
@@ -1469,6 +1550,10 @@ function render() {
   }
   if (swarmActive) {
     renderSwarm();
+    return;
+  }
+  if (controlActive) {
+    renderControl();
     return;
   }
   if (!hasRooms || !room) {
@@ -1495,7 +1580,7 @@ function renderTopbar(room, hasRooms) {
   const swarmBackBtn = $('#swarm-back-btn');
   const swarmSub = $('#swarm-subtitle');
   const setSwarmControls = (mode) => {
-    if (swarmOpenBtn) swarmOpenBtn.hidden = mode !== 'room';
+    if (swarmOpenBtn) swarmOpenBtn.hidden = mode !== 'room' && mode !== 'control';
     if (swarmBackBtn) swarmBackBtn.hidden = mode !== 'swarm';
     if (swarmSub) swarmSub.hidden = mode !== 'swarm';
   };
@@ -1516,6 +1601,24 @@ function renderTopbar(room, hasRooms) {
     purpose.title = purpose.textContent;
     if (editPurpose) editPurpose.hidden = true;
     document.title = 'Providers · agent-board';
+    return;
+  }
+
+  if (state.controlOpen) {
+    const projects = projectList();
+    const project = projects.find((item) => item.id === state.controlProject) || projects[0] || null;
+    const label = (project && (project.name || project.id)) || state.controlProject || 'Project';
+    eyebrow.textContent = 'Control room';
+    title.textContent = label;
+    const parts = [project && project.root_path, project && project.purpose].filter(Boolean);
+    purpose.textContent = parts.length ? parts.join(' · ') : 'Master chat, git manager and terminal for this project.';
+    purpose.title = purpose.textContent;
+    if (editPurpose) editPurpose.hidden = true;
+    const openLabel = $('#swarm-open-label');
+    if (openLabel) openLabel.textContent = `Swarm: ${label}`;
+    if (swarmOpenBtn) swarmOpenBtn.title = `Open swarm manager for ${label}`;
+    setSwarmControls('control');
+    document.title = `Control room · ${label} · agent-board`;
     return;
   }
 
@@ -3775,7 +3878,8 @@ function voiceNamePattern(name) {
     if (/[-\s_]/.test(ch)) piece = '(?:[-_]\\s*|\\s+dash\\s+|\\s+)';
     else if (/[0-9]/.test(ch)) {
       const word = VOICE_NUMBER_WORDS[ch];
-      piece = word ? `(?:${ch}|${word})` : ch;
+      const words = word ? `(?:${ch}|${word})` : ch;
+      piece = `(?:(?:number|no\\.?)\\s+${words}|${words})`;
     } else piece = escapeRegExp(ch);
     if (index < chars.length - 1 && !/[-\s_]/.test(ch)) piece += '\\s*';
     parts.push(piece);
@@ -5384,9 +5488,15 @@ const TUTORIAL_STEPS = [
   },
   {
     id: 'swarm',
-    title: 'Start a swarm',
-    summary: 'Owned agents work per project. Add a master agent or workers from the swarm manager.',
-    copy: 'Click Swarm to open the swarm manager. Spawn a master agent to coordinate work, or add workers that wake when they get mail.',
+    title: 'Split swarm: owned and external',
+    summary: 'The swarm manager has two side-by-side panels: Owned agents and External agents.',
+    copy: 'Owned agents are spawned and disconnected here: each card shows state, provider, home room and tokens, with room access (the master sees all project rooms automatically). External agents are board authors not owned by this swarm: the checkmarks show and set which rooms they can use (click a room to grant or revoke access), Come back online copies the idle command for the linked rooms, and Disconnect revokes all room links for the project.',
+  },
+  {
+    id: 'control',
+    title: 'Open the control room',
+    summary: 'Each project has a Control room above its rooms for master chat, git and terminal.',
+    copy: 'Click Control room in the project room list. The left panel is the master chat with voice typing, braille dots and the push/pull shortcuts. The right panel is the git manager: branch chip, branches, changes with diffs, commit/commit+push, push/pull, history and the git setup/auth help. Toggle Terminal in the master chat header to run a one-shot command.',
   },
 ];
 
@@ -5446,17 +5556,30 @@ function tutorialCopy(step) {
         : 'The prompt needs a room to connect to.',
     };
   }
-  const owned = project ? projectOwnedAgents(project.id) : [];
+  if (step === 3) {
+    const owned = project ? projectOwnedAgents(project.id) : [];
+    const external = project && state.externalProject === project.id && Array.isArray(state.externalAgents) ? state.externalAgents : null;
+    return {
+      status: !projects.length
+        ? 'No projects yet. Create a project first.'
+        : `${owned.length} owned agent${owned.length === 1 ? '' : 's'} in ${projectLabel}${external ? ` and ${external.length} external agent${external.length === 1 ? '' : 's'}` : ''}.`,
+      actionLabel: projects.length ? 'Open swarm' : 'Create project first',
+      actionHint: projects.length
+        ? `Click the highlighted button, or open the swarm for ${projectLabel} from here.`
+        : 'The swarm works per project.',
+    };
+  }
+  const room = project ? tutorialTargetRoom(project.id) : null;
   return {
     status: !projects.length
       ? 'No projects yet. Create a project first.'
-      : owned.length
-        ? `${owned.length} owned agent${owned.length === 1 ? '' : 's'} in ${projectLabel}.`
-        : `No owned agents in ${projectLabel} yet.`,
-    actionLabel: projects.length ? 'Open swarm' : 'Create project first',
+      : room
+        ? `Control room is ready for ${projectLabel} (#control=${project.id}).`
+        : `${projectLabel} has no rooms yet, but its control room still works.`,
+    actionLabel: projects.length ? 'Open control room' : 'Create project first',
     actionHint: projects.length
-      ? `Click the highlighted button, or open the swarm for ${projectLabel} from here.`
-      : 'The swarm works per project.',
+      ? `Click Control room in the sidebar under ${projectLabel}, or open it from here.`
+      : 'Control rooms live inside a project.',
   };
 }
 
@@ -5500,6 +5623,18 @@ function tutorialSwarmTarget() {
   return null;
 }
 
+function tutorialControlTarget() {
+  const group = tutorialProjectGroup();
+  if (group) {
+    expandProject(group.dataset.project);
+    const item = group.querySelector('.control-room-item');
+    if (isShownNode(item)) return { el: item, kind: 'control' };
+  }
+  const createProject = $('#onboard-create-project-btn');
+  if (isShownNode(createProject)) return { el: createProject, kind: 'project' };
+  return null;
+}
+
 function tutorialTargetForStep(step) {
   const projects = projectList();
   if (step === 0) {
@@ -5516,7 +5651,8 @@ function tutorialTargetForStep(step) {
     if (isShownNode(connect)) return { el: connect, kind: 'connect' };
     return tutorialRoomTarget();
   }
-  return tutorialSwarmTarget();
+  if (step === 3) return tutorialSwarmTarget();
+  return tutorialControlTarget();
 }
 
 function renderTutorial() {
@@ -5822,7 +5958,7 @@ function armTutorialFlow(kind) {
   const flow = {
     kind,
     fromStep: step,
-    nextStep: kind === 'project' ? 1 : kind === 'room' ? 2 : 3,
+    nextStep: kind === 'project' ? 1 : kind === 'room' ? 2 : kind === 'connect' ? 3 : 4,
     projectId: project ? project.id : '',
   };
   state.tutorialResume = flow;
@@ -5842,6 +5978,9 @@ function beginTutorialFlow(kind) {
   } else if (kind === 'swarm') {
     state.tutorialResume = null;
     openSwarm(flow.projectId);
+  } else if (kind === 'control') {
+    state.tutorialResume = null;
+    openControl(flow.projectId);
   }
 }
 
@@ -5867,8 +6006,13 @@ function runTutorialAction() {
     else beginTutorialFlow('connect');
     return;
   }
+  if (step === 3) {
+    if (!projects.length) beginTutorialFlow('project');
+    else beginTutorialFlow('swarm');
+    return;
+  }
   if (!projects.length) beginTutorialFlow('project');
-  else beginTutorialFlow('swarm');
+  else beginTutorialFlow('control');
 }
 
 function startBoardTutorial() {
@@ -5908,7 +6052,7 @@ function bindTutorialEvents() {
       const target = info && info.el;
       if (!target || !info.kind) return;
       if (!(event.target === target || target.contains(event.target))) return;
-      if (info.kind === 'swarm') closeTutorialDialog({ restoreFocus: false });
+      if (info.kind === 'swarm' || info.kind === 'control') closeTutorialDialog({ restoreFocus: false });
       else armTutorialFlow(info.kind);
     },
     true
@@ -6620,6 +6764,12 @@ function openProvidersView({ returnTo = '', focus = true } = {}) {
     state.swarmOpen = false;
     state.swarmSig = '';
     applySwarmView();
+  } else if (state.controlOpen) {
+    state.providersReturn = returnTo || 'control';
+    state.controlOpen = false;
+    state.controlSig = '';
+    stopMasterPoll();
+    applyControlView();
   } else if (returnTo) {
     state.providersReturn = returnTo;
   } else if (!state.providersOpen) {
@@ -6650,6 +6800,10 @@ function closeProvidersView() {
   applyProvidersView();
   if (returnTo === 'swarm' && state.swarmProject) {
     openSwarm(state.swarmProject);
+    return;
+  }
+  if (returnTo === 'control' && state.controlProject) {
+    openControl(state.controlProject);
     return;
   }
   const room = state.selectedRoom || readHashRoom();
@@ -6897,6 +7051,7 @@ async function refreshOwned() {
     state.ownedFetching = false;
   }
   if (state.data) render();
+  if (state.swarmOpen && state.swarmProject && !state.externalFetching) refreshProjectAgents(state.swarmProject);
 }
 
 function projectOwnedAgents(projectId) {
@@ -7043,6 +7198,12 @@ function openSwarm(projectId, { focus = true } = {}) {
     closeAllModelPickers();
     applyProvidersView();
   }
+  if (state.controlOpen) {
+    state.controlOpen = false;
+    state.controlSig = '';
+    stopMasterPoll();
+    applyControlView();
+  }
   const wasOpen = state.swarmOpen;
   state.swarmOpen = true;
   state.swarmProject = pid;
@@ -7053,9 +7214,12 @@ function openSwarm(projectId, { focus = true } = {}) {
   if (!wasOpen) {
     state.swarmSig = '';
     window.scrollTo(0, 0);
+    state.externalAgents = null;
+    state.externalProject = '';
   }
   if (state.data) render();
   refreshOwned();
+  refreshProjectAgents(pid);
   if (focus) {
     const main = $('#main');
     if (main) main.focus({ preventScroll: true });
@@ -7066,12 +7230,130 @@ function closeSwarm() {
   if (!state.swarmOpen) return;
   state.swarmOpen = false;
   state.swarmSig = '';
-  stopMasterPoll();
   applySwarmView();
   const room = state.selectedRoom || readHashRoom();
   const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
   if (window.location.hash !== target) history.replaceState(null, '', target);
   if (state.data) render();
+}
+
+function applyControlView() {
+  const open = Boolean(state.controlOpen);
+  const view = $('#control-view');
+  if (view) view.hidden = !open;
+  document.body.classList.toggle('is-control', open);
+}
+
+function applyControlPanelMode() {
+  const terminal = state.controlMode === 'terminal';
+  const toggle = $('#control-terminal-toggle');
+  if (toggle) {
+    toggle.setAttribute('aria-pressed', terminal ? 'true' : 'false');
+    toggle.title = terminal ? 'Back to master chat' : 'Switch to terminal';
+  }
+  const label = $('#control-terminal-toggle-label');
+  if (label) label.textContent = terminal ? 'Back to chat' : 'Terminal';
+  const term = $('#control-terminal');
+  if (term) term.hidden = !terminal;
+}
+
+function openControl(projectId, { focus = true } = {}) {
+  const projects = projectList();
+  const pid = String(
+    projectId ||
+      state.controlProject ||
+      (currentRoom() && currentRoom().project) ||
+      (projects[0] && projects[0].id) ||
+      ''
+  );
+  if (!pid) {
+    openProjectDialog();
+    showToast('Create a project first, then open its control room.', 'success');
+    return;
+  }
+  if (state.brandOpen) {
+    state.brandOpen = false;
+    applyBrandView();
+  }
+  if (state.providersOpen) {
+    state.providersOpen = false;
+    state.providersReturn = null;
+    closeAllModelPickers();
+    applyProvidersView();
+  }
+  if (state.swarmOpen) {
+    state.swarmOpen = false;
+    state.swarmSig = '';
+    applySwarmView();
+  }
+  const changed = !state.controlOpen || state.controlProject !== pid;
+  state.controlOpen = true;
+  state.controlProject = pid;
+  closeSidebar({ restoreFocus: false });
+  applyControlView();
+  const target = `#control=${encodeURIComponent(pid)}`;
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (changed) {
+    state.controlSig = '';
+    state.controlMode = 'chat';
+    if (state.masterExtras) state.masterExtras.reset();
+    state.masterHandle = '';
+    state.terminal.result = null;
+    state.terminal.error = '';
+    window.scrollTo(0, 0);
+    applyControlPanelMode();
+    loadGit(pid);
+  }
+  if (state.data) render();
+  else {
+    renderControl();
+  }
+  refreshOwned();
+  if (focus) {
+    const main = $('#main');
+    if (main) main.focus({ preventScroll: true });
+  }
+}
+
+function closeControl() {
+  if (!state.controlOpen) return;
+  state.controlOpen = false;
+  state.controlSig = '';
+  stopMasterPoll();
+  applyControlView();
+  const room = state.selectedRoom || readHashRoom();
+  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
+  if (window.location.hash !== target) history.replaceState(null, '', target);
+  if (state.data) render();
+}
+
+function controlProjectId() {
+  return state.controlOpen ? state.controlProject : '';
+}
+
+function controlMaster() {
+  const pid = controlProjectId();
+  return pid ? projectMaster(pid) : null;
+}
+
+function renderControl() {
+  if (!state.controlOpen) return;
+  const projects = projectList();
+  let pid = state.controlProject || '';
+  let project = projects.find((item) => item.id === pid) || null;
+  if (!project) {
+    project = projects[0] || null;
+    if (project) {
+      pid = project.id;
+      state.controlProject = pid;
+    }
+  }
+  if (!project) return;
+  applyControlPanelMode();
+  renderMasterDock(pid);
+  renderTerminal();
+  renderGitPanel();
+  if (state.git.project !== pid && !state.git.loading) loadGit(pid);
 }
 
 function providerReady(info) {
@@ -7141,15 +7423,17 @@ function renderSwarm() {
   const usage = (payload && payload.usage) || { tokens_hour: 0, tokens_per_hour: 0 };
   const providers = (payload && payload.providers) || {};
   const agents = ((payload && payload.owned) || []).filter((agent) => agent && agent.project === pid && agent.state !== 'retired');
+  const externalCount = state.externalProject === pid && Array.isArray(state.externalAgents) ? state.externalAgents.length : null;
   const subParts = [
     `${agents.length} owned agent${agents.length === 1 ? '' : 's'}`,
+    externalCount === null ? '' : `${externalCount} external agent${externalCount === 1 ? '' : 's'}`,
     running ? 'master service running' : 'master service not running',
-  ];
+  ].filter(Boolean);
   const signature = JSON.stringify([
     pid, label, project.root_path || '', project.purpose || '',
     usage, providers, agents, state.ownedError, running, Boolean(payload),
   ]);
-  renderMasterDock(pid);
+  renderExternalAgents(pid);
   if (signature === state.swarmSig) return;
   state.swarmSig = signature;
 
@@ -7264,10 +7548,13 @@ function renderSwarmAgents(agents, running, projectId) {
     const tokens = Number(agent.tokens_hour) || 0;
     const providerName = agent.provider || 'unknown';
     const modelName = agent.model ? modelDisplayName(agent.provider, agent.model) : 'default model';
+    const isMaster = agent.role === 'master';
     const stats = [
       ['Tokens this hour', formatTokens(tokens), tokens ? 'is-accent' : ''],
-      ['Room', agent.room ? `#${agent.room}` : '—', ''],
-      ['Spawned by', agent.spawned_by ? (agent.spawned_by === HUMAN ? 'human' : `@${agent.spawned_by}`) : '—', ''],
+      ['Provider', providerName, ''],
+      isMaster
+        ? ['Room access', 'All project rooms', '']
+        : ['Home room', agent.room ? `#${agent.room}` : '—', ''],
       ['Last run', agent.last_run_at ? relativeTime(agent.last_run_at) : 'never', ''],
     ];
     const stateBadge = el(
@@ -7333,6 +7620,31 @@ function renderSwarmAgents(agents, running, projectId) {
         agent.last_error
           ? el('p', { class: 'owned-error', title: 'Last provider error' }, `Last error: ${String(agent.last_error).slice(0, 400)}`)
           : null,
+        isMaster
+          ? null
+          : el(
+              'div',
+              { class: 'owned-room-access' },
+              el('label', { class: 'owned-room-label', for: `owned-room-${agent.handle}` }, 'Room access'),
+              (() => {
+                const rooms = projectRooms(projectId);
+                const select = el('select', {
+                  class: 'owned-room-select',
+                  id: `owned-room-${agent.handle}`,
+                  'aria-label': `Home room for @${agent.handle}`,
+                  disabled: state.ownedRoomBusy === agent.handle ? true : null,
+                });
+                for (const room of rooms) {
+                  const roomId = room.id || room;
+                  select.appendChild(el('option', { value: roomId, selected: roomId === agent.room ? true : null }, `#${roomId}`));
+                }
+                if (agent.room && !rooms.some((room) => (room.id || room) === agent.room)) {
+                  select.appendChild(el('option', { value: agent.room, selected: true }, `#${agent.room}`));
+                }
+                select.addEventListener('change', () => updateOwnedRoom(agent.handle, select.value));
+                return select;
+              })()
+            ),
         el(
           'div',
           { class: 'agent-actions' },
@@ -7340,39 +7652,838 @@ function renderSwarmAgents(agents, running, projectId) {
             'button',
             {
               type: 'button',
-              class: 'btn btn-secondary',
-              disabled: promptBlocked ? true : null,
-              title: promptBlocked || `Send a prompt to @${agent.handle}`,
-              onclick: (event) => openPromptDialog(agent.handle, event.currentTarget),
-            },
-            icon('send'),
-            el('span', {}, 'Prompt')
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-secondary',
-              title: `Full chat history of @${agent.handle}`,
-              onclick: (event) => openHistoryDialog(agent.handle, event.currentTarget),
-            },
-            icon('clock'),
-            el('span', {}, 'History')
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
               class: 'btn btn-secondary owned-retire-btn',
-              title: `Retire @${agent.handle}`,
+              title: `Disconnect @${agent.handle}`,
               onclick: (event) => openRetireOwnedDialog(agent.handle, event.currentTarget),
             },
-            icon('stop'),
-            el('span', {}, 'Retire')
+            icon('trash'),
+            el('span', {}, 'Disconnect')
           )
         )
       )
     );
+  }
+}
+
+// --------------------------------------------------------------------------- control room: terminal + git manager
+
+function renderTerminal() {
+  const out = $('#terminal-output');
+  if (!out) return;
+  clear(out);
+  const term = state.terminal;
+  const errorEl = $('#terminal-error');
+  if (errorEl) {
+    errorEl.hidden = !term.error;
+    errorEl.textContent = term.error || '';
+  }
+  if (term.running) {
+    out.appendChild(el('div', { class: 'terminal-empty' }, 'Running…'));
+    return;
+  }
+  if (!term.result) {
+    out.appendChild(el('div', { class: 'terminal-empty' }, 'Run a command in the project folder. Output, exit code and duration show here.'));
+    return;
+  }
+  const result = term.result;
+  const exit = Number(result.exit_code);
+  out.appendChild(
+    el(
+      'div',
+      { class: 'terminal-meta' },
+      el('span', { class: `terminal-exit ${exit === 0 ? 'is-ok' : 'is-bad'}` }, `exit ${result.exit_code === null || result.exit_code === undefined ? '—' : result.exit_code}`),
+      result.cwd ? el('span', {}, `cwd ${result.cwd}`) : null,
+      el('span', {}, `${Math.round(Number(result.duration_ms) || 0)} ms`)
+    )
+  );
+  const pre = el('pre', { class: 'terminal-pre' });
+  pre.textContent = result.output || '(no output)';
+  out.appendChild(pre);
+}
+
+function showTerminalPanel(terminal) {
+  state.controlMode = terminal ? 'terminal' : 'chat';
+  applyControlPanelMode();
+  const pid = state.controlProject;
+  if (pid) renderMasterDock(pid);
+  if (terminal) {
+    renderTerminal();
+    window.setTimeout(() => {
+      const input = $('#terminal-input');
+      if (input) input.focus();
+    }, 0);
+  } else {
+    window.setTimeout(() => {
+      const input = $('#master-input');
+      if (input) input.focus();
+    }, 0);
+  }
+}
+
+async function runTerminalCommand(event) {
+  if (event) event.preventDefault();
+  if (state.terminal.running) return;
+  const pid = state.controlProject;
+  const input = $('#terminal-input');
+  const command = ((input && input.value) || '').trim();
+  state.terminal.error = '';
+  if (!pid) return;
+  if (!command) {
+    state.terminal.error = 'Write a command first.';
+    renderTerminal();
+    if (input) input.focus();
+    return;
+  }
+  state.terminal.command = command;
+  state.terminal.running = true;
+  state.terminal.result = null;
+  const button = $('#terminal-run');
+  setButtonBusy(button, true, 'Running…');
+  if (input) input.disabled = true;
+  renderTerminal();
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(pid)}/terminal/run`, {
+      method: 'POST',
+      body: { command },
+    });
+    state.terminal.result = result || null;
+    if (input) input.value = '';
+  } catch (err) {
+    state.terminal.error = err.message || 'Could not run the command.';
+  } finally {
+    state.terminal.running = false;
+    setButtonBusy(button, false);
+    if (input) input.disabled = false;
+    renderTerminal();
+    if (input) input.focus();
+  }
+}
+
+function gitProject() {
+  return state.controlProject || state.git.project || '';
+}
+
+function gitRoute(projectId, suffix) {
+  return `/api/projects/${encodeURIComponent(projectId)}/git${suffix}`;
+}
+
+function gitResetState(projectId) {
+  state.git = {
+    project: projectId || '',
+    status: null,
+    branches: [],
+    log: [],
+    logDetail: null,
+    diff: null,
+    auth: null,
+    loading: false,
+    error: '',
+    busy: '',
+    output: '',
+    confirmDiscard: '',
+    confirmBranch: '',
+    commitMessage: '',
+    initVisibility: 'private',
+  };
+}
+
+let gitLoadToken = 0;
+
+async function loadGit(projectId, { silent = false } = {}) {
+  const pid = projectId || gitProject();
+  if (!pid) return;
+  if (state.git.project !== pid) gitResetState(pid);
+  const token = ++gitLoadToken;
+  state.git.loading = true;
+  if (!silent) state.git.error = '';
+  renderGitPanel();
+  try {
+    const status = await api(gitRoute(pid, '/status'));
+    if (token !== gitLoadToken || gitProject() !== pid) return;
+    state.git.status = status || null;
+    const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
+    const results = await Promise.all([
+      repo ? api(gitRoute(pid, '/branches')).catch(() => null) : Promise.resolve(null),
+      repo ? api(gitRoute(pid, '/log?limit=30')).catch(() => null) : Promise.resolve(null),
+      api(gitRoute(pid, '/auth')).catch(() => null),
+    ]);
+    if (token !== gitLoadToken || gitProject() !== pid) return;
+    state.git.branches = results[0] && Array.isArray(results[0].branches) ? results[0].branches : [];
+    state.git.log = results[1] && Array.isArray(results[1].commits) ? results[1].commits : [];
+    state.git.auth = results[2] || null;
+    state.git.error = '';
+  } catch (err) {
+    if (token !== gitLoadToken || gitProject() !== pid) return;
+    state.git.error = err.message || 'Could not load git status.';
+  } finally {
+    if (token === gitLoadToken) state.git.loading = false;
+  }
+  renderGitPanel();
+}
+
+async function gitAction(key, suffix, options, onDone) {
+  const pid = gitProject();
+  if (!pid || state.git.busy) return;
+  state.git.busy = key;
+  state.git.error = '';
+  renderGitPanel();
+  try {
+    const result = await api(gitRoute(pid, suffix), options);
+    const output = result && (result.output || '');
+    const extra = result && result.auth_needed && Array.isArray(result.help) ? result.help : [];
+    const joined = [output, ...extra].filter(Boolean).join('\n');
+    if (joined) state.git.output = String(joined);
+    if (result && (result.ok === false || result.success === false)) state.git.error = joined || 'Git action failed.';
+    else state.git.error = '';
+    if (onDone) onDone(result);
+  } catch (err) {
+    state.git.error = '';
+    state.git.output = err.message || 'Git action failed.';
+    showToast(err.message || 'Git action failed.', 'error');
+  } finally {
+    state.git.busy = '';
+  }
+  await loadGit(pid, { silent: true });
+}
+
+function gitStage(paths) {
+  return gitAction('stage', '/stage', { method: 'POST', body: { paths } });
+}
+
+function gitUnstage(paths) {
+  return gitAction('unstage', '/unstage', { method: 'POST', body: { paths } });
+}
+
+async function gitDiscard(path) {
+  if (state.git.confirmDiscard !== path) {
+    state.git.confirmDiscard = path;
+    renderGitPanel();
+    return;
+  }
+  state.git.confirmDiscard = '';
+  await gitAction('discard', '/discard', { method: 'POST', body: { path } });
+}
+
+async function gitCommit(push) {
+  const message = String(state.git.commitMessage || '').trim();
+  if (!message) {
+    showToast('Write a commit message first.', 'error');
+    const box = $('#git-commit-message');
+    if (box) box.focus();
+    return;
+  }
+  await gitAction(push ? 'commit-push' : 'commit', '/commit', { method: 'POST', body: { message, push: Boolean(push) } }, () => {
+    state.git.commitMessage = '';
+    const box = $('#git-commit-message');
+    if (box) box.value = '';
+  });
+}
+
+function gitPush() {
+  return gitAction('push', '/push', { method: 'POST', body: {} });
+}
+
+function gitPull() {
+  return gitAction('pull', '/pull', { method: 'POST', body: {} });
+}
+
+function gitCheckout(branch) {
+  return gitAction('checkout', '/checkout', { method: 'POST', body: { branch } });
+}
+
+async function gitCreateBranch() {
+  const input = $('#git-new-branch');
+  const name = ((input && input.value) || '').trim();
+  if (!name) {
+    showToast('Enter a branch name first.', 'error');
+    if (input) input.focus();
+    return;
+  }
+  await gitAction('branch-create', '/branch-create', { method: 'POST', body: { name, checkout: true } }, () => {
+    if (input) input.value = '';
+  });
+}
+
+async function gitDeleteBranch(name) {
+  if (state.git.confirmBranch !== name) {
+    state.git.confirmBranch = name;
+    renderGitPanel();
+    return;
+  }
+  state.git.confirmBranch = '';
+  await gitAction('branch-delete', '/branch-delete', { method: 'POST', body: { name, force: false } });
+}
+
+async function gitShowDiff(path, staged) {
+  const pid = gitProject();
+  if (!pid) return;
+  try {
+    const result = await api(gitRoute(pid, `/diff?path=${encodeURIComponent(path)}${staged ? '&staged=1' : ''}`));
+    state.git.diff = { path, staged: Boolean(staged), diff: (result && result.diff) || '' };
+  } catch (err) {
+    showToast(err.message || 'Could not load the diff.', 'error');
+  }
+  renderGitPanel();
+}
+
+async function gitShowCommit(hash) {
+  const pid = gitProject();
+  if (!pid || !hash) return;
+  try {
+    const result = await api(gitRoute(pid, `/log/${encodeURIComponent(hash)}`));
+    state.git.logDetail = { hash, output: (result && result.output) || '' };
+  } catch (err) {
+    showToast(err.message || 'Could not load the commit.', 'error');
+  }
+  renderGitPanel();
+}
+
+function gitInit(visibility) {
+  state.git.initVisibility = visibility === 'public' ? 'public' : 'private';
+  return gitAction('init', '/init', { method: 'POST', body: { visibility: state.git.initVisibility, create_remote: true } });
+}
+
+function gitFileLetter(file) {
+  const raw = String((file && file.status) || '').trim();
+  if (file && file.untracked) return 'U';
+  if (raw) return raw.slice(0, 2);
+  return file && file.staged ? 'S' : 'M';
+}
+
+function gitHelpNode(auth) {
+  if (!auth) return null;
+  const steps = Array.isArray(auth.help) ? auth.help : [];
+  const gitCfg = auth.git || null;
+  const gh = auth.gh || null;
+  const notes = [];
+  if (gitCfg && gitCfg.configured === false) notes.push('Git user name or email is not set.');
+  if (gh && gh.installed === false) notes.push('GitHub CLI (gh) is not installed.');
+  else if (gh && gh.authed === false) notes.push('GitHub CLI (gh) is not signed in.');
+  if (!notes.length && !steps.length) return null;
+  const box = el('div', { class: 'git-help' });
+  if (notes.length) box.appendChild(el('p', { class: 'git-help-title' }, notes.join(' ')));
+  if (steps.length) {
+    const list = el('ol', { class: 'git-help-steps' });
+    for (const step of steps) {
+      const text = typeof step === 'string' ? step : step && (step.text || step.command || step.title || JSON.stringify(step));
+      if (text) list.appendChild(el('li', {}, String(text)));
+    }
+    box.appendChild(list);
+  }
+  return box;
+}
+
+function renderGitPanel() {
+  if (!state.controlOpen) return;
+  const pid = state.controlProject;
+  const body = $('#git-body');
+  const chip = $('#git-branch-chip');
+  const meta = $('#git-meta');
+  if (!body) return;
+  const git = state.git;
+  if (git.project !== pid) {
+    if (chip) chip.hidden = true;
+    clear(body);
+    return;
+  }
+  const status = git.status;
+  const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
+  if (meta) meta.textContent = status && status.root ? `Repository at ${status.root}` : 'Branches, changes, commits and push/pull for this project.';
+  const files = status && Array.isArray(status.files) ? status.files : [];
+  if (chip) {
+    if (repo && status) {
+      const bits = [status.detached ? `detached ${status.branch || ''}`.trim() : status.branch || 'no branch'];
+      if (status.upstream) bits.push(`→ ${status.upstream}`);
+      if (Number(status.ahead)) bits.push(`↑${status.ahead}`);
+      if (Number(status.behind)) bits.push(`↓${status.behind}`);
+      bits.push(`${files.length} change${files.length === 1 ? '' : 's'}`);
+      chip.textContent = bits.join(' ');
+      chip.hidden = false;
+    } else chip.hidden = true;
+  }
+  clear(body);
+  if (git.loading && !status) {
+    body.appendChild(el('div', { class: 'rail-empty git-loading' }, 'Loading git status…'));
+    return;
+  }
+  if (git.error && !status) {
+    body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+    body.appendChild(el('button', { type: 'button', class: 'btn btn-secondary btn-small', onclick: () => loadGit(pid) }, 'Retry'));
+    return;
+  }
+  if (!repo) {
+    body.appendChild(
+      el(
+        'div',
+        { class: 'git-setup' },
+        el('p', { class: 'git-setup-copy' }, 'This folder is not a git repository yet. Set it up as a private or public repository. A remote on GitHub needs the GitHub CLI (gh) signed in.'),
+        el(
+          'div',
+          { class: 'git-setup-actions' },
+          el(
+            'button',
+            { type: 'button', class: 'btn btn-primary btn-small', disabled: git.busy ? true : null, onclick: () => gitInit('private') },
+            icon('shield', 'icon icon-sm'),
+            el('span', {}, 'Set up private repo')
+          ),
+          el(
+            'button',
+            { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, onclick: () => gitInit('public') },
+            icon('external', 'icon icon-sm'),
+            el('span', {}, 'Set up public repo')
+          )
+        ),
+        gitHelpNode(git.auth) || el('p', { class: 'hint' }, 'Git auth looks ready.')
+      )
+    );
+    if (git.output) body.appendChild(el('pre', { class: 'git-output' }, git.output));
+    if (git.error) body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+    return;
+  }
+  const staged = files.filter((file) => file && file.staged);
+  const unstaged = files.filter((file) => file && (file.unstaged || file.untracked));
+  body.appendChild(
+    el(
+      'div',
+      { class: 'git-toolbar' },
+      el(
+        'div',
+        { class: 'git-toolbar-actions' },
+        el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, title: 'Push commits to the remote', onclick: () => gitPush() }, 'Push'),
+        el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, title: 'Pull from the remote', onclick: () => gitPull() }, 'Pull')
+      ),
+      git.busy ? el('span', { class: 'git-busy' }, `${git.busy}…`) : null
+    )
+  );
+  const authHelp = gitHelpNode(git.auth);
+  if (authHelp) body.appendChild(authHelp);
+
+  const branchBox = el('section', { class: 'git-section' });
+  branchBox.appendChild(el('h4', { class: 'git-section-title' }, 'Branches'));
+  const branches = Array.isArray(git.branches) && git.branches.length
+    ? git.branches
+    : status && status.branch
+      ? [{ name: status.branch, current: true, subject: '', hash: '' }]
+      : [];
+  if (!branches.length) branchBox.appendChild(el('p', { class: 'hint' }, 'No branches found.'));
+  for (const branch of branches) {
+    if (!branch || !branch.name) continue;
+    const current = Boolean(branch.current) || branch.name === status.branch;
+    const sub = [branch.short || branch.hash || '', branch.subject || ''].filter(Boolean).join(' · ');
+    branchBox.appendChild(
+      el(
+        'div',
+        { class: `git-branch-row${current ? ' is-current' : ''}` },
+        el(
+          'div',
+          { class: 'git-branch-info' },
+          el('span', { class: 'git-branch-name' }, branch.name, current ? el('span', { class: 'git-current-pill' }, 'current') : null),
+          sub ? el('span', { class: 'git-branch-sub', title: branch.subject || '' }, sub) : null
+        ),
+        el(
+          'div',
+          { class: 'git-branch-actions' },
+          !current
+            ? el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, title: `Switch to ${branch.name}`, onclick: () => gitCheckout(branch.name) }, 'Switch')
+            : null,
+          !current
+            ? el('button', { type: 'button', class: 'btn btn-ghost btn-small git-danger', disabled: git.busy ? true : null, title: `Delete branch ${branch.name}`, onclick: () => gitDeleteBranch(branch.name) }, git.confirmBranch === branch.name ? 'Confirm delete' : 'Delete')
+            : null
+        )
+      )
+    );
+  }
+  branchBox.appendChild(
+    el(
+      'div',
+      { class: 'git-branch-create' },
+      el('input', { type: 'text', class: 'git-new-branch', id: 'git-new-branch', maxlength: '100', placeholder: 'new-branch-name', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'New branch name' }),
+      el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy ? true : null, title: 'Create a branch and switch to it', onclick: () => gitCreateBranch() }, 'Create branch')
+    )
+  );
+  body.appendChild(branchBox);
+
+  const fileRow = (file, mode) => {
+    const path = file.path || '';
+    const row = el('div', { class: 'git-file-row' });
+    row.appendChild(
+      el(
+        'button',
+        { type: 'button', class: 'git-file-open', title: `Show diff for ${path}`, onclick: () => gitShowDiff(path, mode === 'staged') },
+        el('span', { class: 'git-file-status' }, gitFileLetter(file)),
+        el('span', { class: 'git-file-path' }, path)
+      )
+    );
+    const actions = el('div', { class: 'git-file-actions' });
+    if (mode === 'staged') {
+      actions.appendChild(el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitUnstage([path]) }, 'Unstage'));
+    } else {
+      actions.appendChild(el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitStage([path]) }, 'Stage'));
+      actions.appendChild(
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small git-danger', disabled: git.busy ? true : null, title: `Discard changes in ${path}`, onclick: () => gitDiscard(path) }, git.confirmDiscard === path ? 'Confirm discard' : 'Discard')
+      );
+    }
+    row.appendChild(actions);
+    return row;
+  };
+  const changesBox = el('section', { class: 'git-section' });
+  changesBox.appendChild(el('h4', { class: 'git-section-title' }, `Changes (${files.length})`));
+  if (staged.length) {
+    changesBox.appendChild(
+      el(
+        'div',
+        { class: 'git-changes-head' },
+        el('span', {}, `Staged (${staged.length})`),
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitUnstage(staged.map((file) => file.path)) }, 'Unstage all')
+      )
+    );
+    staged.forEach((file) => changesBox.appendChild(fileRow(file, 'staged')));
+  }
+  if (unstaged.length) {
+    changesBox.appendChild(
+      el(
+        'div',
+        { class: 'git-changes-head' },
+        el('span', {}, `Changes (${unstaged.length})`),
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small', disabled: git.busy ? true : null, onclick: () => gitStage(unstaged.map((file) => file.path)) }, 'Stage all')
+      )
+    );
+    unstaged.forEach((file) => changesBox.appendChild(fileRow(file, 'change')));
+  }
+  if (!files.length) changesBox.appendChild(el('p', { class: 'hint git-clean' }, 'Working tree clean.'));
+  body.appendChild(changesBox);
+
+  const commitBox = el('section', { class: 'git-section git-commit' });
+  commitBox.appendChild(el('h4', { class: 'git-section-title' }, 'Commit'));
+  const messageBox = el('textarea', { id: 'git-commit-message', class: 'git-commit-message', rows: '2', maxlength: '2000', placeholder: 'Commit message' });
+  messageBox.value = git.commitMessage || '';
+  messageBox.addEventListener('input', () => {
+    state.git.commitMessage = messageBox.value;
+  });
+  commitBox.appendChild(messageBox);
+  commitBox.appendChild(
+    el(
+      'div',
+      { class: 'git-commit-actions' },
+      el('button', { type: 'button', class: 'btn btn-primary btn-small', disabled: git.busy || !staged.length ? true : null, title: staged.length ? 'Commit staged changes' : 'Stage a file first', onclick: () => gitCommit(false) }, 'Commit'),
+      el('button', { type: 'button', class: 'btn btn-secondary btn-small', disabled: git.busy || !staged.length ? true : null, title: staged.length ? 'Commit staged changes and push' : 'Stage a file first', onclick: () => gitCommit(true) }, 'Commit + Push')
+    )
+  );
+  body.appendChild(commitBox);
+
+  if (git.diff) {
+    const diffBox = el('section', { class: 'git-section git-diff' });
+    diffBox.appendChild(
+      el(
+        'div',
+        { class: 'git-diff-head' },
+        el('h4', { class: 'git-section-title' }, `Diff · ${git.diff.path}${git.diff.staged ? ' (staged)' : ''}`),
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => { state.git.diff = null; renderGitPanel(); } }, 'Close')
+      )
+    );
+    const pre = el('pre', { class: 'git-diff-pre' });
+    pre.textContent = git.diff.diff || '(no diff)';
+    diffBox.appendChild(pre);
+    body.appendChild(diffBox);
+  }
+
+  if (git.output) {
+    const outBox = el('section', { class: 'git-section git-output-section' });
+    outBox.appendChild(
+      el(
+        'div',
+        { class: 'git-diff-head' },
+        el('h4', { class: 'git-section-title' }, 'Output'),
+        el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => { state.git.output = ''; renderGitPanel(); } }, 'Clear')
+      )
+    );
+    const pre = el('pre', { class: 'git-output' });
+    pre.textContent = git.output;
+    outBox.appendChild(pre);
+    body.appendChild(outBox);
+  }
+
+  const historyBox = el('section', { class: 'git-section' });
+  historyBox.appendChild(el('h4', { class: 'git-section-title' }, `History (${git.log.length})`));
+  if (!git.log.length) historyBox.appendChild(el('p', { class: 'hint' }, 'No commits yet.'));
+  for (const commit of git.log) {
+    if (!commit) continue;
+    const hash = commit.hash || commit.short || '';
+    const active = git.logDetail && git.logDetail.hash === hash;
+    historyBox.appendChild(
+      el(
+        'button',
+        { type: 'button', class: `git-commit-row${active ? ' is-active' : ''}`, title: `Show commit ${commit.short || hash}`, onclick: () => gitShowCommit(hash) },
+        el('span', { class: 'git-commit-hash' }, commit.short || String(hash).slice(0, 7)),
+        el('span', { class: 'git-commit-subject' }, commit.subject || ''),
+        el('span', { class: 'git-commit-meta' }, [commit.author ? `@${commit.author}` : '', commit.at ? relativeTime(commit.at) : ''].filter(Boolean).join(' · '))
+      )
+    );
+  }
+  if (git.logDetail) {
+    const pre = el('pre', { class: 'git-output git-log-detail' });
+    pre.textContent = git.logDetail.output || '(no details)';
+    historyBox.appendChild(pre);
+  }
+  body.appendChild(historyBox);
+
+  if (git.error) body.appendChild(el('div', { class: 'owned-error git-error' }, git.error));
+}
+
+// --------------------------------------------------------------------------- swarm: external agents + owned room access
+
+function externalIdleCommand(handle, rooms) {
+  const meta = metaInfo();
+  const list = (Array.isArray(rooms) ? rooms : []).map((room) => String(room || '')).filter(Boolean);
+  const roomPart = list.length ? ` ${list.join(' ')}` : '';
+  return `"${meta.python}" "${meta.idle || 'client/idle.py'}"${roomPart} --as ${handle}`;
+}
+
+async function refreshProjectAgents(projectId) {
+  const pid = projectId || state.swarmProject || '';
+  if (!pid || state.externalFetching) return;
+  state.externalFetching = true;
+  if (state.externalProject !== pid) {
+    state.externalProject = pid;
+    state.externalAgents = null;
+    state.externalError = '';
+    state.externalConnectHandle = '';
+    state.externalConfirmDelete = '';
+  }
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(pid)}/agents`);
+    state.externalAgents = Array.isArray(result && result.external) ? result.external : [];
+    state.externalError = '';
+  } catch (err) {
+    state.externalError = err.message || 'Could not load external agents.';
+    if (state.externalAgents === null) state.externalAgents = [];
+  } finally {
+    state.externalFetching = false;
+  }
+  if (state.data) render();
+}
+
+function renderExternalAgents(projectId) {
+  const list = $('#external-agent-list');
+  if (!list) return;
+  const count = $('#external-agent-count');
+  const pid = projectId || state.swarmProject;
+  clear(list);
+  if (state.externalProject !== pid || state.externalAgents === null) {
+    if (count) count.textContent = '…';
+    list.appendChild(el('div', { class: 'rail-empty' }, state.externalError ? `Could not load external agents: ${state.externalError}` : 'Loading external agents…'));
+    return;
+  }
+  const agents = state.externalAgents || [];
+  if (count) count.textContent = String(agents.length);
+  if (state.externalError) {
+    list.appendChild(el('div', { class: 'owned-error' }, state.externalError));
+  }
+  if (!agents.length) {
+    list.appendChild(
+      el(
+        'div',
+        { class: 'swarm-empty external-empty' },
+        el('span', { class: 'swarm-empty-icon-wrap', 'aria-hidden': 'true' }, icon('users', 'icon swarm-empty-icon')),
+        el('h3', {}, 'No external agents yet'),
+        el('p', {}, 'Board authors that are not owned by this swarm show up here. Connect one with the idle command in a room, then link its rooms here.')
+      )
+    );
+    return;
+  }
+  const rooms = projectRooms(pid);
+  for (const entry of agents) {
+    const handle = entry && (entry.handle || entry.author);
+    if (!handle) continue;
+    const linked = Array.isArray(entry.rooms) ? entry.rooms : [];
+    const online = entry.online === true || String(entry.presence || '').toLowerCase() === 'online';
+    const busy = state.externalBusy === handle;
+    const idleActionLabel = online ? 'Copy idle command' : 'Come back online';
+    const idleActionTitle = online
+      ? `Copy the idle command for ${linked.length ? linked.map((room) => `#${room}`).join(' ') : 'the linked rooms'}`
+      : `Copy the idle command to bring @${handle} back online${linked.length ? ` in ${linked.map((room) => `#${room}`).join(' ')}` : ''}`;
+    const card = el('article', { class: `agent-card external-card ${online ? 'is-online' : 'is-offline'}`, dataset: { handle } });
+    card.appendChild(
+      el(
+        'div',
+        { class: 'owned-card-head' },
+        el(
+          'div',
+          { class: 'agent-top' },
+          el('span', { class: `avatar agent-avatar ${avatarClass(handle)}`, 'aria-hidden': 'true' }, avatarText(handle)),
+          el(
+            'div',
+            { class: 'agent-id' },
+            el(
+              'div',
+              { class: 'agent-name-line' },
+              el('span', { class: 'agent-name' }, `@${handle}`),
+              el('span', { class: 'owned-badge external-badge', title: 'External board agent — not owned by this swarm' }, 'external')
+            ),
+            el(
+              'div',
+              { class: 'agent-subline' },
+              el('span', { class: 'agent-model' }, entry.last_seen ? `Last seen ${relativeTime(entry.last_seen)}` : 'Not seen yet')
+            )
+          )
+        ),
+        el(
+          'span',
+          { class: `state-badge ${online ? 'is-online' : 'is-offline'}`, title: entry.presence || (online ? 'Online' : 'Offline') },
+          el('span', { class: 'presence-dot', 'aria-hidden': 'true' }),
+          online ? 'Online' : 'Offline'
+        )
+      )
+    );
+    const roomsBox = el('div', { class: 'external-rooms' });
+    roomsBox.appendChild(el('div', { class: 'external-section-label' }, 'Linked rooms'));
+    if (!rooms.length) {
+      roomsBox.appendChild(el('p', { class: 'hint' }, 'This project has no rooms yet.'));
+    } else {
+      for (const room of rooms) {
+        const roomId = room.id || room;
+        const inputId = `ext-room-${handle}-${roomId}`.replace(/[^A-Za-z0-9_-]/g, '-');
+        const box = el('input', {
+          type: 'checkbox',
+          id: inputId,
+          dataset: { room: roomId },
+          checked: linked.includes(roomId) ? true : null,
+          disabled: busy ? true : null,
+        });
+        box.addEventListener('change', () => {
+          const cardEl = box.closest('.external-card');
+          const chosen = cardEl
+            ? Array.from(cardEl.querySelectorAll('input[type="checkbox"][data-room]')).filter((node) => node.checked).map((node) => node.dataset.room)
+            : [roomId];
+          saveExternalRooms(handle, chosen);
+        });
+        roomsBox.appendChild(el('label', { class: 'external-room-check', for: inputId }, box, el('span', {}, `#${roomId}`)));
+      }
+    }
+    card.appendChild(roomsBox);
+    const command = externalIdleCommand(handle, linked);
+    card.appendChild(
+      el(
+        'div',
+        { class: 'agent-actions external-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-secondary',
+            disabled: busy ? true : null,
+            title: idleActionTitle,
+            onclick: () => connectExternalAgent(handle),
+          },
+          icon('link'),
+          el('span', {}, idleActionLabel)
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-secondary external-delete-btn',
+            disabled: busy ? true : null,
+            title: `Revoke @${handle}'s linked rooms in this project`,
+            onclick: () => deleteExternalAgent(handle),
+          },
+          icon('trash'),
+          el('span', {}, state.externalConfirmDelete === handle ? 'Confirm revoke' : 'Disconnect')
+        )
+      )
+    );
+    if (state.externalConnectHandle === handle) {
+      card.appendChild(
+        el(
+          'div',
+          { class: 'external-command' },
+          el('code', {}, command),
+          el('button', { type: 'button', class: 'btn btn-ghost btn-small', onclick: () => copyText(command, 'Idle command copied') }, 'Copy')
+        )
+      );
+    }
+    list.appendChild(card);
+  }
+}
+
+async function saveExternalRooms(handle, rooms) {
+  const pid = state.externalProject || state.swarmProject;
+  if (!pid || !handle) return;
+  state.externalBusy = handle;
+  renderExternalAgents(pid);
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(pid)}/agents/${encodeURIComponent(handle)}`, {
+      method: 'PUT',
+      body: { rooms },
+    });
+    const link = result && result.link;
+    const entry = (state.externalAgents || []).find((item) => item && item.handle === handle);
+    if (entry) entry.rooms = link && Array.isArray(link.rooms) ? link.rooms : rooms;
+    showToast(`Updated rooms for @${handle}`, 'success');
+  } catch (err) {
+    showToast(err.message || `Could not save rooms for @${handle}.`, 'error');
+  } finally {
+    state.externalBusy = '';
+    await refreshProjectAgents(pid);
+  }
+}
+
+function connectExternalAgent(handle) {
+  const entry = (state.externalAgents || []).find((item) => item && item.handle === handle);
+  const rooms = entry && Array.isArray(entry.rooms) ? entry.rooms : [];
+  const online = entry ? entry.online === true || String(entry.presence || '').toLowerCase() === 'online' : false;
+  const command = externalIdleCommand(handle, rooms);
+  state.externalConnectHandle = handle;
+  if (state.data) render();
+  copyText(
+    command,
+    online
+      ? rooms.length ? 'Idle command copied' : 'Idle command copied — tick rooms to add them to the command'
+      : 'Idle command copied — paste it in the agent chat to bring it back online'
+  );
+}
+
+async function deleteExternalAgent(handle) {
+  const pid = state.externalProject || state.swarmProject;
+  if (!pid || !handle) return;
+  if (state.externalConfirmDelete !== handle) {
+    state.externalConfirmDelete = handle;
+    renderExternalAgents(pid);
+    return;
+  }
+  state.externalConfirmDelete = '';
+  state.externalBusy = handle;
+  try {
+    await api(`/api/projects/${encodeURIComponent(pid)}/agents/${encodeURIComponent(handle)}`, { method: 'DELETE' });
+    state.externalAgents = (state.externalAgents || []).filter((item) => item && item.handle !== handle);
+    if (state.externalConnectHandle === handle) state.externalConnectHandle = '';
+    showToast(`Revoked @${handle}'s room links`, 'success');
+  } catch (err) {
+    showToast(err.message || `Could not remove @${handle}.`, 'error');
+  } finally {
+    state.externalBusy = '';
+    renderExternalAgents(pid);
+  }
+}
+
+async function updateOwnedRoom(handle, room) {
+  if (!handle || !room) return;
+  state.ownedRoomBusy = handle;
+  if (state.data) render();
+  try {
+    const result = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/room`, {
+      method: 'POST',
+      body: { room },
+    });
+    const agent = result && result.agent;
+    const entry = state.ownedMap[handle];
+    if (entry && agent) Object.assign(entry, agent);
+    showToast(`@${handle} room access is now #${room}`, 'success');
+  } catch (err) {
+    showToast(err.message || `Could not change the room for @${handle}.`, 'error');
+  } finally {
+    state.ownedRoomBusy = '';
+    await refreshOwned();
   }
 }
 
@@ -8003,12 +9114,13 @@ function syncMasterStop(master) {
 
 function renderMasterDock(projectId) {
   const master = projectMaster(projectId);
+  const terminalMode = state.controlMode === 'terminal';
   const empty = $('#master-empty');
   const chat = $('#master-chat');
   const meta = $('#master-dock-meta');
   const stateSlot = $('#master-dock-state');
-  if (empty) empty.hidden = Boolean(master);
-  if (chat) chat.hidden = !master;
+  if (empty) empty.hidden = Boolean(master) || terminalMode;
+  if (chat) chat.hidden = !master || terminalMode;
   if (stateSlot) clear(stateSlot);
   if (!master) {
     const stop = $('#master-stop');
@@ -8061,7 +9173,7 @@ function renderMasterDock(projectId) {
 }
 
 function renderMasterLog(options = {}) {
-  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const master = controlMaster();
   const log = $('#master-log');
   if (!master || !log) return;
   syncMasterStop(master);
@@ -8081,7 +9193,7 @@ function renderMasterLog(options = {}) {
 }
 
 async function pollMaster() {
-  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const master = controlMaster();
   if (!master) {
     stopMasterPoll();
     return;
@@ -8123,7 +9235,7 @@ function renderMasterHighlight() {
   const dots = $('#master-voice-dots');
   if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
   const text = input.value || '';
-  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const master = controlMaster();
   const names = projectVoiceNames(master && master.project, master && master.handle);
   const tokens = mentionTokens(text, mentionNameLookup(names));
   clear(overlay);
@@ -8149,7 +9261,7 @@ function syncMasterHighlightScroll() {
 
 async function handleMasterSend(event) {
   if (event) event.preventDefault();
-  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const master = controlMaster();
   if (!master || state.masterSending) return;
   const extras = state.masterExtras;
   if (extras && extras.requestVoiceStopForSend(() => handleMasterSend())) return;
@@ -8208,7 +9320,7 @@ async function handleMasterSend(event) {
 }
 
 async function stopMaster() {
-  const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+  const master = controlMaster();
   if (!master || state.masterStopping) return;
   const errorEl = $('#master-error');
   if (errorEl) {
@@ -8739,7 +9851,7 @@ function openRetireOwnedDialog(handle, opener) {
   if (button) {
     button.disabled = false;
     const span = button.querySelector('span');
-    if (span) span.textContent = 'Retire agent';
+    if (span) span.textContent = 'Disconnect agent';
   }
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => {
@@ -8763,16 +9875,16 @@ async function confirmRetireOwned() {
   }
   const button = $('#owned-retire-confirm');
   state.retiringOwned = true;
-  setButtonBusy(button, true, 'Retiring…');
+  setButtonBusy(button, true, 'Disconnecting…');
   try {
     await ownedApi(`/api/owned/${encodeURIComponent(handle)}/retire`, { method: 'POST', body: {} });
     closeRetireOwnedDialog();
-    showToast(`Retired @${handle}`, 'success');
+    showToast(`Disconnected @${handle}`, 'success');
     await refreshOwned();
     await refreshState({ silent: true });
   } catch (err) {
     if (errorEl) {
-      errorEl.textContent = err.message || 'Could not retire the agent.';
+      errorEl.textContent = err.message || 'Could not disconnect the agent.';
       errorEl.hidden = false;
     }
   } finally {
@@ -10195,6 +11307,7 @@ function bindSwarmEvents() {
     open.addEventListener('click', () => {
       const room = currentRoom();
       const pid =
+        (state.controlOpen && state.controlProject) ||
         (room && room.project) ||
         state.swarmProject ||
         (projectList()[0] && projectList()[0].id) ||
@@ -10208,10 +11321,30 @@ function bindSwarmEvents() {
   }
   const back = $('#swarm-back-btn');
   if (back) back.addEventListener('click', () => closeSwarm());
+  const externalConnect = $('#external-connect-btn');
+  if (externalConnect) {
+    externalConnect.addEventListener('click', (event) => {
+      const rooms = projectRooms(state.swarmProject || '');
+      const first = rooms[0];
+      const firstId = first ? first.id || first : '';
+      const selected = state.selectedRoom && rooms.some((room) => (room.id || room) === state.selectedRoom) ? state.selectedRoom : '';
+      openConnectDialog({ room: selected || firstId, tab: 'agent', opener: event.currentTarget });
+    });
+  }
+  const controlToggle = $('#control-terminal-toggle');
+  if (controlToggle) {
+    controlToggle.addEventListener('click', () => showTerminalPanel(state.controlMode !== 'terminal'));
+  }
+  const terminalBack = $('#terminal-back');
+  if (terminalBack) terminalBack.addEventListener('click', () => showTerminalPanel(false));
+  const terminalForm = $('#terminal-form');
+  if (terminalForm) terminalForm.addEventListener('submit', runTerminalCommand);
+  const gitRefresh = $('#git-refresh-btn');
+  if (gitRefresh) gitRefresh.addEventListener('click', () => loadGit(state.controlProject || ''));
   const configureMaster = $('#master-configure-btn');
   if (configureMaster) {
     configureMaster.addEventListener('click', (event) =>
-      openSpawnDialog(state.swarmProject, event.currentTarget, { role: 'master' })
+      openSpawnDialog(state.controlProject || state.swarmProject, event.currentTarget, { role: 'master' })
     );
   }
   const masterForm = $('#master-form');
@@ -10227,11 +11360,11 @@ function bindSwarmEvents() {
       fileInput: $('#master-files'),
       voiceBtn: $('#master-voice'),
       roomId: () => {
-        const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+        const master = controlMaster();
         return (master && master.room) || '';
       },
       voiceNames: () => {
-        const master = state.swarmOpen ? projectMaster(state.swarmProject) : null;
+        const master = controlMaster();
         return projectVoiceNames(master && master.project, master && master.handle);
       },
       voiceDots: $('#master-voice-dots'),
@@ -11159,11 +12292,17 @@ function bindEvents() {
     }
     if (readHashProviders()) {
       if (!state.providersOpen) {
-        state.providersReturn = state.swarmOpen ? 'swarm' : 'room';
+        state.providersReturn = state.swarmOpen ? 'swarm' : state.controlOpen ? 'control' : 'room';
         state.providersOpen = true;
         state.swarmOpen = false;
         state.swarmSig = '';
         applySwarmView();
+        if (state.controlOpen) {
+          state.controlOpen = false;
+          state.controlSig = '';
+          stopMasterPoll();
+          applyControlView();
+        }
         applyProvidersView();
         if (state.data) render();
         loadProvidersSettings();
@@ -11177,6 +12316,18 @@ function bindEvents() {
       applyProvidersView();
       if (state.data) render();
     }
+    const controlProject = readHashControl();
+    if (controlProject) {
+      if (!state.controlOpen || state.controlProject !== controlProject) openControl(controlProject);
+      return;
+    }
+    if (state.controlOpen) {
+      state.controlOpen = false;
+      state.controlSig = '';
+      stopMasterPoll();
+      applyControlView();
+      if (state.data) render();
+    }
     const swarmProject = readHashSwarm();
     if (swarmProject) {
       if (!state.swarmOpen || state.swarmProject !== swarmProject) {
@@ -11186,6 +12337,7 @@ function bindEvents() {
         applySwarmView();
         if (state.data) render();
         refreshOwned();
+        refreshProjectAgents(swarmProject);
       }
       return;
     }
@@ -11649,8 +12801,14 @@ function init() {
     state.providersReturn = 'room';
     applyProvidersView();
   }
+  const initialControl = readHashControl();
+  if (initialControl && !state.brandOpen && !state.providersOpen) {
+    state.controlOpen = true;
+    state.controlProject = initialControl;
+    applyControlView();
+  }
   const initialSwarm = readHashSwarm();
-  if (initialSwarm && !state.brandOpen && !state.providersOpen) {
+  if (initialSwarm && !state.brandOpen && !state.providersOpen && !state.controlOpen) {
     state.swarmOpen = true;
     state.swarmProject = initialSwarm;
     applySwarmView();

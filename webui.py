@@ -42,7 +42,7 @@ MAX_BODY = 64 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024
 UPLOAD_DIRNAME = "uploads"
 HUMAN_AUTHOR = "human"
-STALE_SOURCES = ("server.py", "webui.py")
+STALE_SOURCES = ("server.py", "webui.py", "git_service.py")
 SERVER_STARTED_AT = time.time()
 
 
@@ -131,6 +131,14 @@ def load_master_service():
     import master_service  # noqa: PLC0415
 
     return master_service
+
+
+def load_git_service():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import git_service  # noqa: PLC0415
+
+    return git_service
 
 
 def load_hook_installer():
@@ -808,6 +816,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 (project,),
             )
             con.execute("DELETE FROM rooms WHERE project = ?", (project,))
+            con.execute("DELETE FROM project_agent_links WHERE project = ?", (project,))
             con.execute("DELETE FROM claims WHERE project = ?", (project,))
             con.execute("DELETE FROM projects WHERE id = ?", (project,))
             return {"project": project, "deleted": deleted}
@@ -822,6 +831,331 @@ class BoardHandler(BaseHTTPRequestHandler):
                 else HTTPStatus.BAD_REQUEST
             )
             raise ApiError(status, message) from None
+
+    # -- project tools: git, terminal, external agent links ------------------
+
+    def _project_row(self, raw_id: str) -> dict:
+        board = self.board
+        try:
+            project = board._normalise_project(raw_id)
+        except board.BoardError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        row = board._read(
+            lambda con: con.execute(
+                "SELECT id, name, purpose, root_path, created_at FROM projects WHERE id = ?",
+                (project,),
+            ).fetchone()
+        )
+        if row is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"project {project} does not exist")
+        return dict(row)
+
+    def _handle_project_tools(self, method: str, parts: list, qs: dict):
+        section = parts[3]
+        if section == "agents":
+            self._handle_project_agents(method, parts)
+            return
+        proj = self._project_row(parts[2])
+        git = load_git_service()
+        try:
+            cwd = git.project_cwd(proj)
+            if section == "terminal":
+                if len(parts) != 5 or parts[4] != "run":
+                    raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+                if method != "POST":
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                body = self._read_json()
+                result = git.run_terminal_command(
+                    cwd, body.get("command"), timeout=body.get("timeout", git.TERMINAL_TIMEOUT_DEFAULT)
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+            action = parts[4] if len(parts) > 4 else ""
+            if method == "GET":
+                if action == "status":
+                    result = git.status(cwd)
+                elif action == "branches":
+                    result = git.branches(cwd)
+                elif action == "diff":
+                    result = git.diff(cwd, _first(qs, "path") or "", _qs_bool(qs, "staged"))
+                elif action == "log" and len(parts) == 6:
+                    result = git.log_show(cwd, parts[5])
+                elif action == "log":
+                    result = git.log(cwd, _qs_int(qs, "limit") or 30)
+                elif action == "auth":
+                    result = git.auth_info()
+                else:
+                    raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            if action == "stage":
+                result = git.stage(cwd, body.get("paths"))
+            elif action == "unstage":
+                result = git.unstage(cwd, body.get("paths"))
+            elif action == "discard":
+                result = git.discard(cwd, body.get("path"))
+            elif action == "commit":
+                result = git.commit(cwd, body.get("message"), push=bool(body.get("push")))
+            elif action == "push":
+                result = git.push_branch(cwd)
+            elif action == "pull":
+                result = git.pull_branch(cwd)
+            elif action == "checkout":
+                result = git.checkout(cwd, body.get("branch"))
+            elif action == "branch-create":
+                out = git.branch_create(
+                    cwd, body.get("name"), checkout_after=body.get("checkout", True) is not False
+                )
+                result = out
+            elif action == "branch-delete":
+                result = git.branch_delete(cwd, body.get("name"), force=bool(body.get("force")))
+            elif action == "init":
+                result = git.init_repo(
+                    cwd,
+                    visibility=body.get("visibility"),
+                    create_remote=bool(body.get("create_remote")),
+                    repo_name=body.get("repo_name"),
+                )
+            else:
+                raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
+            self._send_json(HTTPStatus.OK, result)
+        except git.ToolError as exc:
+            raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+
+    def _handle_project_agents(self, method: str, parts: list):
+        board = self.board
+        proj = self._project_row(parts[2])
+        pid = proj["id"]
+        rooms = board._read(
+            lambda con: [
+                row["id"]
+                for row in con.execute(
+                    "SELECT id FROM rooms WHERE project = ? ORDER BY id", (pid,)
+                )
+            ]
+        )
+        if len(parts) == 4:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            links = board._read(
+                lambda con: [
+                    dict(row)
+                    for row in con.execute(
+                        "SELECT handle, rooms, updated_at FROM project_agent_links WHERE project = ?",
+                        (pid,),
+                    )
+                ]
+            )
+            link_map: dict = {}
+            updated_map: dict = {}
+            for row in links:
+                try:
+                    room_list = json.loads(row.get("rooms") or "[]")
+                except (TypeError, ValueError):
+                    room_list = []
+                if not isinstance(room_list, list):
+                    room_list = []
+                link_map[row["handle"]] = [str(item) for item in room_list if str(item) in rooms]
+                updated_map[row["handle"]] = row.get("updated_at") or ""
+            owned = set(
+                board._read(
+                    lambda con: [
+                        row["handle"]
+                        for row in con.execute(
+                            "SELECT handle FROM owned_agents WHERE state != 'retired'"
+                        )
+                    ]
+                )
+            )
+            candidates: dict = {}
+            for room in rooms:
+                _, payload = board.board_roster({"room": room})
+                for entry in payload.get("roster", []):
+                    author = entry.get("author")
+                    if not author or author == HUMAN_AUTHOR or author in owned:
+                        continue
+                    info = candidates.setdefault(
+                        author,
+                        {
+                            "handle": author,
+                            "online": False,
+                            "presence": "offline",
+                            "last_seen": None,
+                            "rooms": [],
+                            "member_rooms": [],
+                        },
+                    )
+                    if room not in info["member_rooms"]:
+                        info["member_rooms"].append(room)
+                    if entry.get("busy"):
+                        info["presence"] = "busy"
+                        info["online"] = True
+                    elif entry.get("online"):
+                        info["online"] = True
+                        if info["presence"] != "busy":
+                            info["presence"] = "online"
+                    seen = entry.get("seen_at")
+                    if seen and (not info["last_seen"] or str(seen) > str(info["last_seen"])):
+                        info["last_seen"] = seen
+            for handle, room_list in link_map.items():
+                if handle in owned or handle == HUMAN_AUTHOR:
+                    continue
+                info = candidates.setdefault(
+                    handle,
+                    {
+                        "handle": handle,
+                        "online": False,
+                        "presence": "offline",
+                        "last_seen": updated_map.get(handle) or None,
+                        "rooms": [],
+                        "member_rooms": [],
+                    },
+                )
+                info["rooms"] = room_list
+            for info in candidates.values():
+                handle = info["handle"]
+                if handle in link_map:
+                    info["rooms"] = link_map[handle]
+                else:
+                    # No explicit link row yet: seed the checks from the rooms
+                    # where this author is already a member.
+                    info["rooms"] = list(info.get("member_rooms") or [])
+            out = [candidates[handle] for handle in sorted(candidates)]
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "project": pid, "rooms": rooms, "external": out},
+            )
+            return
+        if len(parts) == 5:
+            try:
+                handle = board._normalise_author(parts[4])
+            except board.BoardError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+            if handle == HUMAN_AUTHOR:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "human is not an external agent")
+            owned = board._read(
+                lambda con: [
+                    row["handle"]
+                    for row in con.execute(
+                        "SELECT handle FROM owned_agents WHERE state != 'retired' AND handle = ?",
+                        (handle,),
+                    )
+                ]
+            )
+            if owned:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"{handle} is an owned agent; manage it in the owned agents panel",
+                )
+            if method == "PUT":
+                body = self._read_json()
+                raw_rooms = body.get("rooms")
+                if raw_rooms is None:
+                    raw_rooms = []
+                if not isinstance(raw_rooms, list):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "rooms must be a list of room ids")
+                picked: list = []
+                for room in raw_rooms:
+                    name = str(room)
+                    if name not in rooms:
+                        raise ApiError(
+                            HTTPStatus.BAD_REQUEST, f"room {name} is not in project {pid}"
+                        )
+                    if name not in picked:
+                        picked.append(name)
+                now = board._now_iso()
+                payload = json.dumps(picked)
+
+                def save(con):
+                    old_row = con.execute(
+                        "SELECT rooms FROM project_agent_links WHERE project = ? AND handle = ?",
+                        (pid, handle),
+                    ).fetchone()
+                    if old_row is None:
+                        old_rooms = [
+                            row["room"]
+                            for row in con.execute(
+                                "SELECT mb.room FROM members mb JOIN rooms r ON r.id = mb.room "
+                                "WHERE mb.author = ? AND r.project = ?",
+                                (handle, pid),
+                            )
+                        ]
+                    else:
+                        try:
+                            previous = json.loads(old_row["rooms"] or "[]")
+                        except (TypeError, ValueError):
+                            previous = []
+                        if not isinstance(previous, list):
+                            previous = []
+                        old_rooms = [str(item) for item in previous if str(item) in rooms]
+                    removed_rooms = [room for room in old_rooms if room not in picked]
+                    added_rooms = [room for room in picked if room not in old_rooms]
+                    for room in removed_rooms:
+                        con.execute(
+                            "DELETE FROM room_starred_agents WHERE room = ? AND author = ?",
+                            (room, handle),
+                        )
+                        con.execute(
+                            "INSERT INTO room_removed_agents (room, author, removed_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(room, author) DO UPDATE SET removed_at = excluded.removed_at",
+                            (room, handle, now),
+                        )
+                    for room in added_rooms:
+                        con.execute(
+                            "DELETE FROM room_removed_agents WHERE room = ? AND author = ?",
+                            (room, handle),
+                        )
+                    con.execute(
+                        "INSERT INTO project_agent_links (project, handle, rooms, updated_at) "
+                        "VALUES (?, ?, ?, ?) ON CONFLICT(project, handle) DO UPDATE SET "
+                        "rooms = excluded.rooms, updated_at = excluded.updated_at",
+                        (pid, handle, payload, now),
+                    )
+
+                board._write(save)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "link": {"handle": handle, "rooms": picked, "updated_at": now}},
+                )
+                return
+            if method == "DELETE":
+                now = board._now_iso()
+
+                def revoke(con):
+                    for room in rooms:
+                        present = con.execute(
+                            "SELECT 1 FROM members WHERE room = ? AND author = ? LIMIT 1",
+                            (room, handle),
+                        ).fetchone() or con.execute(
+                            "SELECT 1 FROM messages WHERE room = ? AND author = ? LIMIT 1",
+                            (room, handle),
+                        ).fetchone()
+                        if not present:
+                            continue
+                        con.execute(
+                            "DELETE FROM room_starred_agents WHERE room = ? AND author = ?",
+                            (room, handle),
+                        )
+                        con.execute(
+                            "INSERT INTO room_removed_agents (room, author, removed_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(room, author) DO UPDATE SET removed_at = excluded.removed_at",
+                            (room, handle, now),
+                        )
+                    con.execute(
+                        "INSERT INTO project_agent_links (project, handle, rooms, updated_at) "
+                        "VALUES (?, ?, '[]', ?) ON CONFLICT(project, handle) DO UPDATE SET "
+                        "rooms = '[]', updated_at = excluded.updated_at",
+                        (pid, handle, now),
+                    )
+
+                board._write(revoke)
+                self._send_json(HTTPStatus.OK, {"ok": True, "handle": handle})
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+        raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
 
     def _handle_api(self, method: str, parsed):
         path = parsed.path.rstrip("/") or "/"
@@ -928,12 +1262,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             handle, action = parts[2], parts[3]
-            if action not in ("prompt", "retire", "cancel", "stop", "question"):
+            if action not in ("prompt", "retire", "cancel", "stop", "question", "room"):
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
             body = self._read_json()
             service = self._owned()
             master = load_master_service()
             try:
+                if action == "room":
+                    result = service.set_room(handle, body.get("room"))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "agent": result})
+                    return
                 if action == "question":
                     form_id = body.get("form_id")
                     if form_id is None:
@@ -1253,6 +1591,15 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "data": {"project": project, "path": str(folder), "opener": opener},
                 },
             )
+            return
+
+        if (
+            len(parts) >= 4
+            and parts[0] == "api"
+            and parts[1] == "projects"
+            and parts[3] in ("git", "terminal", "agents")
+        ):
+            self._handle_project_tools(method, parts, qs)
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "projects":

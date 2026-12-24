@@ -555,6 +555,322 @@ class PresenceTest(MasterServiceTestCase):
         self.assertNotIn("after 1", err)
         self.assertNotIn("1s", err)
 
+    def test_idle_script_watches_multiple_rooms_in_one_process(self):
+        board.board_join({"room": "room2", "author": "human", "project": "proj"})
+        board.board_join({"room": "room1", "author": "idler-7"})
+        board.board_join({"room": "room2", "author": "idler-7"})
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = ? WHERE id IN ('room1', 'room2')", (0,)
+            )
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "client" / "idle.py"), "room1", "room2", "--as", "idler-7"],
+            cwd=str(ROOT),
+            env=self._idle_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self._stop_process, proc)
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            one = self.roster_entry("idler-7", "room1")
+            two = self.roster_entry("idler-7", "room2")
+            if one and two and one.get("online") and two.get("online"):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("idler-7 did not become online in both rooms")
+        self.assertTrue(self.roster_entry("idler-7", "room1")["idle_live"])
+        self.assertTrue(self.roster_entry("idler-7", "room2")["idle_live"])
+        board.board_post(
+            {"room": "room2", "author": "human", "kind": "note", "body": "hello multi-room", "to": "idler-7"}
+        )
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("hello multi-room", out)
+        self.assertIn("online in #room1, #room2", err)
+        self.assertFalse(self.roster_entry("idler-7", "room1")["idle_live"])
+        self.assertFalse(self.roster_entry("idler-7", "room2")["idle_live"])
+
+    def test_idle_script_multi_room_retire_and_timeout_post_offline_everywhere(self):
+        board.board_join({"room": "room2", "author": "human", "project": "proj"})
+        board.board_join({"room": "room1", "author": "idler-8"})
+        board.board_join({"room": "room2", "author": "idler-8"})
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = ? WHERE id IN ('room1', 'room2')", (1,)
+            )
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "client" / "idle.py"), "room1", "room2", "--as", "idler-8"],
+            cwd=str(ROOT),
+            env=self._idle_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self._stop_process, proc)
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertIn("IDLE TIMEOUT: no message for idler-8", out)
+        self.assertIn("#room1, #room2", out)
+        self.assertEqual(self.roster_entry("idler-8", "room1")["state"], "offline")
+        self.assertEqual(self.roster_entry("idler-8", "room2")["state"], "offline")
+
+
+class ProjectToolsTest(MasterServiceTestCase):
+    def _git_env(self):
+        cfg = self.home / "gitconfig"
+        cfg.write_text("[user]\n\tname = Test User\n\temail = test@example.com\n", encoding="utf-8")
+        return {
+            "GIT_CONFIG_GLOBAL": str(cfg),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_project_git_routes(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        (repo / "README.md").write_text("# demo\n", encoding="utf-8")
+        board.create_project({"id": "gitproj", "name": "Git Project", "root_path": str(repo)})
+        with mock.patch.dict(os.environ, self._git_env()), self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/status")
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["repo"])
+            self.assertEqual(data["files"], [])
+
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/auth")
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["git"]["configured"], data)
+            self.assertTrue(data["git"]["name"] == "Test User")
+
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/init", {"visibility": "private", "create_remote": False}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["repo"])
+            self.assertTrue(data["success"], data)
+            branch = data["status"]["branch"]
+            self.assertIn(branch, ("main", "master"))
+
+            (repo / "a.txt").write_text("hello git\n", encoding="utf-8")
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/status")
+            self.assertEqual(status, 200, data)
+            self.assertEqual([item["path"] for item in data["files"]], ["a.txt"])
+            self.assertTrue(data["files"][0]["untracked"])
+
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/stage", {"paths": ["a.txt"]}
+            )
+            self.assertEqual(status, 200, data)
+            entry = next(item for item in data["status"]["files"] if item["path"] == "a.txt")
+            self.assertTrue(entry["staged"])
+
+            status, data = self.http_request(
+                base, "GET", "/api/projects/gitproj/git/diff?path=a.txt&staged=1"
+            )
+            self.assertEqual(status, 200, data)
+            self.assertIn("hello git", data["diff"])
+
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/commit", {"message": "add a"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["success"])
+            self.assertTrue(data["hash"])
+
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/log")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["commits"][0]["subject"], "add a")
+            sha = data["commits"][0]["hash"]
+            status, data = self.http_request(base, "GET", f"/api/projects/gitproj/git/log/{sha}")
+            self.assertEqual(status, 200, data)
+            self.assertIn("add a", data["output"])
+
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/branch-create", {"name": "feature", "checkout": True}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["status"]["branch"], "feature")
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/checkout", {"branch": branch}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["status"]["branch"], branch)
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/branch-delete", {"name": "feature"}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/projects/gitproj/git/branches")
+            self.assertEqual(status, 200, data)
+            self.assertEqual([item["name"] for item in data["branches"]], [branch])
+
+            (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/discard", {"path": "a.txt"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual((repo / "a.txt").read_text(encoding="utf-8"), "hello git\n")
+
+            status, data = self.http_request(
+                base, "POST", "/api/projects/gitproj/git/commit", {"message": ""}
+            )
+            self.assertEqual(status, 400, data)
+            self.assertFalse(data["ok"])
+
+    def test_terminal_runner_and_agent_links_routes(self):
+        board.board_join({"room": "room1", "author": "ext-1", "project": "proj"})
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, state, spawned_by, created_at) "
+                "VALUES ('owned-x', 'proj', 'room1', 'worker', 'fake', 'fake-model', 'idle', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/projects/proj/terminal/run", {"command": "echo hello-terminal"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["exit_code"], 0)
+            self.assertIn("hello-terminal", data["output"])
+            self.assertIn("duration_ms", data)
+            self.assertEqual(data["cwd"], str(self.home.resolve()))
+            status, data = self.http_request(
+                base, "POST", "/api/projects/proj/terminal/run", {"command": "   "}
+            )
+            self.assertEqual(status, 400, data)
+
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertEqual(status, 200, data)
+            handles = [item["handle"] for item in data["external"]]
+            self.assertIn("ext-1", handles)
+            self.assertNotIn("human", handles)
+            self.assertNotIn("owned-x", handles)
+            self.assertEqual(data["rooms"], ["room1"])
+            ext = next(item for item in data["external"] if item["handle"] == "ext-1")
+            # Without an explicit link row the checks are seeded from room memberships.
+            self.assertEqual(ext["rooms"], ["room1"])
+            self.assertEqual(ext["member_rooms"], ["room1"])
+
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-1", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["link"]["rooms"], ["room1"])
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            ext = next(item for item in data["external"] if item["handle"] == "ext-1")
+            self.assertEqual(ext["rooms"], ["room1"])
+
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-1", {"rooms": ["nope"]}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/owned-x", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/human", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 400, data)
+
+            status, data = self.http_request(base, "DELETE", "/api/projects/proj/agents/ext-1")
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            ext = next(item for item in data["external"] if item["handle"] == "ext-1")
+            self.assertEqual(ext["rooms"], [])
+            self.assertEqual(ext["member_rooms"], [])
+
+            status, data = self.http_request(base, "GET", "/api/projects/nope/git/status")
+            self.assertEqual(status, 404, data)
+
+    def test_external_agent_room_links_enforce_access(self):
+        board.board_join({"room": "room1", "author": "ext-2", "project": "proj"})
+        board.board_join({"room": "room2", "author": "human", "project": "proj"})
+        board.board_join({"room": "room1", "author": "human"})
+        # No explicit link row yet: legacy access is unrestricted.
+        board.board_post({"room": "room2", "author": "ext-2", "kind": "note", "body": "room2 note"})
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-2", {"rooms": []}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["link"]["rooms"], [])
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            ext = next(item for item in data["external"] if item["handle"] == "ext-2")
+            self.assertEqual(ext["rooms"], [])
+            self.assertEqual(ext["member_rooms"], [])
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post({"room": "room1", "author": "ext-2", "kind": "note", "body": "blocked"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_join({"room": "room2", "author": "ext-2"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_inbox({"room": "room1", "author": "ext-2"})
+            with self.assertRaisesRegex(board.BoardError, "no linked rooms"):
+                board.board_inbox({"project": "proj", "author": "ext-2"})
+            # The human is never restricted by external agent links.
+            board.board_post({"room": "room1", "author": "human", "kind": "note", "body": "human ok"})
+
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-2", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            ext = next(item for item in data["external"] if item["handle"] == "ext-2")
+            self.assertEqual(ext["rooms"], ["room1"])
+            self.assertEqual(ext["member_rooms"], ["room1"])
+            board.board_post({"room": "room1", "author": "ext-2", "kind": "note", "body": "allowed"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post({"room": "room2", "author": "ext-2", "kind": "note", "body": "blocked"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_inbox({"project": "proj", "room": "room2", "author": "ext-2"})
+            status, data = self.http_request(base, "DELETE", "/api/projects/proj/agents/ext-2")
+            self.assertEqual(status, 200, data)
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post({"room": "room1", "author": "ext-2", "kind": "note", "body": "blocked again"})
+
+    def test_owned_agent_room_endpoint(self):
+        board.board_join({"room": "room2", "author": "human", "project": "proj"})
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, state, spawned_by, created_at) "
+                "VALUES ('owned-r', 'proj', 'room1', 'worker', 'fake', 'fake-model', 'idle', 'human', ?)",
+                (board._now_iso(),),
+            )
+        )
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/owned/owned-r/room", {"room": "room2"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["room"], "room2")
+            status, data = self.http_request(
+                base, "POST", "/api/owned/owned-r/room", {"room": "nope"}
+            )
+            self.assertEqual(status, 404, data)
+            status, data = self.http_request(
+                base, "POST", "/api/owned/missing/room", {"room": "room1"}
+            )
+            self.assertEqual(status, 404, data)
+
+    @unittest.skipIf(os.name == "nt", "shell sleep timing differs on Windows")
+    def test_terminal_runner_times_out(self):
+        with self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(
+                base,
+                "POST",
+                "/api/projects/proj/terminal/run",
+                {"command": "sleep 5", "timeout": 0.4},
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["timed_out"])
+            self.assertIn("timed out", data["output"])
+            self.assertLess(data["duration_ms"], 4000)
+
 
 class ProvidersFileTest(MasterServiceTestCase):
     def test_missing_file_means_no_credentials(self):
@@ -1613,11 +1929,11 @@ class WebApiTest(MasterServiceTestCase):
                 status, data = self.http_request(base, "GET", "/api/health")
                 self.assertEqual(status, 200, data)
                 self.assertTrue(data["restart_needed"], data)
-                self.assertEqual(sorted(data["stale_files"]), ["server.py", "webui.py"])
+                self.assertEqual(sorted(data["stale_files"]), ["git_service.py", "server.py", "webui.py"])
                 status, data = self.http_request(base, "GET", "/api/state")
                 self.assertEqual(status, 200, data)
                 self.assertTrue(data["restart_needed"], data)
-                self.assertEqual(sorted(data["stale_files"]), ["server.py", "webui.py"])
+                self.assertEqual(sorted(data["stale_files"]), ["git_service.py", "server.py", "webui.py"])
 
     def test_webui_directive_edits_work_without_live_human_session(self):
         stale = board._now_iso(-board.SESSION_LEASE_S - 60)

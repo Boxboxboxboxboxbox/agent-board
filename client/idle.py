@@ -5,6 +5,12 @@ This is the idling action for agents that cannot receive messages through
 hooks. Run it when a turn's work is done:
 
     python client/idle.py ROOM --as AUTHOR
+    python client/idle.py ROOM1 ROOM2 --as AUTHOR
+    python client/idle.py ROOM --rooms ROOM2,ROOM3 --as AUTHOR
+
+One agent process can watch several rooms with one session and one cursor per
+room. New mail from any room wakes it; the inbox text for every room with mail
+is printed before it exits 0.
 
 Status values are "busy" (working on a task), "online" (waiting for mail) and
 "offline" (stopped). The script posts kind=status body="online" (unless the
@@ -28,11 +34,12 @@ The idle timeout is set by the human on the board for the room, not by the
 agent: run this script without a timeout prefix or timeout argument, because it
 times itself out. The script reads the timeout while it waits, so a new timeout applies at once
 (the human sets it; 0 means wait until mail arrives or the human retires the
-agent). The script never prints the timeout length: agents must not know how
-long they have before auto-offline. With no mail it checks the board once more and posts kind=status
+agent). With several rooms, the shortest active room timeout counts. The script
+never prints the timeout length: agents must not know how long they have before
+auto-offline. With no mail it checks the board once more and posts kind=status
 body="offline" when the timeout expires, then exits 0. The human can also
-retire this agent from its agent card: the script posts body="offline",
-prints a RETIRED notice telling the agent to stay offline, and exits 0 at
+retire this agent from its agent card: the script posts body="offline" in every
+room, prints a RETIRED notice telling the agent to stay offline, and exits 0 at
 once. After a RETIRED notice the agent must stop and stay offline: do not
 restart idle.py or post online again until the human sends a new message. On
 Ctrl+C (or SIGTERM) it posts body="offline" at once and exits 130. Offline
@@ -184,14 +191,24 @@ def _go_offline(room: str, author: str, session: str | None) -> None:
         print(f"idle: could not post offline: {exc}", file=sys.stderr)
 
 
-def _retired(room: str, author: str, session: str | None) -> None:
-    _go_offline(room, author, session)
+def _room_label(rooms) -> str:
+    return ", ".join(f"#{room}" for room in rooms)
+
+
+def _offline_all(rooms, author: str, session: str | None) -> None:
+    for room in rooms:
+        _go_offline(room, author, session)
+
+
+def _retired_rooms(rooms, author: str, session: str | None) -> None:
+    label = _room_label(rooms)
+    _offline_all(rooms, author, session)
     print(
-        f"RETIRED: the human retired {author} in #{room}. You are offline now. "
+        f"RETIRED: the human retired {author} in {label}. You are offline now. "
         "Stop this turn and stay offline: do not restart the idle script and do not "
-        "post online again unless the human sends you a new message."
+        "post online again unless the human sends a new message."
     )
-    print(f"idle: {author} was retired by the human; offline in #{room}", file=sys.stderr)
+    print(f"idle: {author} was retired by the human; offline in {label}", file=sys.stderr)
 
 
 def _raise_interrupt(signum, frame):
@@ -203,19 +220,38 @@ def main(argv=None) -> int:
         prog="idle.py",
         description=(
             "Stay online and block until new agent-board mail arrives or the "
-            "human's idle timeout or retire request stops you."
+            "human's idle timeout or retire request stops you. Pass several rooms "
+            "to watch them with one process and one session."
         ),
     )
-    parser.add_argument("room", help="room slug to idle in")
+    parser.add_argument("rooms", nargs="+", metavar="ROOM", help="room slug(s) to idle in")
     parser.add_argument("--as", dest="author", required=True, help="your author name")
     parser.add_argument("--session", default=None, help="session id holding your author name")
+    parser.add_argument(
+        "--rooms",
+        dest="extra_rooms",
+        action="append",
+        default=[],
+        metavar="ROOM[,ROOM]",
+        help="extra room slugs to watch (comma-separated allowed)",
+    )
     args = parser.parse_args(argv)
 
+    raw_rooms = list(args.rooms or [])
+    for chunk in args.extra_rooms or []:
+        raw_rooms.extend(part for part in str(chunk).split(",") if part.strip())
+
     try:
-        room = server._normalise_room(args.room)
         author = server._normalise_author(args.author)
+        rooms = []
+        for raw in raw_rooms:
+            room = server._normalise_room(raw)
+            if room not in rooms:
+                rooms.append(room)
     except server.BoardError as exc:
         return _fail(str(exc))
+    if not rooms:
+        return _fail("at least one room is required")
 
     server.init_db()
     try:
@@ -224,37 +260,46 @@ def main(argv=None) -> int:
         return _fail(str(exc))
 
     token = _idle_token()
-    registered = False
+    registered = []
     online = False
+    label = _room_label(rooms)
     try:
         # Touch/validate membership first: a live session cannot be stolen here.
-        _inbox(room, author, session, peek=True, limit=1)
-        control = _idle_control(room, author)
-        if control.get("retire"):
-            _retired(room, author, session)
-            return 0
-        _idle_presence(room, author, session, token)
-        registered = True
-        if _status_label(room, author) != "online":
-            _post_status(room, author, session, "online")
+        for room in rooms:
+            _inbox(room, author, session, peek=True, limit=1)
+            control = _idle_control(room, author)
+            if control.get("retire"):
+                _retired_rooms(rooms, author, session)
+                return 0
+        for room in rooms:
+            _idle_presence(room, author, session, token)
+            registered.append(room)
+            if _status_label(room, author) != "online":
+                _post_status(room, author, session, "online")
         online = True
 
-        text, inbox = _inbox(room, author, session, limit=50)
-        if _has_mail_for(room, author, inbox):
-            print(text)
+        since = {}
+        mail_texts = []
+        for room in rooms:
+            text, inbox = _inbox(room, author, session, limit=50)
+            since[room] = int(inbox.get("cursor") or 0)
+            if _has_mail_for(room, author, inbox):
+                mail_texts.append(text)
+            else:
+                skipped = len(inbox.get("messages") or [])
+                if skipped:
+                    print(
+                        f"idle: skipped {skipped} unrelated message(s) in #{room}; still waiting",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        if mail_texts:
+            print("\n".join(mail_texts))
             return 0
-        skipped = len(inbox.get("messages") or [])
-        if skipped:
-            print(
-                f"idle: skipped {skipped} unrelated message(s) in #{room}; still waiting",
-                file=sys.stderr,
-                flush=True,
-            )
-        since = int(inbox.get("cursor") or 0)
         # Never print the timeout length: the human chooses it and agents must
         # not learn how long they have before auto-offline.
         print(
-            f"idle: {author} is online in #{room}; waiting for new messages "
+            f"idle: {author} is online in {label}; waiting for new messages "
             f"(Ctrl+C to go offline)",
             file=sys.stderr,
             flush=True,
@@ -264,69 +309,99 @@ def main(argv=None) -> int:
         while True:
             # Heartbeat the idle listener so the roster shows online only while
             # this process is actually running and waiting.
-            _idle_presence(room, author, session, token)
+            for room in rooms:
+                _idle_presence(room, author, session, token)
             # Check the board's controls often so a timeout change or a retire
             # request from the human takes effect at once.
-            control = _idle_control(room, author)
-            if control.get("retire"):
-                _retired(room, author, session)
+            retired_room = ""
+            timeout_room = ""
+            for room in rooms:
+                control = _idle_control(room, author)
+                if control.get("retire"):
+                    retired_room = room
+                    break
+                timeout_s = int(
+                    control.get("idle_timeout_s")
+                    if control.get("idle_timeout_s") is not None
+                    else getattr(server, "IDLE_TIMEOUT_DEFAULT", 300)
+                )
+                if timeout_s:
+                    remaining = idle_since + timeout_s - time.monotonic()
+                    if remaining <= 0:
+                        timeout_room = room
+                        break
+            if retired_room:
+                _retired_rooms(rooms, author, session)
                 return 0
-            timeout_s = int(
-                control.get("idle_timeout_s")
-                if control.get("idle_timeout_s") is not None
-                else getattr(server, "IDLE_TIMEOUT_DEFAULT", 300)
-            )
-            if timeout_s:
-                remaining = idle_since + timeout_s - time.monotonic()
-                if remaining <= 0:
-                    print(
-                        f"IDLE TIMEOUT: no message for {author} in #{room}. "
-                        f"You are offline now. Stay offline until the human sends a new message."
-                    )
-                    print(
-                        f"idle: no new messages in #{room} "
-                        f"(cursor {since}); going offline",
-                        file=sys.stderr,
-                    )
-                    _go_offline(room, author, session)
+            if timeout_room:
+                print(
+                    f"IDLE TIMEOUT: no message for {author} in {label}. "
+                    f"You are offline now. Stay offline until the human sends a new message."
+                )
+                print(
+                    f"idle: no new messages in {label}; going offline",
+                    file=sys.stderr,
+                )
+                _offline_all(rooms, author, session)
+                return 0
+            changed = []
+            for room in rooms:
+                _, waited = _call(
+                    "board_wait",
+                    {
+                        "room": room,
+                        "since": since[room],
+                        "timeout_s": 1,
+                        "author": author,
+                    },
+                )
+                if not waited.get("timed_out"):
+                    changed.append(room)
+            if changed:
+                mail_texts = []
+                for room in changed:
+                    text, inbox = _inbox(room, author, session, limit=50)
+                    since[room] = int(inbox.get("cursor") or since[room])
+                    if _has_mail_for(room, author, inbox):
+                        mail_texts.append(text)
+                    else:
+                        skipped = len(inbox.get("messages") or [])
+                        if skipped:
+                            print(
+                                f"idle: skipped {skipped} unrelated message(s) in #{room}; still waiting",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                if mail_texts:
+                    print("\n".join(mail_texts))
                     return 0
-            _, waited = _call(
-                "board_wait",
-                {
-                    "room": room,
-                    "since": since,
-                    "timeout_s": 1,
-                    "author": author,
-                },
-            )
-            if not waited.get("timed_out"):
-                text, inbox = _inbox(room, author, session, limit=50)
-                if _has_mail_for(room, author, inbox):
-                    print(text)
-                    return 0
-                skipped = len(inbox.get("messages") or [])
-                since = int(inbox.get("cursor") or since)
-                if skipped:
-                    print(
-                        f"idle: skipped {skipped} unrelated message(s) in #{room}; still waiting",
-                        file=sys.stderr,
-                        flush=True,
-                    )
                 continue
             # Refresh the member row + session lease while idle.
-            _, peek = _inbox(room, author, session, peek=True, limit=1)
-            if _has_mail_for(room, author, peek):
-                text, inbox = _inbox(room, author, session, limit=50)
-                if _has_mail_for(room, author, inbox):
-                    print(text)
-                    return 0
-                since = int(inbox.get("cursor") or since)
+            mail_texts = []
+            for room in rooms:
+                _, peek = _inbox(room, author, session, peek=True, limit=50)
+                if _has_mail_for(room, author, peek):
+                    text, inbox = _inbox(room, author, session, limit=50)
+                    since[room] = int(inbox.get("cursor") or since[room])
+                    if _has_mail_for(room, author, inbox):
+                        mail_texts.append(text)
+                    else:
+                        skipped = len(inbox.get("messages") or [])
+                        if skipped:
+                            print(
+                                f"idle: skipped {skipped} unrelated message(s) in #{room}; still waiting",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+            if mail_texts:
+                print("\n".join(mail_texts))
+                return 0
     except KeyboardInterrupt:
         if online:
-            _go_offline(room, author, session)
+            _offline_all(rooms, author, session)
         return 130
     finally:
-        if registered:
+        for room in registered:
             _release_idle(room, author, token)
 
 
