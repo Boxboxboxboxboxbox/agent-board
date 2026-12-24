@@ -165,6 +165,7 @@ const state = {
   promptCache: '',
   connectCopyTimer: null,
   searchTimer: null,
+  composerErrorTimer: null,
   swarmOpen: false,
   swarmProject: '',
   swarmSig: '',
@@ -3735,13 +3736,24 @@ function syncComposer(room) {
 
 function showComposerError(message) {
   const error = $('#composer-error');
+  const bodyEl = $('#composer-body');
   error.textContent = message;
   error.hidden = false;
-  $('#composer-body').classList.add('is-invalid');
-  $('#composer-body').setAttribute('aria-invalid', 'true');
+  bodyEl.classList.add('is-invalid');
+  bodyEl.setAttribute('aria-invalid', 'true');
+  window.clearTimeout(state.composerErrorTimer);
+  state.composerErrorTimer = window.setTimeout(() => {
+    state.composerErrorTimer = null;
+    if (!$('#composer-error').hidden) {
+      bodyEl.classList.remove('is-invalid');
+      bodyEl.removeAttribute('aria-invalid');
+    }
+  }, 500);
 }
 
 function clearComposerError() {
+  window.clearTimeout(state.composerErrorTimer);
+  state.composerErrorTimer = null;
   const error = $('#composer-error');
   error.hidden = true;
   error.textContent = '';
