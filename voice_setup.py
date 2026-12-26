@@ -70,6 +70,36 @@ def model_cached(engine: str) -> bool:
     return False
 
 
+def model_cache_dir(engine: str) -> Path | None:
+    model = MODELS.get(engine)
+    if not model:
+        return None
+    return hf_cache_dir() / ("models--" + model.replace("/", "--"))
+
+
+def remove_model(engine: str) -> dict:
+    """Delete the cached model checkpoint for an engine; keeps the shared venv."""
+    folder = model_cache_dir(engine)
+    if folder is None:
+        return {"engine": engine, "removed": False, "freed_bytes": 0}
+    freed = 0
+    blobs = folder / "blobs"
+    try:
+        if blobs.is_dir():
+            for entry in blobs.iterdir():
+                try:
+                    if entry.is_file():
+                        freed += entry.stat().st_size
+                except OSError:
+                    pass
+        existed = folder.exists()
+        if existed:
+            shutil.rmtree(folder)
+    except OSError as exc:
+        raise RuntimeError(f"could not remove {folder}: {exc}") from exc
+    return {"engine": engine, "removed": bool(existed), "freed_bytes": freed}
+
+
 def venv_python(root: Path = HERE) -> Path:
     target = root / ".venv-voice"
     if sys.platform.startswith("win"):

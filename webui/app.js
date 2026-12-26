@@ -99,7 +99,7 @@ const state = {
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
   glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
   editInComposer: localStorage.getItem('ab-edit-in-composer') === '1',
-  msgHighlight: localStorage.getItem('ab-msg-highlight') || '',
+  msgHighlight: localStorage.getItem('ab-msg-highlight') || 'amber',
   voiceInputId: localStorage.getItem('ab-voice-mic') || '',
   voiceVolume: readStoredVoiceVolume(),
   inlineEdit: null,
@@ -123,6 +123,8 @@ const state = {
   claimsSig: '',
   releasingTaskSeq: 0,
   releasingClaimKey: '',
+  uninstallArm: '',
+  uninstallTimer: null,
   unmarkingTaskSeq: 0,
   lastRenderedRoom: '',
   lastRenderedSeq: 0,
@@ -4484,10 +4486,11 @@ function renderVoiceEngineList(data) {
       )
     );
     let label = 'Install';
+    const uninstall = !installing && Boolean(engine.installed);
     if (installing) {
       label = phase === 'deps' || phase === 'env' ? 'Installing…' : `Downloading ${Math.max(0, percent)}%`;
-    } else if (engine.installed) {
-      label = 'Reinstall';
+    } else if (uninstall) {
+      label = state.uninstallArm === engine.id ? 'Confirm uninstall' : 'Uninstall';
     } else if (engine.error) {
       label = 'Retry';
     }
@@ -4496,10 +4499,14 @@ function renderVoiceEngineList(data) {
         'button',
         {
           type: 'button',
-          class: 'btn btn-secondary btn-small voice-engine-install',
-          dataset: { engine: engine.id },
+          class: `btn ${
+            uninstall && state.uninstallArm === engine.id ? 'btn-danger' : 'btn-secondary'
+          } btn-small voice-engine-install`,
+          dataset: { engine: engine.id, action: uninstall ? 'uninstall' : 'install' },
           disabled: installing ? true : null,
-          onclick: () => startVoiceEngineInstall(engine.id),
+          title: uninstall ? `Uninstall ${engine.label || engine.id} and delete its downloaded model` : null,
+          onclick: () =>
+            uninstall ? requestVoiceEngineUninstall(engine.id) : startVoiceEngineInstall(engine.id),
         },
         label
       )
@@ -4521,6 +4528,43 @@ function renderVoiceEngineList(data) {
     else if (engine.error) meta = `Install failed: ${engine.error}`;
     row.appendChild(el('span', { class: 'voice-progress-label' }, meta));
     box.appendChild(row);
+  }
+}
+
+function requestVoiceEngineUninstall(engine) {
+  if (!engine) return;
+  if (state.uninstallArm !== engine) {
+    state.uninstallArm = engine;
+    window.clearTimeout(state.uninstallTimer);
+    state.uninstallTimer = window.setTimeout(() => {
+      state.uninstallArm = '';
+      state.uninstallTimer = null;
+      renderVoiceSettings();
+    }, 4000);
+    renderVoiceSettings();
+    return;
+  }
+  window.clearTimeout(state.uninstallTimer);
+  state.uninstallArm = '';
+  state.uninstallTimer = null;
+  startVoiceEngineUninstall(engine);
+}
+
+async function startVoiceEngineUninstall(engine) {
+  if (!engine) return;
+  try {
+    const data = await api('/api/voice/uninstall', { method: 'POST', body: { engine } });
+    if (data && data.config) {
+      VOICE_LOCAL_CONFIG.data = data.config;
+      VOICE_LOCAL_CONFIG.loaded = true;
+    }
+    renderVoiceSettings();
+    const freed = Number(data && data.freed_bytes) || 0;
+    const size = freed > 0 ? ` (freed ${audioSizeLabel(freed)})` : '';
+    const suffix = data && data.switched_to_browser ? '; switched to Browser voice typing' : '';
+    showToast(`Uninstalled ${voiceEngineLabel(engine, data)}${size}${suffix}`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Could not uninstall the voice engine.', 'error');
   }
 }
 
@@ -8449,32 +8493,46 @@ function applyGlassBlur(enabled) {
   if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
-const DEFAULT_MSG_HIGHLIGHT = '#fcd34d';
+const MSG_HIGHLIGHT_PRESETS = [
+  { id: 'amber', name: 'Amber', color: '#fcd34d' },
+  { id: 'blue', name: 'Electric blue', color: '#5aa7ff' },
+  { id: 'violet', name: 'Violet', color: '#b18cff' },
+  { id: 'neon', name: 'Neon green', color: '#c6ff4a' },
+  { id: 'red', name: 'Red', color: '#ff5c5c' },
+  { id: 'aqua', name: 'Aqua', color: '#3fe3e0' },
+];
 
 function normalizeHexColor(value) {
   const raw = String(value || '').trim();
   return /^#[0-9a-f]{6}$/i.test(raw) ? raw.toLowerCase() : '';
 }
 
-function applyMsgHighlight(color, persist = true) {
-  const hex = normalizeHexColor(color);
-  state.msgHighlight = hex;
+function applyMsgHighlight(presetId, persist = true) {
+  const raw = String(presetId || '').trim().toLowerCase();
+  const hex = normalizeHexColor(raw);
+  const preset =
+    MSG_HIGHLIGHT_PRESETS.find((item) => item.id === raw || (hex && item.color.toLowerCase() === hex)) ||
+    MSG_HIGHLIGHT_PRESETS[0];
+  state.msgHighlight = preset.id;
   if (persist) {
-    if (hex) localStorage.setItem('ab-msg-highlight', hex);
-    else localStorage.removeItem('ab-msg-highlight');
+    if (preset.id === 'amber') localStorage.removeItem('ab-msg-highlight');
+    else localStorage.setItem('ab-msg-highlight', preset.id);
   }
   const root = document.documentElement;
-  if (hex) {
-    root.style.setProperty('--amber', hex);
-    root.style.setProperty('--amber-soft', `color-mix(in srgb, ${hex} 12%, transparent)`);
-  } else {
+  if (preset.id === 'amber') {
     root.style.removeProperty('--amber');
     root.style.removeProperty('--amber-soft');
+  } else {
+    root.style.setProperty('--amber', preset.color);
+    root.style.setProperty('--amber-soft', `color-mix(in srgb, ${preset.color} 12%, transparent)`);
   }
-  const input = $('#msg-highlight-color');
-  if (input) input.value = hex || DEFAULT_MSG_HIGHLIGHT;
   const name = $('#msg-highlight-name');
-  if (name) name.textContent = hex ? hex.toUpperCase() : 'Amber (default)';
+  if (name) name.textContent = preset.id === 'amber' ? `${preset.name} (default)` : preset.name;
+  for (const button of document.querySelectorAll('#msg-highlight-picker .msg-highlight-swatch')) {
+    const selected = button.dataset.highlight === preset.id;
+    button.setAttribute('aria-checked', selected ? 'true' : 'false');
+    button.tabIndex = selected ? 0 : -1;
+  }
 }
 
 function applyEditInComposer(enabled, persist = true) {
@@ -14538,10 +14596,29 @@ function bindEvents() {
   if (glassBlurToggle) glassBlurToggle.addEventListener('click', () => applyGlassBlur(!state.glassBlur));
   const editComposerToggle = $('#edit-composer-toggle');
   if (editComposerToggle) editComposerToggle.addEventListener('click', () => applyEditInComposer(!state.editInComposer));
-  const msgHighlightInput = $('#msg-highlight-color');
-  if (msgHighlightInput) msgHighlightInput.addEventListener('input', (event) => applyMsgHighlight(event.target.value, true));
-  const msgHighlightReset = $('#msg-highlight-reset');
-  if (msgHighlightReset) msgHighlightReset.addEventListener('click', () => applyMsgHighlight('', true));
+  const msgHighlightPicker = $('#msg-highlight-picker');
+  if (msgHighlightPicker) {
+    msgHighlightPicker.addEventListener('click', (event) => {
+      const button = event.target.closest && event.target.closest('.msg-highlight-swatch');
+      if (button) applyMsgHighlight(button.dataset.highlight, true);
+    });
+    msgHighlightPicker.addEventListener('keydown', (event) => {
+      const dir =
+        event.key === 'ArrowRight' || event.key === 'ArrowDown'
+          ? 1
+          : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+            ? -1
+            : 0;
+      if (!dir) return;
+      const buttons = Array.from(msgHighlightPicker.querySelectorAll('.msg-highlight-swatch'));
+      if (!buttons.length) return;
+      event.preventDefault();
+      const current = Math.max(0, buttons.findIndex((b) => b.dataset.highlight === state.msgHighlight));
+      const next = buttons[(current + dir + buttons.length) % buttons.length];
+      applyMsgHighlight(next.dataset.highlight, true);
+      next.focus();
+    });
+  }
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   const voiceEngineSelect = $('#voice-engine-select');

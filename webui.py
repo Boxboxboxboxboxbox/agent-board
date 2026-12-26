@@ -2038,6 +2038,60 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "engine": engine, "progress": progress, "config": voice_payload(self.board)})
             return
 
+        if parts == ["api", "voice", "uninstall"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            engine = str(body.get("engine") or "").strip().lower()
+            if engine not in self.board.voice_engine_ids():
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"unknown voice engine {body.get('engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
+                )
+            entry = next(
+                (item for item in self.board.read_voice_config()["engines"] if item["id"] == engine), None
+            )
+            if entry is None or entry.get("packaged") or engine == "browser":
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"voice engine {engine!r} has nothing to uninstall")
+            progress = read_voice_install(engine) or {}
+            if progress.get("active"):
+                raise ApiError(
+                    HTTPStatus.CONFLICT,
+                    f"{engine} is still installing; wait for the install to finish before uninstalling",
+                )
+            if voice_health() is not None:
+                try:
+                    _voice_http("POST", "/unload", b"", None, timeout=10.0)
+                except ApiError:
+                    pass
+            try:
+                result = voice_setup.remove_model(engine)
+            except Exception as exc:  # noqa: BLE001 - report the file error to the UI
+                raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc)) from None
+            switched = False
+            if self.board.read_voice_config()["engine"] == engine:
+                self.board.update_voice_config({"engine": "browser"})
+                switched = True
+            try:
+                progress_path, pid_path, _log_path = voice_install_paths(engine)
+                for stale in (progress_path, pid_path):
+                    if stale.exists():
+                        stale.unlink()
+            except OSError:
+                pass
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "engine": engine,
+                    "uninstalled": bool(result.get("removed")),
+                    "freed_bytes": int(result.get("freed_bytes") or 0),
+                    "switched_to_browser": switched,
+                    "config": voice_payload(self.board),
+                },
+            )
+            return
+
         if parts == ["api", "voice", "warm"]:
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")

@@ -555,13 +555,19 @@ needs no download.
   download.
 
 The local engines are installed from Settings > Voice typing: each local engine
-row has an **Install** button and a download progress bar. Installing creates
-`.venv-voice` (PyTorch + Transformers) when missing and downloads the model
-checkpoint; the server runs `voice_install.py` in the background and reports
-progress through `GET /api/voice` and `GET /api/voice/install?engine=...`.
-`POST /api/voice/install` with `{"engine": "granite"|"cohere"}` starts an
-install; the browser engine refuses installs (400). You can still install by
-hand with `python3 voice_setup.py setup` and `python3 voice_setup.py download`.
+row has an **Install** button and a download progress bar when it is missing,
+and an **Uninstall** button (click twice to confirm) when it is installed.
+Installing creates `.venv-voice` (PyTorch + Transformers) when missing and
+downloads the model checkpoint; the server runs `voice_install.py` in the
+background and reports progress through `GET /api/voice` and
+`GET /api/voice/install?engine=...`. `POST /api/voice/install` with
+`{"engine": "granite"|"cohere"}` starts an install; the browser engine refuses
+installs (400). `POST /api/voice/uninstall` with `{"engine": "granite"|"cohere"}`
+unloads the sidecar, deletes that engine's cached model files (it keeps the
+shared `.venv-voice`), and switches the selected engine to `browser` when it
+was the selected one; the browser engine refuses uninstalls (400) and an engine
+that is still downloading cannot be uninstalled (409). You can still install
+by hand with `python3 voice_setup.py setup` and `python3 voice_setup.py download`.
 
 Both local engines run through `voice_service.py` in `.venv-voice`; audio never
 leaves the computer. The server starts the sidecar on first use and logs it to
@@ -570,9 +576,9 @@ table (`voice_config`) with `browser` as the fallback default. The browser
 records 16 kHz mono audio in the composer, detects speech pauses, shows live
 interim text (LocalAgreement-2: words commit once two windows agree) and runs a
 final pass when you pause. The server routes are `GET/PATCH /api/voice`,
-`GET /api/voice/status`, `GET/POST /api/voice/install`,
+`GET /api/voice/status`, `GET/POST /api/voice/install`, `POST /api/voice/uninstall`,
 `POST /api/voice/transcribe?engine=granite|cohere` (WAV or raw 16 kHz mono
-s16le PCM body) and `POST /api/voice/warm`. If the selected local engine is not
+s16le PCM body) and `POST /api/voice/warm` (the sidecar also has `POST /unload`). If the selected local engine is not
 installed yet, clicking the mic falls back to browser voice typing and tells you
 to install the engine in Settings.
 
@@ -610,7 +616,7 @@ timeout for every idling script. The browser posts as `human` with its own
 session id. In the sidebar footer sit a **Settings** gear (opens a two-pane
 settings dialog with section tabs on the left: **Appearance** (light/dark
 theme, theme color swatches, visual effect switches), **Messages** (edit in
-composer, message highlight color), **Voice typing** (provider selector with
+composer, message highlight color presets), **Voice typing** (provider selector with
 per-engine Install buttons and download progress, microphone picker, input
 volume, Hear myself test), **LAN access** (toggle, key
 link, copy/reset key) and **Server** (Provider manager and **Shut down board**,

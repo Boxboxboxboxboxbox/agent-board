@@ -4315,6 +4315,45 @@ class VoiceEnginesTest(MasterServiceTestCase):
             payload = json.loads(ctx.exception.read().decode("utf-8"))
             self.assertIn("voice_setup.py setup", payload["error"])
 
+    def test_voice_uninstall_route(self):
+        with mock.patch.object(webui, "voice_installed", return_value=False), mock.patch.object(
+            webui, "voice_health", return_value=None
+        ), mock.patch.object(webui.voice_setup, "model_cached", return_value=True), mock.patch.object(
+            webui.voice_setup,
+            "remove_model",
+            return_value={"engine": "cohere", "removed": True, "freed_bytes": 2048},
+        ) as remove, self.running_server(with_master=False) as (base, httpd):
+            status, data = self.http_request(base, "PATCH", "/api/voice", {"engine": "cohere"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["engine"], "cohere")
+            status, data = self.http_request(base, "POST", "/api/voice/uninstall", {"engine": "cohere"})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["uninstalled"])
+            self.assertEqual(data["freed_bytes"], 2048)
+            self.assertTrue(data["switched_to_browser"])
+            self.assertEqual(data["config"]["engine"], "browser")
+            remove.assert_called_once_with("cohere")
+            status, data = self.http_request(base, "POST", "/api/voice/uninstall", {"engine": "browser"})
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(base, "POST", "/api/voice/uninstall", {"engine": "nope"})
+            self.assertEqual(status, 400, data)
+
+    def test_voice_remove_model_deletes_cache_dir(self):
+        voice_setup = webui.voice_setup
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "models--ibm-granite--granite-speech-5.0-470m-turboctc"
+            (folder / "blobs").mkdir(parents=True)
+            (folder / "blobs" / "weights").write_bytes(b"x" * 128)
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": tmp}):
+                self.assertFalse(voice_setup.model_cached("granite"))
+                result = voice_setup.remove_model("granite")
+                self.assertTrue(result["removed"])
+                self.assertEqual(result["freed_bytes"], 128)
+                self.assertFalse(folder.exists())
+                again = voice_setup.remove_model("granite")
+                self.assertFalse(again["removed"])
+                self.assertEqual(again["freed_bytes"], 0)
+
 
 class LanAccessTest(MasterServiceTestCase):
     def raw_request(self, base, method, path, headers=None, body=None):

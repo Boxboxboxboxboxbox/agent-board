@@ -1357,14 +1357,30 @@
             </div>
             <div class="field">
               <div class="field-head">
-                <label for="msg-highlight-color">Highlight color</label>
+                <label id="msg-highlight-label">Highlight color</label>
                 <span class="accent-current" id="msg-highlight-name">Amber (default)</span>
               </div>
-              <div class="input-row msg-highlight-row">
-                <input id="msg-highlight-color" type="color" value="#fcd34d" aria-label="Message highlight color">
-                <button class="btn btn-ghost" id="msg-highlight-reset" type="button">Reset to amber</button>
+              <div class="accent-picker msg-highlight-picker" id="msg-highlight-picker" role="radiogroup" aria-labelledby="msg-highlight-label">
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="true" data-highlight="amber" aria-label="Amber (default)" title="Amber (default)" style="--swatch: #fcd34d; --swatch-ink: #241300">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="false" data-highlight="blue" aria-label="Electric blue" title="Electric blue" style="--swatch: #5aa7ff; --swatch-ink: #04162b">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="false" data-highlight="violet" aria-label="Violet" title="Violet" style="--swatch: #b18cff; --swatch-ink: #150a2e">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="false" data-highlight="neon" aria-label="Neon green" title="Neon green" style="--swatch: #c6ff4a; --swatch-ink: #0b1400">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="false" data-highlight="red" aria-label="Red" title="Red" style="--swatch: #ff5c5c; --swatch-ink: #2a0606">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
+                <button class="accent-swatch msg-highlight-swatch" type="button" role="radio" aria-checked="false" data-highlight="aqua" aria-label="Aqua" title="Aqua" style="--swatch: #3fe3e0; --swatch-ink: #032224">
+                  <svg class="icon icon-sm accent-swatch-check" aria-hidden="true"><use href="#i-check"></use></svg>
+                </button>
               </div>
-              <p class="hint">Color for amber highlights in messages: open tasks, unresolved asks, pins and busy status marks. Amber is the default.</p>
+              <p class="hint">Preset colors for amber highlights in messages: open tasks, unresolved asks, pins and busy status marks. Amber is the default.</p>
             </div>
           </section>
           <section class="settings-panel" id="settings-panel-voice" role="tabpanel" aria-labelledby="settings-tab-voice" data-settings-panel="voice" hidden>

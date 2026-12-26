@@ -1225,28 +1225,8 @@ a {
   flex: none;
 }
 
-.msg-highlight-row {
-  align-items: center;
-}
-
-#msg-highlight-color {
-  flex: none;
-  width: 54px;
-  height: 34px;
-  padding: 2px;
-  cursor: pointer;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-
-#msg-highlight-color::-webkit-color-swatch-wrapper {
-  padding: 0;
-}
-
-#msg-highlight-color::-webkit-color-swatch {
-  border: none;
-  border-radius: 5px;
+.msg-highlight-picker {
+  padding: 4px 0 2px;
 }
 
 .voice-engine-list {

@@ -259,6 +259,12 @@ def warm(engine_id: str) -> dict:
     return {"ok": True, "engine": engine_id, "ms": int(round((time.time() - started) * 1000))}
 
 
+def unload() -> dict:
+    with _LOCK:
+        _unload_locked()
+    return health()
+
+
 def health() -> dict:
     engines = {}
     for engine_id, spec in ENGINES.items():
@@ -337,6 +343,11 @@ class VoiceHandler(BaseHTTPRequestHandler):
                 engine_id = body.get("engine") if isinstance(body, dict) else None
                 result = warm(engine_id or DEFAULT_ENGINE)
                 return self._send_json(HTTPStatus.OK, {**result, "status": health()})
+            if path == "/unload":
+                if method != "POST":
+                    return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                self._read_body()
+                return self._send_json(HTTPStatus.OK, unload())
             if path == "/transcribe":
                 if method != "POST":
                     return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
