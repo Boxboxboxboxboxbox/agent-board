@@ -63,9 +63,16 @@ function faviconHref(color) {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
+function readStoredVoiceVolume() {
+  const raw = localStorage.getItem('ab-voice-volume');
+  if (raw === null) return 100;
+  const value = Number(raw);
+  return Number.isFinite(value) ? Math.max(0, Math.min(200, value)) : 100;
+}
+
 const state = {
   data: null,
-  selectedRoom: readHashRoom() || localStorage.getItem('ab-room') || '',
+  selectedRoom: readHashRoom() || '',
   filterKind: 'all',
   search: '',
   replyTo: null,
@@ -84,6 +91,7 @@ const state = {
   shutDown: false,
   shutdownArmTimer: null,
   brandOpen: false,
+  navFromHistory: false,
   brandVisitChecked: false,
   brandSeenPosted: false,
   theme: localStorage.getItem('ab-theme') || 'dark',
@@ -91,6 +99,9 @@ const state = {
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
   glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
   editInComposer: localStorage.getItem('ab-edit-in-composer') === '1',
+  msgHighlight: localStorage.getItem('ab-msg-highlight') || '',
+  voiceInputId: localStorage.getItem('ab-voice-mic') || '',
+  voiceVolume: readStoredVoiceVolume(),
   inlineEdit: null,
   roomsSig: '',
   filtersSig: '',
@@ -111,6 +122,7 @@ const state = {
   tasksSig: '',
   claimsSig: '',
   releasingTaskSeq: 0,
+  releasingClaimKey: '',
   unmarkingTaskSeq: 0,
   lastRenderedRoom: '',
   lastRenderedSeq: 0,
@@ -596,6 +608,7 @@ function initCustomSelects() {
     'spawn-provider',
     'spawn-model',
     'voice-engine-select',
+    'voice-mic-select',
   ]) {
     enhanceSelect($(`#${id}`));
   }
@@ -657,12 +670,18 @@ function readHashProviders() {
   return (window.location.hash || '') === '#providers';
 }
 
-function writeHash(room) {
+function setHashLocation(target, { push = false } = {}) {
+  const next = target || '';
+  if ((window.location.hash || '') === next) return;
+  const url = next || `${window.location.pathname}${window.location.search}`;
+  if (push && !state.navFromHistory) history.pushState({ ab: true }, '', url);
+  else history.replaceState({ ab: true }, '', url);
+}
+
+function writeHash(room, { push = false } = {}) {
   if (state.brandOpen || state.swarmOpen || state.providersOpen || state.controlOpen) return;
-  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
-  if (window.location.hash !== target) {
-    history.replaceState(null, '', target);
-  }
+  const target = room ? `#room=${encodeURIComponent(room)}` : '';
+  setHashLocation(target, { push });
 }
 
 function rememberBrandSeen() {
@@ -695,7 +714,7 @@ function maybeShowFirstVisitBrand(data) {
     return;
   }
   if (window.location.hash) return;
-  history.replaceState(null, '', '#brand');
+  setHashLocation('#brand');
   state.brandOpen = true;
   applyBrandView();
   document.title = 'agent-board · all your agents, one command deck';
@@ -715,7 +734,7 @@ function openBrand({ focus = true } = {}) {
   const wasOpen = state.brandOpen;
   state.brandOpen = true;
   applyBrandView();
-  if (window.location.hash !== '#brand') history.replaceState(null, '', '#brand');
+  setHashLocation('#brand');
   document.title = 'agent-board · all your agents, one command deck';
   const page = $('#brand-page');
   if (page) {
@@ -731,8 +750,8 @@ function enterBoardFromBrand() {
     applyBrandView();
   }
   const room = state.selectedRoom || readHashRoom();
-  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  const target = room ? `#room=${encodeURIComponent(room)}` : '';
+  setHashLocation(target, { push: true });
   if (state.data) render();
   const main = $('#main');
   if (main) main.focus({ preventScroll: true });
@@ -1162,9 +1181,19 @@ function applyState(data) {
   maybeShowFirstVisitBrand(data);
 
   if (data.room && data.room.id) {
-    state.selectedRoom = data.room.id;
-    localStorage.setItem('ab-room', data.room.id);
-    writeHash(data.room.id);
+    if (!state.selectedRoom) {
+      // Fresh open: start on the blank landing page until a room is selected.
+      data.room = null;
+    } else if (state.selectedRoom === data.room.id) {
+      localStorage.setItem('ab-room', data.room.id);
+      writeHash(data.room.id);
+    } else {
+      // The selected room no longer exists: fall back to the blank page.
+      state.selectedRoom = '';
+      localStorage.removeItem('ab-room');
+      data.room = null;
+      writeHash('');
+    }
   } else if (!data.rooms || data.rooms.length === 0) {
     state.selectedRoom = '';
     localStorage.removeItem('ab-room');
@@ -1201,7 +1230,7 @@ function updateOnboardPreview() {
   const preview = [
     `Connect to agent-board room "${room}" as "codex".`,
     `Board URL: ${boardUrl}`,
-    'Start every turn with board_inbox. Claim files before editing, claim tasks with board_claim_task, post findings with board_post, and answer asks addressed to you.',
+    'Start every turn with board_inbox. Claim files before editing, claim tasks with board_claim_task, report task progress with board_task_progress, post findings with board_post, and answer asks addressed to you.',
   ].join('\n');
   state.onboardPreview = preview;
   const previewEl = $('#onboard-preview');
@@ -1601,7 +1630,7 @@ function selectRoom(roomId) {
     applyProvidersView();
   }
   if (state.selectedRoom === roomId) {
-    writeHash(roomId);
+    writeHash(roomId, { push: true });
     if (state.data) render();
     return;
   }
@@ -1626,7 +1655,7 @@ function selectRoom(roomId) {
     error.hidden = true;
     error.textContent = '';
   }
-  writeHash(roomId);
+  writeHash(roomId, { push: true });
   refreshState({ silent: true });
 }
 
@@ -1667,11 +1696,15 @@ function render() {
   const swarmView = $('#swarm-view');
   const controlView = $('#control-view');
   const providersView = $('#providers-view');
+  const homeBlank = Boolean(hasRooms && !room && !swarmActive && !controlActive && !providersActive && !state.brandOpen);
+  const homeBlankView = $('#home-blank');
   onboarding.hidden = hasRooms || swarmActive || controlActive || providersActive;
   dashboard.hidden = !hasRooms || !room || swarmActive || controlActive || providersActive;
   if (swarmView) swarmView.hidden = !swarmActive;
   if (controlView) controlView.hidden = !controlActive;
   if (providersView) providersView.hidden = !providersActive;
+  if (homeBlankView) homeBlankView.hidden = !homeBlank;
+  document.body.classList.toggle('is-blank', homeBlank);
 
   if (providersActive) {
     renderProvidersPage();
@@ -1685,6 +1718,7 @@ function render() {
     renderControl();
     return;
   }
+  if (homeBlank) return;
   if (!hasRooms || !room) {
     renderOnboarding(data);
     return;
@@ -1805,7 +1839,7 @@ function renderTopbar(room, hasRooms) {
     document.title = 'agent-board · command deck';
   } else {
     eyebrow.textContent = 'Command deck';
-    title.textContent = 'Loading room…';
+    title.textContent = 'agent-board';
     purpose.textContent = '';
     purpose.title = '';
     if (editPurpose) editPurpose.hidden = true;
@@ -1922,7 +1956,9 @@ function messageDigest(messages) {
     const body = msg.body || '';
     let bodyHash = 0;
     for (let i = 0; i < body.length; i += 1) bodyHash = (bodyHash * 31 + body.charCodeAt(i)) | 0;
-    parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}:${msg.claimed_by || ''}:${msg.claimed_at || ''}`);
+    const todos = (msg.todos || []).map((todo) => `${todo && todo.done ? 'x' : ' '}:${todo && todo.text ? todo.text : ''}`).join(',');
+    const percent = msg.percent === null || msg.percent === undefined ? '' : msg.percent;
+    parts.push(`${msg.seq}:${msg.kind}:${msg.edited_at || ''}:${bodyHash}:${msg.pinned_at || ''}:${msg.claimed_by || ''}:${msg.claimed_at || ''}:${percent}:${todos}:${msg.progress_at || ''}`);
   }
   return parts.join('|');
 }
@@ -2594,6 +2630,63 @@ function renderMessageBody(body) {
   return renderRichText(body, 'message-body', currentRoom());
 }
 
+function taskProgressParts(msg) {
+  const todos = Array.isArray(msg.todos) ? msg.todos : [];
+  const total = todos.length;
+  const done = todos.filter((todo) => todo && todo.done).length;
+  const raw = typeof msg.percent === 'number' && Number.isFinite(msg.percent) ? msg.percent : null;
+  const percent = raw === null ? null : Math.max(0, Math.min(100, Math.round(raw)));
+  return { todos, total, done, percent };
+}
+
+function renderTaskProgress(msg, options = {}) {
+  const { todos, total, done, percent } = taskProgressParts(msg);
+  if (!total && percent === null) return null;
+  const compact = Boolean(options.compact);
+  const wrap = el('div', { class: `task-progress${compact ? ' is-compact' : ''}` });
+  const head = el('div', { class: 'task-progress-head' });
+  if (percent !== null) {
+    head.appendChild(el('span', { class: 'task-progress-pct' }, `${percent}% done`));
+    head.appendChild(
+      el(
+        'div',
+        {
+          class: 'task-progress-track',
+          role: 'progressbar',
+          'aria-label': `Task #${msg.seq} progress`,
+          'aria-valuemin': '0',
+          'aria-valuemax': '100',
+          'aria-valuenow': String(percent),
+        },
+        el('span', { class: 'task-progress-fill', style: `width: ${percent}%` })
+      )
+    );
+  }
+  if (total) head.appendChild(el('span', { class: 'task-progress-count' }, `${done}/${total} todos`));
+  if (msg.progress_at) {
+    head.appendChild(
+      el('span', { class: 'task-progress-at', title: fullTime(msg.progress_at) }, `updated ${relativeTime(msg.progress_at)}`)
+    );
+  }
+  wrap.appendChild(head);
+  if (total) {
+    const list = el('ul', { class: 'task-todos' });
+    for (const todo of todos) {
+      const isDone = Boolean(todo && todo.done);
+      list.appendChild(
+        el(
+          'li',
+          { class: `task-todo${isDone ? ' is-done' : ''}` },
+          el('span', { class: 'task-todo-check', 'aria-hidden': 'true' }, isDone ? icon('check', 'icon icon-sm') : null),
+          el('span', { class: 'task-todo-text' }, (todo && todo.text) || '')
+        )
+      );
+    }
+    wrap.appendChild(list);
+  }
+  return wrap;
+}
+
 function renderTaskBar(msg, isOpen) {
   const claimed = Boolean(msg.claimed_by);
   const stateClass = !isOpen ? 'is-done' : claimed ? 'is-claimed' : 'is-unclaimed';
@@ -2846,7 +2939,11 @@ function renderMessageCard(msg, position, total, isRecent, isUnread = false, isU
     meta,
     inlineEditing ? renderInlineEditor(msg) : renderMessageBody(msg.body)
   );
-  if (msg.kind === 'task') main.appendChild(renderTaskBar(msg, taskOpen !== false));
+  if (msg.kind === 'task') {
+    main.appendChild(renderTaskBar(msg, taskOpen !== false));
+    const progress = renderTaskProgress(msg, { compact: false });
+    if (progress) main.appendChild(progress);
+  }
   const refRow = renderRefsRow(msg.refs);
   if (refRow) main.appendChild(refRow);
 
@@ -3311,7 +3408,18 @@ function renderTasks(room) {
   const signature = JSON.stringify([
     room.id,
     Math.floor(Date.now() / 60000),
-    tasks.map((task) => [task.seq, task.author, task.to, task.claimed_by, task.claimed_at, task.body, task.created_at]),
+    tasks.map((task) => [
+      task.seq,
+      task.author,
+      task.to,
+      task.claimed_by,
+      task.claimed_at,
+      task.body,
+      task.created_at,
+      task.percent,
+      task.progress_at,
+      (task.todos || []).map((todo) => `${todo && todo.done ? 'x' : ' '}:${todo && todo.text ? todo.text : ''}`).join(','),
+    ]),
   ]);
   if (signature === state.tasksSig) return;
   state.tasksSig = signature;
@@ -3372,6 +3480,7 @@ function renderTasks(room) {
           task.to ? el('span', {}, `· to @${task.to}`) : null
         ),
         el('div', { class: 'ask-body', title: task.body || '' }, task.body || ''),
+        renderTaskProgress(task, { compact: true }),
         footer
       )
     );
@@ -3411,6 +3520,21 @@ function renderClaims(room) {
       el('span', {}, remainingTime(claim.expires_at))
     );
     if (claim.reason) meta.appendChild(el('span', {}, claim.reason));
+    if (claim.author !== HUMAN) {
+      meta.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-secondary btn-small claim-release-btn',
+            'aria-label': `Release claim on ${claim.path}`,
+            title: `Release @${claim.author}'s claim on ${claim.path}`,
+            onclick: (event) => releaseFileClaim(claim, event.currentTarget),
+          },
+          'Release claim'
+        )
+      );
+    }
     list.appendChild(
       el(
         'div',
@@ -3424,6 +3548,29 @@ function renderClaims(room) {
         meta
       )
     );
+  }
+}
+
+async function releaseFileClaim(claim, button) {
+  const room = currentRoom();
+  if (!room || !claim || state.releasingClaimKey) return;
+  const key = `${claim.author}:${claim.path}`;
+  state.releasingClaimKey = key;
+  setButtonBusy(button, true, 'Releasing…');
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/release`, {
+      method: 'POST',
+      body: { author: HUMAN, holder: claim.author, paths: [claim.path], session: HUMAN_SESSION },
+    });
+    showToast(`Released ${claim.path}`, 'success');
+    state.claimsSig = '';
+    state.agentsSig = '';
+    await refreshState();
+  } catch (err) {
+    showToast(err.message || 'Could not release the claim.', 'error');
+  } finally {
+    state.releasingClaimKey = '';
+    setButtonBusy(button, false);
   }
 }
 
@@ -3802,8 +3949,21 @@ function syncComposer(room) {
     hint = 'Ask goes to everyone and stays open until an agent answers with an answer reply. Type @ to mention an agent.';
   }
   $('#composer-mode-hint').textContent = hint;
-  $('#composer-body').title = 'Enter to send · Shift+Enter for a new line · Type @ to mention an agent';
+  $('#composer-body').title = 'Enter to send · Shift+Enter for a new line · Alt switches mode · Type @ to mention an agent';
   if (!state.editMessageSeq) saveComposerDraft(composerDraftKey(room.id), $('#composer-body').value);
+}
+
+function cycleComposerKind(step = 1) {
+  const kind = $('#composer-kind');
+  const room = currentRoom();
+  if (!kind || !room) return;
+  const options = Array.from(kind.options).filter((option) => !option.hidden && !option.disabled);
+  if (!options.length) return;
+  const current = options.findIndex((option) => option.value === state.composerKind);
+  const next = options[((current < 0 ? 0 : current) + step + options.length) % options.length];
+  state.composerKind = next.value;
+  kind.value = next.value;
+  syncComposer(room);
 }
 
 function showComposerError(message) {
@@ -4265,7 +4425,11 @@ async function loadVoiceConfig() {
         VOICE_LOCAL_CONFIG.data = data;
         VOICE_LOCAL_CONFIG.loaded = true;
         renderVoiceSettings();
-        if (data.service && data.service.loading) scheduleVoiceStatusRefresh();
+        const busy =
+          Boolean(data.service && data.service.loading) ||
+          (data.engines || []).some((item) => item && item.installing);
+        if (busy) startVoiceStatusPolling();
+        else stopVoiceStatusPolling();
         return data;
       }
     } catch (err) {
@@ -4290,26 +4454,121 @@ function voiceEngineLabel(engine, data) {
   return 'Browser voice typing';
 }
 
+function audioSizeLabel(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (value >= 1024 * 1024) return `${Math.round(value / (1024 * 1024))} MB`;
+  return `${Math.round(value / 1024)} KB`;
+}
+
+function renderVoiceEngineList(data) {
+  const box = $('#voice-engine-list');
+  if (!box) return;
+  const engines = ((data && data.engines) || []).filter(
+    (engine) => engine && !engine.packaged && engine.id !== 'browser'
+  );
+  clear(box);
+  box.hidden = !engines.length;
+  for (const engine of engines) {
+    const progress = engine.progress || {};
+    const installing = Boolean(engine.installing);
+    const percent = typeof progress.percent === 'number' ? progress.percent : -1;
+    const phase = String(progress.phase || '');
+    const row = el('div', { class: 'voice-engine-row', dataset: { engine: engine.id } });
+    row.appendChild(
+      el(
+        'div',
+        { class: 'voice-engine-copy' },
+        el('span', { class: 'voice-engine-name' }, engine.label || engine.id),
+        el('span', { class: 'voice-engine-desc' }, engine.description || '')
+      )
+    );
+    let label = 'Install';
+    if (installing) {
+      label = phase === 'deps' || phase === 'env' ? 'Installing…' : `Downloading ${Math.max(0, percent)}%`;
+    } else if (engine.installed) {
+      label = 'Reinstall';
+    } else if (engine.error) {
+      label = 'Retry';
+    }
+    row.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary btn-small voice-engine-install',
+          dataset: { engine: engine.id },
+          disabled: installing ? true : null,
+          onclick: () => startVoiceEngineInstall(engine.id),
+        },
+        label
+      )
+    );
+    const bar = el('div', { class: 'voice-progress', hidden: !installing });
+    const fill = el('i');
+    const indeterminate = phase === 'deps' || phase === 'env' || percent < 0;
+    if (installing && indeterminate) bar.classList.add('is-indeterminate');
+    else fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    let meta = 'Not installed';
+    if (installing) {
+      if (phase === 'deps' || phase === 'env') meta = progress.message || 'Installing PyTorch and Transformers…';
+      else if (progress.total) {
+        meta = `${Math.max(0, percent)}% · ${audioSizeLabel(progress.downloaded)} of ${audioSizeLabel(progress.total)}`;
+      } else meta = progress.message || 'Downloading model weights…';
+    } else if (engine.installed) meta = 'Installed';
+    else if (engine.error) meta = `Install failed: ${engine.error}`;
+    row.appendChild(el('span', { class: 'voice-progress-label' }, meta));
+    box.appendChild(row);
+  }
+}
+
+async function startVoiceEngineInstall(engine) {
+  if (!engine) return;
+  try {
+    const data = await api('/api/voice/install', { method: 'POST', body: { engine } });
+    if (data && data.config) {
+      VOICE_LOCAL_CONFIG.data = data.config;
+      VOICE_LOCAL_CONFIG.loaded = true;
+    }
+    renderVoiceSettings();
+    showToast(`Installing ${voiceEngineLabel(engine, VOICE_LOCAL_CONFIG.data)}…`);
+    startVoiceStatusPolling();
+  } catch (err) {
+    showToast(err.message || 'Could not start the install.', 'error');
+  }
+}
+
 function renderVoiceSettings() {
   const data = VOICE_LOCAL_CONFIG.data;
   const select = $('#voice-engine-select');
   const status = $('#voice-engine-status');
   const hint = $('#voice-engine-hint');
-  const engine = (data && data.engine) || 'granite';
+  const engine = (data && (data.engine || data.default_engine)) || 'browser';
   if (select && select.value !== engine) select.value = engine;
   if (select) refreshCustomSelect(select);
+  const engines = (data && data.engines) || [];
+  const entry = engines.find((item) => item && item.id === engine);
   const service = (data && data.service) || {};
   const loadingLabel = service.loading ? voiceEngineLabel(service.loading, data) : '';
+  const packaged = engine === 'browser' || Boolean(entry && entry.packaged);
+  renderVoiceEngineList(data);
   if (status) {
     let text = 'Checking…';
     if (data) {
-      if (!service.installed) text = 'Not installed';
+      if (packaged) text = 'Ready';
+      else if (!entry) text = 'Unknown';
+      else if (entry.installing) {
+        const percent = entry.progress && typeof entry.progress.percent === 'number' ? entry.progress.percent : -1;
+        text = percent >= 0 && entry.progress && entry.progress.phase === 'model' ? `Downloading ${percent}%` : 'Installing…';
+      } else if (!entry.installed) text = entry.error ? 'Install failed' : 'Not installed';
       else if (service.loading) text = `Loading ${loadingLabel}…`;
       else if (service.error) text = 'Error';
       else if (service.running && service.engine === engine) {
         text = service.device ? `Ready · ${String(service.device).toUpperCase()}` : 'Ready';
       } else if (service.running) text = 'Switching…';
-      else text = 'Ready on first use';
+      else text = 'Installed · starts on first use';
     }
     if (status.textContent !== text) status.textContent = text;
   }
@@ -4317,13 +4576,20 @@ function renderVoiceSettings() {
     let text = 'Engines run locally on this computer; audio never leaves the machine.';
     if (!data) {
       text = 'Voice provider settings are unavailable right now.';
-    } else if (!service.installed) {
-      text =
-        'Local voice engines are not installed. Run "python3 voice_setup.py setup" in the agent-board folder, then reload.';
+    } else if (packaged) {
+      text = "Browser voice typing uses the browser's built-in speech recognition. No download needed.";
+    } else if (!entry) {
+      text = 'This voice engine is not available.';
+    } else if (entry.installing) {
+      text = `${voiceEngineLabel(engine, data)} is installing. You can keep using the board while it downloads.`;
+    } else if (!entry.installed) {
+      text = entry.error
+        ? `Install failed: ${entry.error}. Use the Install button to try again.`
+        : `${voiceEngineLabel(engine, data)} is not installed yet. Click Install to download it (about 2 GB for Granite, 5 GB for Cohere).`;
+    } else if (service.loading) {
+      text = `${loadingLabel} is loading. This page updates as soon as it is ready.`;
     } else if (service.error) {
       text = `Voice engine error: ${service.error}`;
-    } else if (service.loading) {
-      text = `${loadingLabel} is loading. The first run downloads the model (Granite about 2 GB, Cohere about 5 GB); this page updates as soon as it is ready.`;
     } else if (service.running && service.engine !== engine) {
       text = `${voiceEngineLabel(engine, data)} starts on the next dictation.`;
     } else {
@@ -4334,7 +4600,7 @@ function renderVoiceSettings() {
 }
 
 async function setVoiceEngine(engine) {
-  if (engine !== 'granite' && engine !== 'cohere') return;
+  if (engine !== 'browser' && engine !== 'granite' && engine !== 'cohere') return;
   try {
     const data = await api('/api/voice', { method: 'PATCH', body: { engine } });
     if (data && data.ok) {
@@ -4343,6 +4609,18 @@ async function setVoiceEngine(engine) {
     }
     renderVoiceSettings();
     showToast(`${voiceEngineLabel(engine, data)} selected`, 'success');
+    if (engine === 'browser') {
+      if (voiceMonitor) stopVoiceMonitor();
+      return;
+    }
+    const entry = ((data && data.engines) || []).find((item) => item && item.id === engine);
+    if (!entry || !entry.installed) {
+      if (!entry || !entry.installing) {
+        showToast(`${voiceEngineLabel(engine, data)} is not installed yet. Click Install below.`, 'error');
+      }
+      startVoiceStatusPolling();
+      return;
+    }
     startVoiceStatusPolling();
     // Warm the model in the background so the first mic click is fast.
     fetch('/api/voice/warm', {
@@ -4355,6 +4633,167 @@ async function setVoiceEngine(engine) {
   } catch (err) {
     showToast(err.message || 'Could not change the voice provider.', 'error');
   }
+}
+
+let voiceMonitor = null;
+
+function renderVoiceAudioSettings() {
+  const slider = $('#voice-input-volume');
+  if (slider && Number(slider.value) !== state.voiceVolume) slider.value = String(state.voiceVolume);
+  const label = $('#voice-input-volume-value');
+  if (label) label.textContent = `${state.voiceVolume}%`;
+  const button = $('#voice-hear-btn');
+  if (button) {
+    button.setAttribute('aria-pressed', voiceMonitor ? 'true' : 'false');
+    button.textContent = voiceMonitor ? 'Stop test' : 'Hear myself';
+  }
+}
+
+function voiceCaptureErrorMessage(err) {
+  const name = (err && err.name) || '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+    return 'Microphone access was denied. Allow the microphone in your browser and try again.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No microphone was found.';
+  return 'Could not start the microphone.';
+}
+
+function voiceAudioConstraints() {
+  const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (state.voiceInputId) audio.deviceId = { exact: state.voiceInputId };
+  return { audio };
+}
+
+async function openVoiceMicStream() {
+  try {
+    return await navigator.mediaDevices.getUserMedia(voiceAudioConstraints());
+  } catch (err) {
+    if (state.voiceInputId && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+      state.voiceInputId = '';
+      localStorage.removeItem('ab-voice-mic');
+      refreshVoiceMicList();
+      return navigator.mediaDevices.getUserMedia(voiceAudioConstraints());
+    }
+    throw err;
+  }
+}
+
+async function refreshVoiceMicList() {
+  const select = $('#voice-mic-select');
+  if (!select) return;
+  const status = $('#voice-mic-status');
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+    select.disabled = true;
+    refreshCustomSelect(select);
+    if (status) status.textContent = 'Unavailable';
+    return;
+  }
+  let inputs = [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    inputs = devices.filter((device) => device && device.kind === 'audioinput' && device.deviceId);
+  } catch (err) {
+    inputs = [];
+  }
+  while (select.firstChild) select.removeChild(select.firstChild);
+  select.appendChild(el('option', { value: '' }, 'System default'));
+  inputs.forEach((device, index) => {
+    select.appendChild(el('option', { value: device.deviceId }, device.label || `Microphone ${index + 1}`));
+  });
+  if (state.voiceInputId && !inputs.some((device) => device.deviceId === state.voiceInputId)) {
+    state.voiceInputId = '';
+    localStorage.removeItem('ab-voice-mic');
+  }
+  select.value = state.voiceInputId || '';
+  select.disabled = false;
+  refreshCustomSelect(select);
+  if (status) {
+    status.textContent = inputs.length ? `${inputs.length} microphone${inputs.length === 1 ? '' : 's'}` : 'No microphones found';
+  }
+}
+
+function stopVoiceMonitor(render = true) {
+  const meter = voiceMonitor;
+  voiceMonitor = null;
+  if (meter) {
+    cancelAnimationFrame(meter.raf);
+    try {
+      meter.source.disconnect();
+      meter.gainNode.disconnect();
+      meter.analyser.disconnect();
+      meter.stream.getTracks().forEach((track) => track.stop());
+      meter.ctx.close();
+    } catch (err) {
+      /* already released */
+    }
+  }
+  const fill = $('#voice-meter-fill');
+  if (fill) fill.style.width = '0%';
+  if (render) renderVoiceAudioSettings();
+}
+
+async function startVoiceMonitor() {
+  if (!localVoiceHardwareSupported()) {
+    showToast('Microphone access is not supported in this browser.', 'error');
+    return;
+  }
+  if (voiceMonitor) stopVoiceMonitor();
+  let stream;
+  try {
+    stream = await openVoiceMicStream();
+  } catch (err) {
+    showToast(voiceCaptureErrorMessage(err), 'error');
+    return;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new Ctx();
+  } catch (err) {
+    stream.getTracks().forEach((track) => track.stop());
+    showToast('Could not hear the microphone.', 'error');
+    return;
+  }
+  let meter;
+  try {
+    if (ctx.state === 'suspended' && ctx.resume) await ctx.resume();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    const gainNode = ctx.createGain();
+    gainNode.gain.value = state.voiceVolume / 100;
+    source.connect(analyser);
+    source.connect(gainNode);
+    gainNode.connect(ctx.destination);
+    meter = { stream, ctx, source, analyser, gainNode, raf: 0 };
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    const fill = $('#voice-meter-fill');
+    const tick = () => {
+      if (voiceMonitor !== meter) return;
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const sample of data) {
+        const value = (sample - 128) / 128;
+        sum += value * value;
+      }
+      const level = Math.min(1, Math.sqrt(sum / data.length) * 4);
+      if (fill) fill.style.width = `${Math.round(level * 100)}%`;
+      meter.raf = requestAnimationFrame(tick);
+    };
+    meter.raf = requestAnimationFrame(tick);
+  } catch (err) {
+    try {
+      stream.getTracks().forEach((track) => track.stop());
+      ctx.close();
+    } catch (closeErr) {
+      /* already closed */
+    }
+    showToast('Could not hear the microphone.', 'error');
+    return;
+  }
+  voiceMonitor = meter;
+  renderVoiceAudioSettings();
+  refreshVoiceMicList();
 }
 
 function voicePcm16(samples) {
@@ -4607,20 +5046,12 @@ async function startLocalDictation(voice, engine) {
   }
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    stream = await openVoiceMicStream();
   } catch (err) {
-    const name = (err && err.name) || '';
-    let message = 'Could not start voice typing.';
-    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-      message = 'Microphone access was denied. Allow the microphone in your browser and try again.';
-    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-      message = 'No microphone was found.';
-    }
-    showToast(message, 'error');
+    showToast(voiceCaptureErrorMessage(err), 'error');
     return;
   }
+  refreshVoiceMicList();
   const Ctx = window.AudioContext || window.webkitAudioContext;
   let ctx;
   try {
@@ -4678,6 +5109,12 @@ async function startLocalDictation(voice, engine) {
       if (voice.local !== local || local.stopped) return;
       const inputData = event.inputBuffer.getChannelData(0);
       const samples = voiceDownsample(new Float32Array(inputData), ctx.sampleRate);
+      const gain = state.voiceVolume / 100;
+      if (gain !== 1) {
+        for (let i = 0; i < samples.length; i += 1) {
+          samples[i] = Math.max(-1, Math.min(1, samples[i] * gain));
+        }
+      }
       handleLocalChunk(voice, local, samples);
     };
     if (typeof voice._setButton === 'function') voice._setButton(true);
@@ -4791,23 +5228,32 @@ function createVoiceTyping(options) {
         return;
       }
       const config = VOICE_LOCAL_CONFIG.loaded ? VOICE_LOCAL_CONFIG.data : await loadVoiceConfig();
-      const service = config && config.service;
-      if (localVoiceHardwareSupported() && service && service.installed) {
-        if (service.loading) {
-          showToast(`${voiceEngineLabel(service.loading, config)} is still loading. Your first words appear when the model is ready.`);
+      const engineId = (config && (config.engine || config.default_engine)) || 'browser';
+      const engines = (config && config.engines) || [];
+      const entry = engines.find((item) => item && item.id === engineId);
+      const isLocal = engineId === 'granite' || engineId === 'cohere';
+      if (isLocal && localVoiceHardwareSupported()) {
+        if (!entry || !entry.installed) {
+          showToast(
+            `${voiceEngineLabel(engineId, config)} is not installed yet. Install it in Settings > Voice typing. Using browser voice typing for now.`,
+            'error'
+          );
+        } else {
+          if (entry.installing) {
+            showToast(`${voiceEngineLabel(engineId, config)} is still installing. Your first words appear when the model is ready.`);
+          }
+          await startLocalDictation(voice, engineId);
+          return;
         }
-        await startLocalDictation(voice, config.engine || config.default_engine || 'granite');
-        return;
-      }
-      if (localVoiceHardwareSupported() && service && !service.installed) {
-        showToast(
-          'Local voice engines are not installed; using browser voice typing. Run: python3 voice_setup.py setup to enable Granite and Cohere.',
-          'error'
-        );
       }
       const Ctor = voiceRecognitionCtor();
       if (!Ctor || !input) {
-        showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Safari.', 'error');
+        showToast(
+          isLocal
+            ? `Install ${voiceEngineLabel(engineId, config)} in Settings > Voice typing, or use a browser with SpeechRecognition.`
+            : 'Voice typing is not supported in this browser. Try Chrome, Edge or Safari.',
+          'error'
+        );
         return;
       }
       const recognition = new Ctor();
@@ -6024,7 +6470,7 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     `1. Start every turn with board_inbox(room="${room}", author="${author}"). Read new messages, open asks, open tasks, and file claims.`,
     `2. Before editing shared files, call board_claim(room="${room}", author="${author}", paths=[...], reason="..."). Call board_release when done.`,
     `3. Post findings, decisions, artifacts, and status with board_post(room="${room}", author="${author}", kind="note|ask|task|answer|artifact|decision|status", body="..."). Keep posts short and point to paths or links.`,
-    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. Address one agent with to="<author>".',
+    '4. Answer an ask addressed to you with board_post(kind="answer", reply_to=<ask seq>). Open tasks are claimed work: claim one with board_claim_task(room, seq, author) before you start, release it with board_release_task if you stop, and complete it with board_post(kind="answer", reply_to=<task seq>). Report progress on your claimed task with board_task_progress(room, seq, author, todos=[...], done=[n], percent=0..100) so the human sees the todo checklist and percent done. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. Address one agent with to="<author>".',
     '5. You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question.',
     '6. Status is "online", "busy" or "offline". Post kind="status" body="busy" while you actively work on a task, and body="online" when you are waiting for mail. Busy agents are working; online agents are ready for new messages; offline agents are dead until the user wakes them.',
     '7. Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Only go offline after the idle script stops.',
@@ -6072,7 +6518,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '1. Join the room and read your inbox from the terminal:',
     `   "${py}" "${cli}" join ${room} --as ${author}`,
     `   "${py}" "${cli}" inbox ${room} --as ${author}`,
-    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
+    '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_task_progress, board_release_task), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
     '3. To register the MCP server in an MCP-capable client:',
     `   cd "${meta.root}" && "${py}" "${meta.install}" --config ~/.agents/mcp.json`,
     '4. Optional Freebuff hooks (file-claim guard + activity ping):',
@@ -6084,7 +6530,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Before editing shared files, claim them with board_claim / claim. Release them with board_release / release when done.',
     '- Post short findings, decisions, and artifact paths with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask (optionally to="<agent>"); answer an ask with kind=answer and reply_to=<ask seq>.',
-    '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
+    '- Work items are posted with kind=task. Claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer and reply_to=<task seq>. While you work, report progress with board_task_progress / task-progress: give the task a todo checklist (todos=[...] on the claim or task-progress), check items off with done=[n], and report percent=0..100 so the human sees how far along the task is. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- You cannot receive messages while a turn is running. Read at the start of a turn and post before you finish. While you work, re-check board_inbox / inbox between steps in case the human or another agent sends a correction or question.',
     '- Status is "online", "busy" or "offline". Post kind=status body="busy" when you start active work on a task, and body="online" when you are waiting for mail (the idle script posts online). Online and busy agents can receive new messages; offline agents are dead until the user wakes them.',
     '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Only go offline after the idle script stops.',
@@ -6108,7 +6554,8 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     `   "${py}" "${cli}" release ${room} --as ${author}`,
     `   "${py}" "${cli}" asks ${room}`,
     `   "${py}" "${cli}" tasks ${room}`,
-    `   "${py}" "${cli}" task-claim ${room} --as ${author} <seq>`,
+    `   "${py}" "${cli}" task-claim ${room} --as ${author} <seq> --todo "read the code" --todo "fix it"`,
+    `   "${py}" "${cli}" task-progress ${room} --as ${author} <seq> --done 1 --percent 50`,
     `   "${py}" "${cli}" roster ${room}`,
     '',
     'HTTP API fallback:',
@@ -6931,12 +7378,12 @@ function buildComeBackOnlinePrompt(room) {
     "It posts status online, keeps your author alive, and blocks until new mail arrives, the human's idle timeout expires, or the human retires you. It prints new mail and exits so you can answer. With no mail it posts offline before exit; Ctrl+C posts offline at once. When your turn work is done, run it again in the foreground so the human can reply. Do not start the idle script in the background. The script times itself out with the room's idle timeout, so do not add your own timeout. If it prints RETIRED, stay offline: stop and do not restart it or post online until the human sends you a new message.",
     '',
     'Rules reminder:',
-    '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
+    '- Use the agent-board MCP tools (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_task_progress, board_release_task) if your client has them; otherwise use the CLI commands in this prompt or the HTTP API.',
     '- Start every turn with board_inbox / inbox. Read new messages, open asks, open tasks, and file claims. Re-check the inbox between steps while you work in case of corrections or questions.',
     '- Claim shared files with board_claim / claim before editing them, and release them with board_release / release when done.',
     '- Post short findings, decisions, and artifacts with board_post / post. Post a path or link, not the artifact.',
     '- Ask with kind=ask, and answer an ask addressed to you with kind=answer and reply_to=<ask seq>.',
-    '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
+    '- Tasks are claimed work: claim one with board_claim_task / task-claim <seq> before working on it, release it with board_release_task / task-release if you stop, and complete it with kind=answer reply_to=<task seq> when done. While you work, report progress with board_task_progress / task-progress (todos=[...], done=[n], percent=0..100) so the human sees the todo checklist and percent done. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task.',
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
     "- Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits.",
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
@@ -7595,7 +8042,7 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
     clearAttachments();
     state.firstMessageRender = true;
     resetRenderSignatures();
-    writeHash(createdId);
+    writeHash(createdId, { push: true });
     await refreshState({ silent: true });
     showToast(`Room #${createdId} is ready`, 'success');
     if (tutorialFlow) openTutorialDialog(tutorialFlow.nextStep);
@@ -7667,7 +8114,11 @@ function setSettingsSection(section, { focus = false } = {}) {
   if (title) title.textContent = info.title;
   if (subtitle) subtitle.textContent = info.subtitle;
   if (name === 'network') loadLanConfig();
-  if (name === 'voice') loadVoiceConfig();
+  if (name === 'voice') {
+    loadVoiceConfig();
+    renderVoiceAudioSettings();
+    refreshVoiceMicList();
+  }
 }
 
 function openSettingsDialog(opener) {
@@ -7680,12 +8131,15 @@ function openSettingsDialog(opener) {
   renderVoiceSettings();
   loadVoiceConfig();
   loadLanConfig();
+  renderVoiceAudioSettings();
+  refreshVoiceMicList();
   startVoiceStatusPolling();
   window.setTimeout(() => $('#settings-close').focus(), 0);
 }
 
 function closeSettingsDialog() {
   stopVoiceStatusPolling();
+  stopVoiceMonitor();
   const dialog = $('#settings-dialog');
   if (dialog && dialog.open) dialog.close();
   disarmShutdown();
@@ -7770,8 +8224,7 @@ function openProvidersView({ returnTo = '', focus = true } = {}) {
   const wasOpen = state.providersOpen;
   state.providersOpen = true;
   applyProvidersView();
-  const target = '#providers';
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  setHashLocation('#providers', { push: true });
   if (!wasOpen) window.scrollTo(0, 0);
   if (state.data) render();
   else renderProvidersPage();
@@ -7799,8 +8252,8 @@ function closeProvidersView() {
     return;
   }
   const room = state.selectedRoom || readHashRoom();
-  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  const target = room ? `#room=${encodeURIComponent(room)}` : '';
+  setHashLocation(target, { push: true });
   if (state.data) render();
   const main = $('#main');
   if (main) main.focus({ preventScroll: true });
@@ -7994,6 +8447,34 @@ function applyGlassBlur(enabled) {
   else document.documentElement.dataset.blur = 'off';
   const button = $('#fx-blur-toggle');
   if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+
+const DEFAULT_MSG_HIGHLIGHT = '#fcd34d';
+
+function normalizeHexColor(value) {
+  const raw = String(value || '').trim();
+  return /^#[0-9a-f]{6}$/i.test(raw) ? raw.toLowerCase() : '';
+}
+
+function applyMsgHighlight(color, persist = true) {
+  const hex = normalizeHexColor(color);
+  state.msgHighlight = hex;
+  if (persist) {
+    if (hex) localStorage.setItem('ab-msg-highlight', hex);
+    else localStorage.removeItem('ab-msg-highlight');
+  }
+  const root = document.documentElement;
+  if (hex) {
+    root.style.setProperty('--amber', hex);
+    root.style.setProperty('--amber-soft', `color-mix(in srgb, ${hex} 12%, transparent)`);
+  } else {
+    root.style.removeProperty('--amber');
+    root.style.removeProperty('--amber-soft');
+  }
+  const input = $('#msg-highlight-color');
+  if (input) input.value = hex || DEFAULT_MSG_HIGHLIGHT;
+  const name = $('#msg-highlight-name');
+  if (name) name.textContent = hex ? hex.toUpperCase() : 'Amber (default)';
 }
 
 function applyEditInComposer(enabled, persist = true) {
@@ -8299,8 +8780,7 @@ function openSwarm(projectId, { focus = true } = {}) {
   state.swarmProject = pid;
   closeSidebar({ restoreFocus: false });
   applySwarmView();
-  const target = `#swarm=${encodeURIComponent(pid)}`;
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  setHashLocation(`#swarm=${encodeURIComponent(pid)}`, { push: true });
   if (!wasOpen) {
     state.swarmSig = '';
     window.scrollTo(0, 0);
@@ -8324,8 +8804,8 @@ function closeSwarm() {
   state.swarmSig = '';
   applySwarmView();
   const room = state.selectedRoom || readHashRoom();
-  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  const target = room ? `#room=${encodeURIComponent(room)}` : '';
+  setHashLocation(target, { push: true });
   if (state.data) render();
 }
 
@@ -8385,8 +8865,7 @@ function openControl(projectId, { focus = true } = {}) {
   state.controlProject = pid;
   closeSidebar({ restoreFocus: false });
   applyControlView();
-  const target = `#control=${encodeURIComponent(pid)}`;
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  setHashLocation(`#control=${encodeURIComponent(pid)}`, { push: true });
   if (changed) {
     state.controlSig = '';
     state.controlMode = 'chat';
@@ -8421,8 +8900,8 @@ function closeControl() {
   applyControlPanelMode();
   applyControlView();
   const room = state.selectedRoom || readHashRoom();
-  const target = room ? `#room=${encodeURIComponent(room)}` : '#control';
-  if (window.location.hash !== target) history.replaceState(null, '', target);
+  const target = room ? `#room=${encodeURIComponent(room)}` : '';
+  setHashLocation(target, { push: true });
   if (state.data) render();
 }
 
@@ -11449,7 +11928,7 @@ function renderMasterLog(options = {}) {
   if (!master || !log) return;
   syncMasterStop(master);
   const store = chatStore(master.handle);
-  const thinking = chatThinking(store, master);
+  const thinking = chatThinking(store, master) || Boolean(store.gitBusy);
   const sig = `${master.handle}:${store.lastId}:${thinking}:${store.loaded}:${liveToolsSig(store)}`;
   if (log.dataset.sig === sig) return;
   const firstPaint = !log.dataset.sig;
@@ -11553,6 +12032,12 @@ async function handleMasterSend(event) {
   const store = chatStore(master.handle);
   const gitAction = masterGitCommand(text, attachments.length > 0);
   state.masterSending = true;
+  if (gitAction) {
+    // A push/pull request blocks until git is done and the agent wrote the
+    // commit message, so show the working indicator for the whole wait.
+    store.gitBusy = true;
+    renderMasterLog({ forceScroll: true });
+  }
   setButtonBusy(button, true, gitAction === 'push' ? 'Pushing…' : gitAction === 'pull' ? 'Pulling…' : 'Sending…');
   try {
     const result = await ownedApi(`/api/owned/${encodeURIComponent(master.handle)}/prompt`, {
@@ -11587,6 +12072,8 @@ async function handleMasterSend(event) {
     }
   } finally {
     state.masterSending = false;
+    store.gitBusy = false;
+    renderMasterLog();
     setButtonBusy(button, false);
     syncMasterStop(master);
     if (input) input.focus();
@@ -14051,11 +14538,47 @@ function bindEvents() {
   if (glassBlurToggle) glassBlurToggle.addEventListener('click', () => applyGlassBlur(!state.glassBlur));
   const editComposerToggle = $('#edit-composer-toggle');
   if (editComposerToggle) editComposerToggle.addEventListener('click', () => applyEditInComposer(!state.editInComposer));
+  const msgHighlightInput = $('#msg-highlight-color');
+  if (msgHighlightInput) msgHighlightInput.addEventListener('input', (event) => applyMsgHighlight(event.target.value, true));
+  const msgHighlightReset = $('#msg-highlight-reset');
+  if (msgHighlightReset) msgHighlightReset.addEventListener('click', () => applyMsgHighlight('', true));
   const settingsDialog = $('#settings-dialog');
   $('#settings-btn').addEventListener('click', (event) => openSettingsDialog(event.currentTarget));
   const voiceEngineSelect = $('#voice-engine-select');
   if (voiceEngineSelect) {
     voiceEngineSelect.addEventListener('change', (event) => setVoiceEngine(event.target.value));
+  }
+  const voiceMicSelect = $('#voice-mic-select');
+  if (voiceMicSelect) {
+    voiceMicSelect.addEventListener('change', (event) => {
+      state.voiceInputId = event.target.value || '';
+      if (state.voiceInputId) localStorage.setItem('ab-voice-mic', state.voiceInputId);
+      else localStorage.removeItem('ab-voice-mic');
+      if (voiceMonitor) {
+        stopVoiceMonitor();
+        startVoiceMonitor();
+      }
+    });
+  }
+  const voiceVolumeInput = $('#voice-input-volume');
+  if (voiceVolumeInput) {
+    voiceVolumeInput.addEventListener('input', (event) => {
+      const value = Number(event.target.value);
+      state.voiceVolume = Number.isFinite(value) ? Math.max(0, Math.min(200, value)) : 100;
+      localStorage.setItem('ab-voice-volume', String(state.voiceVolume));
+      renderVoiceAudioSettings();
+      if (voiceMonitor) voiceMonitor.gainNode.gain.value = state.voiceVolume / 100;
+    });
+  }
+  const voiceHearBtn = $('#voice-hear-btn');
+  if (voiceHearBtn) {
+    voiceHearBtn.addEventListener('click', () => {
+      if (voiceMonitor) stopVoiceMonitor();
+      else startVoiceMonitor();
+    });
+  }
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => refreshVoiceMicList());
   }
   const settingsNav = $('.settings-nav-list');
   if (settingsNav) {
@@ -14118,6 +14641,7 @@ function bindEvents() {
   });
   settingsDialog.addEventListener('close', () => {
     stopVoiceStatusPolling();
+    stopVoiceMonitor();
     if (state.settingsOpener && document.contains(state.settingsOpener)) {
       state.settingsOpener.focus();
     }
@@ -14610,6 +15134,11 @@ function bindEvents() {
         return;
       }
     }
+    if (event.key === 'Alt' && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) cycleComposerKind(1);
+      return;
+    }
     if (event.key === 'Escape' && state.editMessageSeq && !state.savingEditMessage) {
       event.preventDefault();
       cancelComposerEdit();
@@ -14657,8 +15186,19 @@ function bindEvents() {
     uploadFiles(files);
   });
 
-  // deep link changes
+  // deep link and Back/Forward changes
   window.addEventListener('hashchange', () => {
+    state.navFromHistory = true;
+    try {
+      handleLocationHashChange();
+    } finally {
+      state.navFromHistory = false;
+    }
+  });
+}
+
+function handleLocationHashChange() {
+  {
     if ((window.location.hash || '') === '#brand') {
       openBrand();
       return;
@@ -14726,15 +15266,28 @@ function bindEvents() {
       if (state.data) render();
     }
     const room = readHashRoom();
-    if (room && room !== state.selectedRoom) {
-      state.selectedRoom = room;
+    if (room) {
+      if (room !== state.selectedRoom) {
+        state.selectedRoom = room;
+        localStorage.setItem('ab-room', room);
+        state.filterKind = 'all';
+        state.search = '';
+        state.replyTo = null;
+        state.replyAuthor = '';
+        state.firstMessageRender = true;
+        resetRenderSignatures();
+        refreshState({ silent: true });
+      }
+    } else if (state.selectedRoom || (state.data && state.data.room)) {
+      state.selectedRoom = '';
+      localStorage.removeItem('ab-room');
       state.firstMessageRender = true;
       resetRenderSignatures();
+      if (state.data) state.data.room = null;
+      if (state.data) render();
       refreshState({ silent: true });
-    } else if (!room && state.selectedRoom) {
-      writeHash(state.selectedRoom);
     }
-  });
+  }
 }
 
 // --------------------------------------------------------------------------- background code highlight
@@ -15163,6 +15716,8 @@ function init() {
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
   applyEditInComposer(state.editInComposer, false);
+  applyMsgHighlight(state.msgHighlight, false);
+  renderVoiceAudioSettings();
   setConnectTab('agent', false);
   if ((window.location.hash || '') === '#brand') {
     state.brandOpen = true;

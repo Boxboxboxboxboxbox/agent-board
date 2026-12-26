@@ -23,7 +23,9 @@ missing). No build step.
   then run `webui.py` in the foreground.
 - Shows a loading screen like Ghostline's while the backend starts: dark card,
   agent-board logo, "Starting agent-board…", spinner and "Loading". The window
-  opens at once and switches to the board when `/api/health` answers.
+  opens at once and switches to the board when `/api/health` answers. The board
+  opens on its blank start page (no room selected) until you pick a room in the
+  sidebar.
 - Custom title bar, like Ghostline's: a frameless window with a drag strip,
   the agent-board name and icon on the left and minimize / maximize / close
   buttons on the right (close turns red on hover). Double-click the strip to
@@ -37,12 +39,21 @@ missing). No build step.
   shortcut in `%APPDATA%\Microsoft\Windows\Start Menu\Programs` on Windows.
   The files are rewritten only when their content changes.
 - Keyboard shortcuts like a browser: Ctrl/Cmd+R or F5 reload, Ctrl/Cmd+Shift+R
-  (or Shift+F5) reload without cache, Ctrl/Cmd+Shift+I or F12 toggle DevTools.
+  (or Shift+F5) reload without cache, Ctrl/Cmd+Shift+I or F12 toggle DevTools,
+  and BrowserBack / BrowserForward keys navigate.
+- Mouse buttons 4/5 (Back / Forward) move between rooms and views (room, control
+  room, swarm manager, providers, brand page) instead of the loading screen. The
+  loading screen is removed from the window history once the board loads, and
+  the web UI keeps one history entry per room or view. On Windows the
+  `browser-backward` / `browser-forward` app commands do the same.
 - One window, one instance. A second launch focuses the open window.
 - Stops the Python server it started when the window closes. A server that was
   already running before launch is left alone.
 - Shows a message and closes when the server stops, for example after
   Settings > Shut down board.
+- A restart signal (SIGTERM, for example from `./restart.sh`) is not treated as
+  a crash: Electron waits for the replacement server and keeps the window open
+  if it answers within 15 seconds, so the page recovers like a browser tab.
 - Allows microphone permission for the board origin (voice typing); all other
   permissions are denied. External links open in the system browser.
 - Writes main-process and server logs to `~/.agent-board/electron.log`.

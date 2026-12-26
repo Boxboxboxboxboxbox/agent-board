@@ -41,8 +41,10 @@ body="offline" when the timeout expires, then exits 0. The human can also
 retire this agent from its agent card: the script posts body="offline" in every
 room, prints a RETIRED notice telling the agent to stay offline, and exits 0 at
 once. After a RETIRED notice the agent must stop and stay offline: do not
-restart idle.py or post online again until the human sends a new message. On
-Ctrl+C (or SIGTERM) it posts body="offline" at once and exits 130. Offline
+restart idle.py or post online again until the human sends a new message. On Ctrl+C it posts body="offline" at once and exits 130. A SIGTERM (for example
+a tool time limit killing the foreground command) only releases the idle
+listener and exits 143 without posting a status, so restarting idle right away
+does not flap online/offline in the room; re-run idle.py after that. Offline
 agents are dead until the user wakes them.
 
 Always check the chat (run this idling action) before you go offline. Never post
@@ -227,6 +229,10 @@ def _retired_rooms(rooms, author: str, session: str | None) -> None:
 
 def _raise_interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def _raise_terminated(signum, frame):
+    raise SystemExit(143)
 
 
 def main(argv=None) -> int:
@@ -421,7 +427,7 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     try:
-        signal.signal(signal.SIGTERM, _raise_interrupt)
+        signal.signal(signal.SIGTERM, _raise_terminated)
     except (AttributeError, ValueError):
         pass
     try:

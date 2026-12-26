@@ -117,6 +117,13 @@ function startBackend() {
     logLine(`backend exited (code=${code}, signal=${signal})`);
     if (backend === child) backend = null;
     if (quitting) return;
+    if (signal === 'SIGTERM' || signal === 'SIGINT') {
+      // ./restart.sh and an external stop send SIGTERM. Do not treat that as a
+      // crash: wait for a replacement server so the page can recover on its
+      // own, like a browser tab does.
+      recoverAfterSignalExit();
+      return;
+    }
     // Stopped from Settings > Shut down board, or crashed.
     const message =
       code === 0
@@ -127,6 +134,32 @@ function startBackend() {
       .finally(() => app.quit());
   });
   return child;
+}
+
+async function recoverAfterSignalExit() {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline && !quitting) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    if (await checkHealth()) {
+      logLine('a board server is answering again; keeping the window open');
+      if (win && !win.isDestroyed()) {
+        const current = win.webContents.getURL() || '';
+        if (!current.startsWith(BASE_URL)) {
+          win.loadURL(BASE_URL).catch((err) => logLine(`loadURL failed: ${err.message}`));
+        }
+      }
+      return;
+    }
+  }
+  if (quitting || !win || win.isDestroyed()) return;
+  dialog
+    .showMessageBox(win, {
+      type: 'info',
+      title: 'agent-board',
+      message: 'The agent-board server stopped.',
+      detail: 'The Python server was stopped and did not come back. Start it again with ./run.sh or reopen the desktop app.',
+    })
+    .finally(() => app.quit());
 }
 
 function stopBackend() {
@@ -261,13 +294,18 @@ function createWindow() {
   });
   // No app menu (Menu.setApplicationMenu(null)), so bring back the browser keys:
   // Ctrl/Cmd+R reload, Ctrl/Cmd+Shift+R hard reload, F5 reload,
-  // Ctrl/Cmd+Shift+I or F12 toggle DevTools.
+  // Ctrl/Cmd+Shift+I or F12 toggle DevTools, BrowserBack/BrowserForward.
   const contents = win.webContents;
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const mod = Boolean(input.control || input.meta);
     const key = String(input.key || '').toLowerCase();
-    if ((mod && key === 'r') || key === 'f5') {
+    if (input.key === 'BrowserBack' || input.key === 'BrowserForward') {
+      event.preventDefault();
+      const nav = contents.navigationHistory;
+      if (input.key === 'BrowserBack' && nav.canGoBack()) nav.goBack();
+      else if (input.key === 'BrowserForward' && nav.canGoForward()) nav.goForward();
+    } else if ((mod && key === 'r') || key === 'f5') {
       event.preventDefault();
       if (input.shift) contents.reloadIgnoringCache();
       else contents.reload();
@@ -276,6 +314,20 @@ function createWindow() {
       contents.toggleDevTools();
     }
   });
+  // Windows mouse back/forward buttons arrive as app commands. On Linux the
+  // Chromium history navigation already handles mouse buttons 4/5.
+  if (process.platform === 'win32') {
+    let lastAppCommand = 0;
+    win.on('app-command', (_event, command) => {
+      if (command !== 'browser-backward' && command !== 'browser-forward') return;
+      const now = Date.now();
+      if (now - lastAppCommand < 250) return;
+      lastAppCommand = now;
+      const nav = contents.navigationHistory;
+      if (command === 'browser-backward' && nav.canGoBack()) nav.goBack();
+      else if (command === 'browser-forward' && nav.canGoForward()) nav.goForward();
+    });
+  }
   win.webContents.on('did-finish-load', () => {
     logLine(`window loaded ${win.webContents.getURL()}`);
     sendWindowState(win);
@@ -300,9 +352,30 @@ function createWindow() {
   win.loadFile(LOADING_PAGE).catch((err) => logLine(`loading page failed: ${err.message}`));
 }
 
+function pruneLoadingHistory() {
+  if (!win || win.isDestroyed()) return;
+  const nav = win.webContents.navigationHistory;
+  if (!nav) return;
+  try {
+    for (let i = nav.length() - 1; i >= 0; i -= 1) {
+      if (i === nav.getActiveIndex()) continue;
+      const entry = nav.getEntryAtIndex(i);
+      const url = (entry && entry.url) || '';
+      if (url.startsWith('file://') && url.includes('loading.html')) {
+        nav.removeEntryAtIndex(i);
+      }
+    }
+  } catch (err) {
+    logLine(`history cleanup failed: ${err.message}`);
+  }
+}
+
 function loadBoard() {
   if (!win || win.isDestroyed()) return;
-  win.loadURL(BASE_URL).catch((err) => logLine(`loadURL failed: ${err.message}`));
+  win
+    .loadURL(BASE_URL)
+    .then(() => pruneLoadingHistory())
+    .catch((err) => logLine(`loadURL failed: ${err.message}`));
 }
 
 if (!app.requestSingleInstanceLock()) {

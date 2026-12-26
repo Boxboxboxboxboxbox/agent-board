@@ -14,6 +14,7 @@ Commands
   asks   unanswered kind=ask messages, with age
   tasks  open kind=task messages, with owner and age
   task-claim   claim an open task message so you own the work
+  task-progress report todo checklist and percent done on your claimed task
   task-release release your claim on a task message
   roster authors, their last seq and their latest status
   inbox  only what this author has not seen (server-side cursor)
@@ -106,7 +107,8 @@ examples
   board.py wait proj-alpha --since 57 --timeout 30
   board.py asks proj-alpha
   board.py tasks proj-alpha
-  board.py task-claim proj-alpha --as codex 12
+  board.py task-claim proj-alpha --as codex 12 --todo "read the code" --todo "fix it"
+  board.py task-progress proj-alpha --as codex 12 --done 1 --percent 50
   board.py task-release proj-alpha --as codex 12
   board.py roster proj-alpha
   board.py post proj-alpha --as planner --kind ask --to codex --body "does staging repro?"
@@ -797,12 +799,39 @@ def cmd_task_claim(args, conn):
     if args.seq <= 0:
         fail("seq must be a positive message seq")
     payload = {"room": normalise_room(args.room), "seq": args.seq, "author": normalise_author(args.author)}
+    todos = list(getattr(args, "todo", None) or [])
+    if todos:
+        payload["todos"] = todos
+    if getattr(args, "percent", None) is not None:
+        payload["percent"] = args.percent
     session = env_session(args)
     if session:
         payload["session"] = session
     if getattr(args, "takeover", False):
         payload["takeover"] = True
     return via_server("board_claim_task", payload)
+
+
+def cmd_task_progress(args, conn):
+    if args.seq <= 0:
+        fail("seq must be a positive message seq")
+    payload = {"room": normalise_room(args.room), "seq": args.seq, "author": normalise_author(args.author)}
+    if getattr(args, "todo", None):
+        payload["todos"] = list(args.todo)
+    if getattr(args, "add", None):
+        payload["add"] = list(args.add)
+    if getattr(args, "done", None):
+        payload["done"] = list(args.done)
+    if getattr(args, "undone", None):
+        payload["undone"] = list(args.undone)
+    if getattr(args, "percent", None) is not None:
+        payload["percent"] = args.percent
+    session = env_session(args)
+    if session:
+        payload["session"] = session
+    if getattr(args, "takeover", False):
+        payload["takeover"] = True
+    return via_server("board_task_progress", payload)
 
 
 def cmd_task_release(args, conn):
@@ -957,9 +986,31 @@ def build_parser():
     task_claim.add_argument("room")
     task_claim.add_argument("seq", type=int, help="the task message seq")
     task_claim.add_argument("--as", dest="author", required=True, help="your author name")
+    task_claim.add_argument("--todo", action="append", default=None, metavar="TEXT",
+                            help="todo checklist item for the task (repeat for each item)")
+    task_claim.add_argument("--percent", type=int, default=None,
+                            help="qualitative percent done overall, 0..100")
     task_claim.add_argument("--session", default=None, help="session id holding your author name")
     task_claim.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
     task_claim.set_defaults(func=cmd_task_claim)
+
+    task_progress = sub.add_parser("task-progress", help="report todo checklist and percent done on your claimed task")
+    task_progress.add_argument("room")
+    task_progress.add_argument("seq", type=int, help="the task message seq")
+    task_progress.add_argument("--as", dest="author", required=True, help="your author name (must hold the task)")
+    task_progress.add_argument("--todo", action="append", default=None, metavar="TEXT",
+                               help="replace the checklist with these items (repeat for each item)")
+    task_progress.add_argument("--add", action="append", default=None, metavar="TEXT",
+                               help="append a todo item (repeatable)")
+    task_progress.add_argument("--done", action="append", type=int, default=None, metavar="N",
+                               help="check off todo N (1-based, repeatable)")
+    task_progress.add_argument("--undone", action="append", type=int, default=None, metavar="N",
+                               help="uncheck todo N (1-based, repeatable)")
+    task_progress.add_argument("--percent", type=int, default=None,
+                               help="qualitative percent done overall, 0..100")
+    task_progress.add_argument("--session", default=None, help="session id holding your author name")
+    task_progress.add_argument("--takeover", action="store_true", help="force-take the author name from another live session")
+    task_progress.set_defaults(func=cmd_task_progress)
 
     task_release = sub.add_parser("task-release", help="release your claim on a task message")
     task_release.add_argument("room")

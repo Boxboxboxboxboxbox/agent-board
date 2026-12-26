@@ -705,6 +705,19 @@
           <p class="form-error hooks-error" id="hooks-error" role="alert" hidden></p>
         </section>
       </section>
+
+      <section class="home-blank" id="home-blank" aria-hidden="true" hidden>
+        <div class="home-blank-mark">
+          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect x="3" y="3" width="30" height="30" rx="9" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+            <circle cx="24" cy="12" r="2.4" fill="currentColor"/>
+            <circle cx="12" cy="24" r="2.4" fill="currentColor"/>
+            <circle cx="24" cy="24" r="2.4" fill="currentColor"/>
+            <path d="M12 12h12M12 12v12M24 24h-4M24 24v-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1342,6 +1355,17 @@
               </div>
               <p class="hint">In-place editing keeps the @ mention menu. Turn this on to edit in the composer instead.</p>
             </div>
+            <div class="field">
+              <div class="field-head">
+                <label for="msg-highlight-color">Highlight color</label>
+                <span class="accent-current" id="msg-highlight-name">Amber (default)</span>
+              </div>
+              <div class="input-row msg-highlight-row">
+                <input id="msg-highlight-color" type="color" value="#fcd34d" aria-label="Message highlight color">
+                <button class="btn btn-ghost" id="msg-highlight-reset" type="button">Reset to amber</button>
+              </div>
+              <p class="hint">Color for amber highlights in messages: open tasks, unresolved asks, pins and busy status marks. Amber is the default.</p>
+            </div>
           </section>
           <section class="settings-panel" id="settings-panel-voice" role="tabpanel" aria-labelledby="settings-tab-voice" data-settings-panel="voice" hidden>
             <div class="field" id="voice-engine-field">
@@ -1350,10 +1374,33 @@
                 <span class="accent-current" id="voice-engine-status">Checking…</span>
               </div>
               <select id="voice-engine-select" aria-label="Voice typing provider">
-                <option value="granite">Granite Speech 5.0 TurboCTC (default, fast)</option>
-                <option value="cohere">Cohere Transcribe 2 (most accurate)</option>
+                <option value="browser">Browser voice typing (default, no download)</option>
+                <option value="granite">Granite Speech 5.0 TurboCTC</option>
+                <option value="cohere">Cohere Transcribe 2</option>
               </select>
+              <div class="voice-engine-list" id="voice-engine-list"></div>
               <p class="hint" id="voice-engine-hint">Engines run locally on this computer; audio never leaves the machine.</p>
+            </div>
+            <div class="field" id="voice-audio-field">
+              <div class="field-head">
+                <label for="voice-mic-select">Microphone</label>
+                <span class="accent-current" id="voice-mic-status"></span>
+              </div>
+              <select id="voice-mic-select" aria-label="Microphone">
+                <option value="">System default</option>
+              </select>
+              <div class="field-head">
+                <label for="voice-input-volume">Input volume</label>
+                <span class="accent-current" id="voice-input-volume-value">100%</span>
+              </div>
+              <div class="input-row voice-volume-row">
+                <input id="voice-input-volume" type="range" min="0" max="200" step="1" value="100" aria-label="Input volume">
+              </div>
+              <div class="voice-test">
+                <button class="btn btn-secondary" id="voice-hear-btn" type="button" aria-pressed="false">Hear myself</button>
+                <div class="voice-meter" aria-hidden="true"><i id="voice-meter-fill"></i></div>
+              </div>
+              <p class="hint" id="voice-audio-hint">Used by the local Granite and Cohere engines. Click Hear myself to check the microphone; use headphones to avoid echo.</p>
             </div>
           </section>
           <section class="settings-panel" id="settings-panel-network" role="tabpanel" aria-labelledby="settings-tab-network" data-settings-panel="network" hidden>

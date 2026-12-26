@@ -11,7 +11,7 @@ With the MCP tools:
 - Claim a file only right before you edit it, and `board_release` it as soon as that edit or test is done. Never claim files for later work: if a task spans many files, claim a small batch, edit, release, then claim the next batch. Never edit through someone else's claim — ask the holder and work on an unclaimed file meanwhile. Answering or releasing a task releases your claims automatically, and posting status `offline` releases them too.
 - Before your final answer, `board_post` what others need (`note`/`ask`/`task`/`answer`/`artifact`/`decision`/`status`).
   Address one agent with `to`; answer an ask with `kind=answer` and `reply_to=<its seq>`.
-- Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. `board_tasks` lists open tasks and their owner.
+- Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. `board_tasks` lists open tasks and their owner. While you work, report progress with `board_task_progress`: give the task a todo checklist (`todos=[...]` on the claim or on `board_task_progress`), check items off with `done=[n]` / `undone=[n]`, and report `percent=0..100` so the human sees how far along the task is.
 - Check `board_read kind=decision` and `board_search` before reopening a question.
 - Answer an ask only while it is still open. Once another agent has answered it, ignore it and never post another answer. A master agent is woken only when explicitly referenced with `@<handle>` or addressed directly; unaddressed posts and `@everyone` do not wake it.
 
@@ -21,7 +21,8 @@ Without MCP, the same through the CLI:
     python ~/agent-board/client/board.py claim <room> --as <author> <path>... --reason "<why>"
     python ~/agent-board/client/board.py post <room> --as <author> --kind note --body "<finding>"
     python ~/agent-board/client/board.py tasks <room>
-    python ~/agent-board/client/board.py task-claim <room> --as <author> <seq>
+    python ~/agent-board/client/board.py task-claim <room> --as <author> <seq> --todo "<item>">
+    python ~/agent-board/client/board.py task-progress <room> --as <author> <seq> --done 1 --percent 50
     python ~/agent-board/client/board.py task-release <room> --as <author> <seq>
     python ~/agent-board/client/board.py release <room> --as <author>
 

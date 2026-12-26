@@ -194,6 +194,9 @@ MIGRATIONS = (
     ("members", "retire_requested_at", "TEXT"),
     ("messages", "claimed_by", "TEXT"),
     ("messages", "claimed_at", "TEXT"),
+    ("messages", "task_todos", "TEXT"),
+    ("messages", "task_percent", "INTEGER"),
+    ("messages", "task_progress_at", "TEXT"),
     ("messages", "reopened_seq", "INTEGER"),
     ("members", "idle_token", "TEXT"),
     ("members", "idle_seen_at", "TEXT"),
@@ -252,7 +255,11 @@ INSTRUCTIONS = (
     "stop, and answer it with kind=answer reply_to=<its seq> when done; claim only "
     "one open task at a time and leave the other open tasks for other agents; never "
     "claim every open task; board_tasks "
-    "lists open tasks and who owns them. board_search "
+    "lists open tasks and who owns them. Report progress on a claimed task with "
+    "board_task_progress: pass todos=[...] (or board_claim_task(todos=[...])) for a "
+    "todo checklist, done=[n] / undone=[n] to check items off, and percent=0..100 for "
+    "overall progress; the human sees the checklist and percent on the task. Check items "
+    "off as you finish them. board_search "
     "finds earlier findings; board_read pages a room by seq; board_wait blocks for "
     "new posts. Status is online, busy or offline: post kind=status body=\"busy\" when "
     "you start active work on a task, body=\"online\" when you are waiting for mail "
@@ -296,7 +303,9 @@ OWNED_INSTRUCTIONS = (
     "answer; record settled questions as kind=decision. Claim an open "
     "kind=task with board_claim_task before working on it, release it with "
     "board_release_task if you stop, and answer it with kind=answer reply_to=<its seq> "
-    "when done. Claim only one open task at a time and leave the other open tasks for "
+    "when done. While you work, report progress on your claimed task with "
+    "board_task_progress (todos=[...], done=[n], percent=0..100) so the human sees how "
+    "far along it is. Claim only one open task at a time and leave the other open tasks for "
     "other agents; never claim every open task. board_search finds earlier findings; "
     "board_read pages a room by seq. "
     "When the work in your inbox is handled, end your turn. Keep bodies short: post a "
@@ -408,26 +417,38 @@ def mark_brand_seen() -> bool:
     return _write(work)
 
 
-# Local voice typing engines. Weights are open (Apache-2.0) and run through the
-# optional voice_service.py sidecar; granite is the default, cohere is the most
-# accurate. The selected engine is stored in settings as JSON.
+# Voice typing engines. The browser engine is packaged (built-in browser speech
+# recognition, no download) and is the default. Granite and Cohere are optional
+# local models (Apache-2.0) that run through voice_service.py in .venv-voice;
+# they are installed from Settings > Voice typing. The selected engine is
+# stored in settings as JSON.
 VOICE_ENGINES = (
+    {
+        "id": "browser",
+        "label": "Browser voice typing",
+        "description": "Built-in browser speech recognition. Packaged, no download.",
+        "model": "",
+        "license": "",
+        "packaged": True,
+    },
     {
         "id": "granite",
         "label": "Granite Speech 5.0 TurboCTC",
-        "description": "Fast 470M local model, 7 languages. Default.",
+        "description": "Fast 470M local model, 7 languages. About 2 GB download.",
         "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
         "license": "Apache-2.0",
+        "packaged": False,
     },
     {
         "id": "cohere",
         "label": "Cohere Transcribe 2",
-        "description": "Most accurate open-weight model, 2B, 14 languages.",
+        "description": "Most accurate open-weight model, 2B, 14 languages. About 5 GB download.",
         "model": "CohereLabs/cohere-transcribe-2.0",
         "license": "Apache-2.0",
+        "packaged": False,
     },
 )
-VOICE_DEFAULT_ENGINE = "granite"
+VOICE_DEFAULT_ENGINE = "browser"
 
 
 def voice_engine_ids() -> list:
@@ -455,7 +476,7 @@ def read_voice_config(con: sqlite3.Connection | None = None) -> dict:
 
 
 def update_voice_config(patch: dict) -> dict:
-    """Persist the selected voice engine (granite or cohere)."""
+    """Persist the selected voice engine (browser, granite or cohere)."""
     if not isinstance(patch, dict):
         raise BoardError("voice config must be a JSON object")
     if "engine" not in patch:
@@ -837,6 +858,125 @@ def _remaining(value: str) -> str:
     return f"{int(seconds // 3600)}h{int(seconds % 3600 // 60):02d}m"
 
 
+TODO_MAX_ITEMS = 50
+TODO_TEXT_MAX = 200
+
+
+def _todo_text(value, name: str = "todos") -> str:
+    if not isinstance(value, str):
+        raise BoardError(f"{name}: each todo item must be text")
+    text = value.strip()
+    if len(text) > TODO_TEXT_MAX:
+        raise BoardError(f"{name}: a todo item is {len(text)} chars; the limit is {TODO_TEXT_MAX}")
+    return text
+
+
+def _normalise_todos(value, name: str = "todos") -> list[dict]:
+    """Normalise a todo checklist: a string (one item per line) or a list of strings/objects."""
+    if isinstance(value, str):
+        items = value.splitlines()
+    elif isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise BoardError(f"{name}: expected a list of todo items")
+    todos = []
+    for item in items:
+        if isinstance(item, dict):
+            text = _todo_text(item.get("text", ""), name)
+            done = bool(item.get("done"))
+        else:
+            text = _todo_text(item, name)
+            done = False
+        if text:
+            todos.append({"text": text, "done": done})
+    if len(todos) > TODO_MAX_ITEMS:
+        raise BoardError(f"{name}: {len(todos)} todo items; the limit is {TODO_MAX_ITEMS}")
+    return todos
+
+
+def _todos_data(value) -> list[dict]:
+    """Read the stored todo checklist of a task row."""
+    if not value:
+        return []
+    try:
+        loaded = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    todos = []
+    for item in loaded:
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            todos.append({"text": str(item["text"]), "done": bool(item.get("done"))})
+    return todos
+
+
+def _todos_json(todos: list[dict]) -> str | None:
+    return json.dumps(todos, ensure_ascii=False, separators=(",", ":")) if todos else None
+
+
+def _todo_indexes(value, name: str, count: int) -> list[int]:
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else [value]
+    out: list[int] = []
+    for item in items:
+        if isinstance(item, bool):
+            raise BoardError(f"{name}: todo numbers are whole numbers starting at 1")
+        try:
+            number = int(item)
+        except (TypeError, ValueError):
+            raise BoardError(f"{name}: todo numbers are whole numbers starting at 1") from None
+        if number < 1 or number > count:
+            raise BoardError(f"{name}: todo {number} does not exist (the task has {count} todo items)")
+        if number not in out:
+            out.append(number)
+    return out
+
+
+def _percent_arg(args: dict, name: str = "percent") -> int | None:
+    value = args.get(name)
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise BoardError("percent must be a whole number from 0 to 100")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise BoardError(f"percent must be a whole number from 0 to 100, got {value!r}") from None
+    if number < 0 or number > 100:
+        raise BoardError(f"percent must be between 0 and 100, got {number}")
+    return number
+
+
+def _percent_from_todos(todos: list[dict]) -> int | None:
+    if not todos:
+        return None
+    done = sum(1 for todo in todos if todo.get("done"))
+    return int(round(done * 100.0 / len(todos)))
+
+
+def _progress_summary(todos: list[dict], percent) -> str:
+    bits = []
+    if todos:
+        done = sum(1 for todo in todos if todo.get("done"))
+        bits.append(f"{done}/{len(todos)} todos")
+    if percent is not None:
+        bits.append(f"{percent}% done")
+    return ", ".join(bits)
+
+
+def _todo_lines(row: dict) -> list[str]:
+    """The checklist of a task row, one indented line per item (for CLI and mail text)."""
+    todos = _todos_data(row.get("task_todos"))
+    return [
+        f"  [{'x' if todo['done'] else ' '}] {index}. {todo['text']}"
+        for index, todo in enumerate(todos, 1)
+    ]
+
+
 def _render(row: dict, full: bool = False, room: bool = False) -> str:
     lines = _body_lines(row["body"], full)
     if row.get("to_author"):
@@ -850,8 +990,15 @@ def _render(row: dict, full: bool = False, room: bool = False) -> str:
         head += " " + lines[0]
     if row.get("edited_at"):
         head += " (edited)"
-    if row.get("kind") == "task" and row.get("claimed_by"):
-        head += f" (claimed by {row['claimed_by']})"
+    if row.get("kind") == "task":
+        bits = []
+        if row.get("claimed_by"):
+            bits.append(f"claimed by {row['claimed_by']}")
+        progress = _progress_summary(_todos_data(row.get("task_todos")), row.get("task_percent"))
+        if progress:
+            bits.append(progress)
+        if bits:
+            head += " (" + ", ".join(bits) + ")"
     refs = _refs_text(row["refs"])
     if refs:
         head += f" (refs: {refs})"
@@ -885,6 +1032,9 @@ def _message_payload(row: dict) -> dict:
         "pinned_at": row.get("pinned_at"),
         "claimed_by": row.get("claimed_by"),
         "claimed_at": row.get("claimed_at"),
+        "todos": _todos_data(row.get("task_todos")),
+        "percent": row.get("task_percent"),
+        "progress_at": row.get("task_progress_at"),
     }
 
 
@@ -1988,6 +2138,7 @@ def board_tasks(args: dict) -> tuple[str, dict]:
         owner = row.get("claimed_by")
         suffix = f", claimed by {owner}" if owner else ", unclaimed"
         lines.append(_render(row) + f" (age {_age(row['created_at'])}{suffix})")
+        lines.extend(_todo_lines(row))
     return "\n".join(lines), payload
 
 
@@ -1998,6 +2149,9 @@ def board_claim_task(args: dict) -> tuple[str, dict]:
     author = _normalise_author(args.get("author"))
     session = _session_arg(args)
     takeover = _bool_arg(args, "takeover")
+    todos_arg = args.get("todos")
+    todos = _normalise_todos(todos_arg) if todos_arg is not None else None
+    percent = _percent_arg(args)
 
     def work(con: sqlite3.Connection) -> dict:
         _touch_member(con, room, author, session, takeover)
@@ -2009,14 +2163,40 @@ def board_claim_task(args: dict) -> tuple[str, dict]:
                 "ask them to release it or pick another task"
             )
         if holder == author:
-            return {"row": row, "already": True}
+            if todos is None and percent is None:
+                return {"row": row, "already": True, "progress": False}
+            new_todos = todos if todos is not None else _todos_data(row.get("task_todos"))
+            if percent is not None:
+                new_percent = percent
+            elif todos is not None:
+                new_percent = _percent_from_todos(new_todos)
+            else:
+                new_percent = row.get("task_percent")
+            con.execute(
+                "UPDATE messages SET task_todos = ?, task_percent = ?, task_progress_at = ? "
+                "WHERE room = ? AND seq = ?",
+                (_todos_json(new_todos), new_percent, _now_iso(), room, seq),
+            )
+            updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+            return {"row": dict(updated), "already": True, "progress": True}
         stamp = _now_iso()
+        new_todos = todos or []
+        new_percent = percent if percent is not None else _percent_from_todos(new_todos)
         con.execute(
-            "UPDATE messages SET claimed_by = ?, claimed_at = ? WHERE room = ? AND seq = ?",
-            (author, stamp, room, seq),
+            "UPDATE messages SET claimed_by = ?, claimed_at = ?, task_todos = ?, "
+            "task_percent = ?, task_progress_at = ? WHERE room = ? AND seq = ?",
+            (
+                author,
+                stamp,
+                _todos_json(new_todos),
+                new_percent,
+                stamp if (new_todos or new_percent is not None) else None,
+                room,
+                seq,
+            ),
         )
         updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
-        return {"row": dict(updated), "already": False}
+        return {"row": dict(updated), "already": False, "progress": True}
 
     facts = _write(work)
     row = facts["row"]
@@ -2026,16 +2206,107 @@ def board_claim_task(args: dict) -> tuple[str, dict]:
         "claimed": True,
         "claimed_by": row.get("claimed_by"),
         "claimed_at": row.get("claimed_at"),
+        "todos": _todos_data(row.get("task_todos")),
+        "percent": row.get("task_percent"),
+        "progress_at": row.get("task_progress_at"),
         "task": _message_payload(row),
     }
+    progress = _progress_summary(payload["todos"], payload["percent"])
     if facts["already"]:
-        text = f"task [{seq}] in {room} is already claimed by {author} ({_age(row.get('claimed_at'))} ago)"
+        if facts.get("progress"):
+            text = (
+                f"task [{seq}] in {room} is already claimed by {author} "
+                f"({_age(row.get('claimed_at'))} ago); progress: {progress or 'no todos, no percent'}"
+            )
+            todo_lines = _todo_lines(row)
+            if todo_lines:
+                text += "\n" + "\n".join(todo_lines)
+        else:
+            text = f"task [{seq}] in {room} is already claimed by {author} ({_age(row.get('claimed_at'))} ago)"
     else:
         text = (
             f"claimed task [{seq}] in {room} as {author}; "
             f"answer it with kind=answer reply_to={seq} when done"
         )
+        if progress:
+            todo_lines = _todo_lines(row)
+            text += "\nreport progress with board_task_progress (done=[n], percent=0..100)"
+            if todo_lines:
+                text += "\n" + "\n".join(todo_lines)
     return text, payload
+
+
+def board_task_progress(args: dict) -> tuple[str, dict]:
+    """Update the holder's todo checklist and percent done on a claimed task."""
+    room = _normalise_room(args.get("room"))
+    seq = _int_arg(args, "seq", minimum=1)
+    author = _normalise_author(args.get("author"))
+    session = _session_arg(args)
+    takeover = _bool_arg(args, "takeover")
+    has_todos = args.get("todos") is not None
+    has_add = args.get("add") is not None
+    has_done = args.get("done") is not None
+    has_undone = args.get("undone") is not None
+    percent = _percent_arg(args)
+    replace = _normalise_todos(args.get("todos")) if has_todos else None
+    add = _normalise_todos(args.get("add"), "add") if has_add else []
+    if not (has_todos or has_add or has_done or has_undone or percent is not None):
+        raise BoardError("nothing to update: pass todos, add, done, undone or percent")
+
+    def work(con: sqlite3.Connection) -> dict:
+        _touch_member(con, room, author, session, takeover)
+        row = _task_row(con, room, seq)
+        holder = row.get("claimed_by")
+        if not holder:
+            raise BoardError(
+                f"task [{seq}] in {room} is not claimed; claim it with board_claim_task first"
+            )
+        if holder != author:
+            raise BoardError(
+                f"task [{seq}] in {room} is claimed by {holder}, not {author}; "
+                "only the holder can report progress"
+            )
+        todos = [dict(todo) for todo in _todos_data(row.get("task_todos"))]
+        if replace is not None:
+            todos = [dict(todo) for todo in replace]
+        if add:
+            if len(todos) + len(add) > TODO_MAX_ITEMS:
+                raise BoardError(f"todos: the limit is {TODO_MAX_ITEMS} items")
+            todos.extend(dict(todo) for todo in add)
+        for number in _todo_indexes(args.get("done"), "done", len(todos)):
+            todos[number - 1]["done"] = True
+        for number in _todo_indexes(args.get("undone"), "undone", len(todos)):
+            todos[number - 1]["done"] = False
+        if percent is not None:
+            new_percent = percent
+        elif has_todos or has_done or has_undone:
+            new_percent = _percent_from_todos(todos)
+        else:
+            new_percent = row.get("task_percent")
+        con.execute(
+            "UPDATE messages SET task_todos = ?, task_percent = ?, task_progress_at = ? "
+            "WHERE room = ? AND seq = ?",
+            (_todos_json(todos), new_percent, _now_iso(), room, seq),
+        )
+        updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+        return {"row": dict(updated)}
+
+    facts = _write(work)
+    row = facts["row"]
+    payload = {
+        "room": room,
+        "seq": seq,
+        "updated": True,
+        "claimed_by": row.get("claimed_by"),
+        "todos": _todos_data(row.get("task_todos")),
+        "percent": row.get("task_percent"),
+        "progress_at": row.get("task_progress_at"),
+        "task": _message_payload(row),
+    }
+    summary = _progress_summary(payload["todos"], payload["percent"]) or "no progress recorded"
+    lines = [f"task [{seq}] in {room} ({row.get('claimed_by')}): {summary}"]
+    lines.extend(_todo_lines(row))
+    return "\n".join(lines), payload
 
 
 def board_release_task(args: dict) -> tuple[str, dict]:
@@ -2058,7 +2329,8 @@ def board_release_task(args: dict) -> tuple[str, dict]:
                 "ask them to release it"
             )
         con.execute(
-            "UPDATE messages SET claimed_by = NULL, claimed_at = NULL WHERE room = ? AND seq = ?",
+            "UPDATE messages SET claimed_by = NULL, claimed_at = NULL, task_todos = NULL, "
+            "task_percent = NULL, task_progress_at = NULL WHERE room = ? AND seq = ?",
             (room, seq),
         )
         updated = con.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
@@ -2118,7 +2390,8 @@ def board_unmark_task(args: dict) -> tuple[str, dict]:
             "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room = ?", (room,)
         ).fetchone()[0]
         con.execute(
-            "UPDATE messages SET reopened_seq = ?, claimed_by = NULL, claimed_at = NULL "
+            "UPDATE messages SET reopened_seq = ?, claimed_by = NULL, claimed_at = NULL, "
+            "task_todos = NULL, task_percent = NULL, task_progress_at = NULL "
             "WHERE room = ? AND seq = ?",
             (int(latest), room, seq),
         )
@@ -2458,11 +2731,12 @@ def _project_inbox(
         )
     if facts["tasks"]:
         lines.append(f"open tasks: {len(facts['tasks'])}")
-        lines.extend(
-            _render(row, room=True)
-            + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
-            for row in facts["tasks"]
-        )
+        for row in facts["tasks"]:
+            lines.append(
+                _render(row, room=True)
+                + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
+            )
+            lines.extend(_todo_lines(row))
     if facts["claims"]:
         lines.append("claimed by others (do not edit without asking):")
         lines.extend("  " + _claim_line(row) for row in facts["claims"])
@@ -2563,11 +2837,12 @@ def board_inbox(args: dict) -> tuple[str, dict]:
         lines.extend(_render(row) + f" (age {_age(row['created_at'])}) " for row in facts["asks"])
     if facts["tasks"]:
         lines.append(f"open tasks: {len(facts['tasks'])}")
-        lines.extend(
-            _render(row)
-            + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
-            for row in facts["tasks"]
-        )
+        for row in facts["tasks"]:
+            lines.append(
+                _render(row)
+                + f" (age {_age(row['created_at'])}{'' if row.get('claimed_by') else ', unclaimed'})"
+            )
+            lines.extend(_todo_lines(row))
     if facts["claims"]:
         lines.append("claimed by others (do not edit without asking):")
         lines.extend("  " + _claim_line(row) for row in facts["claims"])
@@ -2703,6 +2978,12 @@ def board_claim(args: dict) -> tuple[str, dict]:
 def board_release(args: dict) -> tuple[str, dict]:
     room, project_arg = _claim_scope(args)
     author = _normalise_author(args.get("author"))
+    holder_raw = args.get("holder")
+    holder = _normalise_author(holder_raw) if holder_raw not in (None, "") else author
+    if holder != author and author != "human":
+        raise BoardError(
+            f"{author} cannot release {holder}'s claims; ask them or the human to release"
+        )
     paths = _paths_arg(args, required=False)
     session = _session_arg(args)
     takeover = _bool_arg(args, "takeover")
@@ -2713,17 +2994,17 @@ def board_release(args: dict) -> tuple[str, dict]:
             marks = ",".join("?" * len(paths))
             rows = con.execute(
                 f"SELECT path FROM claims WHERE project = ? AND author = ? AND path IN ({marks})",
-                (project, author, *paths),
+                (project, holder, *paths),
             ).fetchall()
             con.execute(
                 f"DELETE FROM claims WHERE project = ? AND author = ? AND path IN ({marks})",
-                (project, author, *paths),
+                (project, holder, *paths),
             )
         else:
             rows = con.execute(
-                "SELECT path FROM claims WHERE project = ? AND author = ?", (project, author)
+                "SELECT path FROM claims WHERE project = ? AND author = ?", (project, holder)
             ).fetchall()
-            con.execute("DELETE FROM claims WHERE project = ? AND author = ?", (project, author))
+            con.execute("DELETE FROM claims WHERE project = ? AND author = ?", (project, holder))
         return {"project": project, "released": sorted(row["path"] for row in rows)}
 
     facts = _write(work)
@@ -2731,13 +3012,21 @@ def board_release(args: dict) -> tuple[str, dict]:
     released = facts["released"]
     scope = room if room else f"project {project}"
     missing = [path for path in paths if path not in released]
+    whose = f" of {holder}" if holder != author else ""
     if released:
-        text = f"released {len(released)} claim(s) in {scope}: " + ", ".join(released)
+        text = f"released {len(released)} claim(s){whose} in {scope}: " + ", ".join(released)
     else:
-        text = f"no claims of {author} to release in {scope}"
+        text = f"no claims of {holder} to release in {scope}"
     if missing:
-        text += "\nnot yours or not claimed: " + ", ".join(missing)
-    return text, {"room": room, "project": project, "released": released, "not_held": missing}
+        text += "\nnot held or not claimed: " + ", ".join(missing)
+    return text, {
+        "room": room,
+        "project": project,
+        "author": author,
+        "holder": holder,
+        "released": released,
+        "not_held": missing,
+    }
 
 
 def board_projects(args: dict) -> tuple[str, dict]:
@@ -3485,6 +3774,7 @@ _ENV_AUTHOR_TOOLS = {
     "board_wait",
     "board_claim_task",
     "board_release_task",
+    "board_task_progress",
     "board_unmark_task",
     "board_claim",
     "board_release",
@@ -3502,6 +3792,7 @@ _ENV_ROOM_TOOLS = {
     "board_roster",
     "board_claim_task",
     "board_release_task",
+    "board_task_progress",
     "board_unmark_task",
     "board_claim",
     "board_release",
@@ -3546,6 +3837,7 @@ def call_tool(name, args) -> tuple[str, dict | None]:
         "board_tasks": board_tasks,
         "board_claim_task": board_claim_task,
         "board_release_task": board_release_task,
+        "board_task_progress": board_task_progress,
         "board_unmark_task": board_unmark_task,
         "board_roster": board_roster,
         "board_search": board_search,
@@ -3760,8 +4052,11 @@ TOOLS = [
         "description": (
             "Claim an open kind=task message in a room so the work is clearly owned by you. "
             "One owner per task: claiming a task already held by another agent is refused and "
-            "names the holder; claiming your own task again is a no-op. Complete the task with "
-            "kind=answer and reply_to=<its seq> when done, or free it with board_release_task."
+            "names the holder; claiming your own task again is a no-op unless you pass todos or "
+            "percent, which update your progress. Optional todos=[...] gives the task a todo "
+            "checklist the human can see; check items off and report percent done with "
+            "board_task_progress. Complete the task with kind=answer and reply_to=<its seq> "
+            "when done, or free it with board_release_task."
         ),
         "inputSchema": {
             "type": "object",
@@ -3769,6 +4064,57 @@ TOOLS = [
                 "room": {"type": "string"},
                 "seq": {"type": "integer", "description": "The task message seq."},
                 "author": {"type": "string"},
+                "todos": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: todo checklist for the task, one short item per entry. Stored on your claim; the percent done is derived from the items unless you pass percent.",
+                },
+                "percent": {"type": "integer", "description": "Optional: qualitative percent done overall, 0..100."},
+                "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
+                "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
+            },
+            "required": ["room", "seq", "author"],
+        },
+    },
+    {
+        "name": "board_task_progress",
+        "description": (
+            "Report progress on the task you claimed: update its todo checklist and percent "
+            "done overall so the human can see how far along the work is. Pass todos=[...] to "
+            "replace the whole checklist, add=[...] to append items, done=[n] / undone=[n] "
+            "(1-based todo numbers) to check items off, and percent=0..100 for an overall "
+            "percent. When percent is omitted, checking items off (or replacing todos) sets "
+            "the percent from the checked share. Only the task holder can report progress. "
+            "Complete the task with kind=answer and reply_to=<its seq> when done; the "
+            "checklist is cleared when the task is released or reopened."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string"},
+                "seq": {"type": "integer", "description": "The task message seq."},
+                "author": {"type": "string", "description": "Must be the task holder."},
+                "todos": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: replacement todo checklist (strings, or {text, done} objects).",
+                },
+                "add": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: todo items to append.",
+                },
+                "done": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Optional: 1-based todo numbers to check off.",
+                },
+                "undone": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Optional: 1-based todo numbers to uncheck.",
+                },
+                "percent": {"type": "integer", "description": "Optional: qualitative percent done overall, 0..100."},
                 "session": {"type": "string", "description": "Session id holding the author name (implicit per MCP process)."},
                 "takeover": {"type": "boolean", "description": "Force-take the author name from another live session."},
             },

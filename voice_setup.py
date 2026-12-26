@@ -34,6 +34,42 @@ MODELS = {
 }
 
 
+def hf_cache_dir() -> Path:
+    env = (os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    hf_home = (os.environ.get("HF_HOME") or "").strip()
+    base = Path(hf_home).expanduser() if hf_home else Path.home() / ".cache" / "huggingface"
+    return base / "hub"
+
+
+def model_cached(engine: str) -> bool:
+    model = MODELS.get(engine)
+    if not model:
+        return False
+    folder = hf_cache_dir() / ("models--" + model.replace("/", "--"))
+    snapshots = folder / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    for snap in snapshots.iterdir():
+        config = snap / "config.json"
+        if not config.is_file():
+            continue
+        try:
+            if config.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        weights = list(snap.glob("*.safetensors")) + list(snap.glob("*.bin")) + list(snap.glob("*.onnx"))
+        for weight in weights:
+            try:
+                if weight.is_file() and weight.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def venv_python(root: Path = HERE) -> Path:
     target = root / ".venv-voice"
     if sys.platform.startswith("win"):
@@ -109,10 +145,7 @@ def status(root: Path = HERE) -> int:
     except Exception:
         try_to_load_from_cache = None
     for name, model in MODELS.items():
-        state = "unknown"
-        if try_to_load_from_cache is not None:
-            cached = try_to_load_from_cache(model, "config.json")
-            state = "cached" if isinstance(cached, str) else "not downloaded"
+        state = "cached" if model_cached(name) else "not downloaded"
         print(f"model {name}: {model} ({state})")
     return 0
 

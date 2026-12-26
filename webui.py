@@ -44,6 +44,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import lan_access
+import voice_setup
 
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "webui"
@@ -320,16 +321,148 @@ def ensure_voice_running(start_timeout: float = 30.0) -> dict:
         )
 
 
+_VOICE_INSTALL_LOCK = threading.Lock()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform.startswith("win"):
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def voice_install_paths(engine: str) -> tuple[Path, Path, Path]:
+    home = load_server().HOME
+    return (
+        home / f"voice-install-{engine}.json",
+        home / f"voice-install-{engine}.pid",
+        home / f"voice-install-{engine}.log",
+    )
+
+
+def read_voice_install(engine: str) -> dict | None:
+    progress_path, pid_path, _log_path = voice_install_paths(engine)
+    payload: dict = {}
+    try:
+        raw = json.loads(progress_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            payload = raw
+    except (OSError, ValueError):
+        payload = {}
+    pid = 0
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip() or "0")
+    except (OSError, ValueError):
+        pid = 0
+    phase = str(payload.get("phase") or "")
+    alive = _pid_alive(pid) if pid else False
+    if phase in ("env", "deps", "model") or not payload:
+        if alive:
+            if not payload:
+                payload = {"engine": engine, "phase": "env", "percent": -1, "message": "Starting install"}
+            payload["active"] = True
+            return payload
+        if pid and phase in ("env", "deps", "model"):
+            payload["phase"] = "error"
+            payload["error"] = payload.get("error") or "Installer stopped before it finished"
+            payload["message"] = "Install failed"
+            payload["active"] = False
+            return payload
+        if payload:
+            payload["active"] = False
+        return payload or None
+    payload["active"] = False
+    return payload
+
+
+def start_voice_install(board, engine: str) -> dict:
+    if engine not in voice_setup.MODELS:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"voice engine {engine!r} has no install to run")
+    with _VOICE_INSTALL_LOCK:
+        current = read_voice_install(engine)
+        if current and current.get("active"):
+            return current
+        progress_path, pid_path, log_path = voice_install_paths(engine)
+        try:
+            progress_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_path, "ab", buffering=0)
+        except OSError as exc:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"could not open voice install log: {exc}") from None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(HERE / "voice_install.py"), engine, str(progress_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                cwd=str(HERE),
+            )
+        except OSError as exc:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"could not start voice install: {exc}") from None
+        finally:
+            log_file.close()
+        try:
+            pid_path.write_text(str(proc.pid), encoding="utf-8")
+            progress_path.write_text(
+                json.dumps({"engine": engine, "phase": "env", "percent": -1, "message": "Starting install"}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        return read_voice_install(engine) or {"engine": engine, "phase": "env", "active": True}
+
+
 def voice_payload(board) -> dict:
     config = board.read_voice_config()
     installed = voice_installed()
     health = voice_health() if installed else None
     health = health or {}
+    engines = []
+    for entry in config["engines"]:
+        item = dict(entry)
+        engine_id = item.get("id")
+        if item.get("packaged") or engine_id == "browser":
+            item.update({"installed": True, "installing": False, "progress": None, "error": None})
+            engines.append(item)
+            continue
+        cached = bool(voice_setup.model_cached(engine_id))
+        progress = read_voice_install(engine_id) or {}
+        phase = str(progress.get("phase") or "")
+        installing = bool(progress.get("active")) and phase in ("env", "deps", "model")
+        error = progress.get("error") if phase == "error" else None
+        item.update(
+            {
+                "installed": bool(installed and cached),
+                "model_cached": cached,
+                "venv": bool(installed),
+                "installing": installing,
+                "error": error,
+                "progress": {
+                    "phase": phase,
+                    "percent": progress.get("percent"),
+                    "downloaded": progress.get("downloaded"),
+                    "total": progress.get("total"),
+                    "message": progress.get("message"),
+                }
+                if installing or (phase == "error" and progress.get("updated"))
+                else None,
+            }
+        )
+        engines.append(item)
     return {
         "ok": True,
         "engine": config["engine"],
         "default_engine": config["default_engine"],
-        "engines": config["engines"],
+        "engines": engines,
         "service": {
             "installed": bool(installed),
             "running": bool(health),
@@ -1882,6 +2015,29 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, voice_payload(self.board))
             return
 
+        if parts == ["api", "voice", "install"]:
+            if method == "GET":
+                engine = str(_first(qs, "engine") or "").strip().lower()
+                if engine not in self.board.voice_engine_ids():
+                    raise ApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        f"unknown voice engine {_first(qs, 'engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
+                    )
+                self._send_json(HTTPStatus.OK, {"ok": True, "engine": engine, "progress": read_voice_install(engine), "config": voice_payload(self.board)})
+                return
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            body = self._read_json()
+            engine = str(body.get("engine") or "").strip().lower()
+            if engine not in self.board.voice_engine_ids():
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"unknown voice engine {body.get('engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
+                )
+            progress = start_voice_install(self.board, engine)
+            self._send_json(HTTPStatus.OK, {"ok": True, "engine": engine, "progress": progress, "config": voice_payload(self.board)})
+            return
+
         if parts == ["api", "voice", "warm"]:
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -1892,6 +2048,12 @@ class BoardHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST,
                     f"unknown voice engine {body.get('engine')!r}; use one of {', '.join(self.board.voice_engine_ids())}",
                 )
+            if engine == "browser":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "engine": engine, "ms": 0, "config": voice_payload(self.board)},
+                )
+                return
             ensure_voice_running()
             result = _voice_http(
                 "POST",
@@ -2342,6 +2504,24 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self._tool(tool, args))
             return
 
+        if (
+            len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "rooms"
+            and parts[3] == "messages"
+            and parts[5] == "progress"
+        ):
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            room, raw_seq = parts[2], parts[4]
+            body = self._read_json()
+            args = {"room": room, "seq": raw_seq, "author": body.get("author") or HUMAN_AUTHOR}
+            for key in ("todos", "add", "done", "undone", "percent", "session", "takeover"):
+                if body.get(key) is not None:
+                    args[key] = body[key]
+            self._send_json(HTTPStatus.OK, self._tool("board_task_progress", args))
+            return
+
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "agents":
             if method != "DELETE":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -2540,8 +2720,8 @@ class BoardHandler(BaseHTTPRequestHandler):
             return
 
         if action == "release":
-            args = {"room": room, "author": body.get("author")}
-            for key in ("paths", "project", "session", "takeover"):
+            args = {"room": room, "author": body.get("author") or HUMAN_AUTHOR}
+            for key in ("paths", "project", "holder", "session", "takeover"):
                 if key in body:
                     args[key] = body[key]
             self._send_json(HTTPStatus.OK, self._tool("board_release", args))

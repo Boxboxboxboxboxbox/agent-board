@@ -562,6 +562,25 @@ class PresenceTest(MasterServiceTestCase):
         self.assertFalse(entry["idle_live"], entry)
         self.assertEqual(entry["state"], "offline")
 
+    @unittest.skipIf(os.name == "nt", "SIGTERM is not available on Windows")
+    def test_idle_script_sigterm_releases_without_posting_offline(self):
+        proc = self._start_idle("idler-term", 0)
+        self._wait_for_online("idler-term", True)
+        proc.terminate()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 143, (out, err))
+        self.assertNotIn("offline", out)
+        entry = self.roster_entry("idler-term")
+        self.assertFalse(entry["online"], entry)
+        self.assertFalse(entry["idle_live"], entry)
+        _, data = board.board_read({"room": "room1", "limit": 50})
+        statuses = [
+            msg.get("body")
+            for msg in data.get("messages", [])
+            if msg.get("kind") == "status" and msg.get("author") == "idler-term"
+        ]
+        self.assertEqual(statuses[-1], "online")
+
     @unittest.skipIf(os.name == "nt", "pid liveness check is skipped on Windows")
     def test_killed_idle_script_drops_online(self):
         proc = self._start_idle("idler-2", 0)
@@ -4197,24 +4216,40 @@ class _VoiceStub:
 class VoiceEnginesTest(MasterServiceTestCase):
     def test_voice_config_default_and_update(self):
         cfg = board.read_voice_config()
-        self.assertEqual(cfg["engine"], "granite")
-        self.assertEqual(cfg["default_engine"], "granite")
-        self.assertEqual([engine["id"] for engine in cfg["engines"]], ["granite", "cohere"])
+        self.assertEqual(cfg["engine"], "browser")
+        self.assertEqual(cfg["default_engine"], "browser")
+        self.assertEqual([engine["id"] for engine in cfg["engines"]], ["browser", "granite", "cohere"])
+        self.assertTrue(cfg["engines"][0]["packaged"])
+        self.assertFalse(cfg["engines"][1]["packaged"])
         updated = board.update_voice_config({"engine": "cohere"})
         self.assertEqual(updated["engine"], "cohere")
         self.assertEqual(board.read_voice_config()["engine"], "cohere")
+        self.assertEqual(board.update_voice_config({"engine": "browser"})["engine"], "browser")
         with self.assertRaises(board.BoardError):
             board.update_voice_config({"engine": "nope"})
         with self.assertRaises(board.BoardError):
             board.update_voice_config({})
 
     def test_voice_routes_default_and_patch(self):
-        with mock.patch.object(webui, "voice_installed", return_value=False), self.running_server(with_master=False) as (base, httpd):
+        with mock.patch.object(webui, "voice_installed", return_value=False), mock.patch.object(
+            webui.voice_setup, "model_cached", return_value=False
+        ), self.running_server(with_master=False) as (base, httpd):
             status, data = self.http_request(base, "GET", "/api/voice")
             self.assertEqual(status, 200, data)
-            self.assertEqual(data["engine"], "granite")
-            self.assertEqual(data["default_engine"], "granite")
+            self.assertEqual(data["engine"], "browser")
+            self.assertEqual(data["default_engine"], "browser")
             self.assertFalse(data["service"]["installed"])
+            engines = {engine["id"]: engine for engine in data["engines"]}
+            self.assertTrue(engines["browser"]["installed"])
+            self.assertFalse(engines["granite"]["installed"])
+            self.assertFalse(engines["granite"]["installing"])
+            status, data = self.http_request(base, "POST", "/api/voice/install", {"engine": "browser"})
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(base, "POST", "/api/voice/install", {"engine": "nope"})
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(base, "POST", "/api/voice/warm", {"engine": "browser"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["engine"], "browser")
             status, data = self.http_request(base, "PATCH", "/api/voice", {"engine": "cohere"})
             self.assertEqual(status, 200, data)
             self.assertEqual(data["engine"], "cohere")
