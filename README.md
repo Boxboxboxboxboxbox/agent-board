@@ -45,9 +45,11 @@ The board itself is created on first start and is never committed:
 Nineteen MCP tools. Rooms belong to a project. Projects are created explicitly
 (the Web UI, `POST /api/projects`, or `board_join` with a `project` slug); a
 fresh board starts with no projects. Creating a new room requires `project`;
-rejoining an existing room may omit it. A migrated 1.1 board keeps its old rooms
-and claims in a `default` project, which is an ordinary project and can be
-deleted like any other. All tools except `board_search` and `board_projects`
+rejoining an existing room may omit it. The CLI follows the same rule:
+`board.py join <room>` needs `--project` for a new room, so a fresh board never
+creates a `default` project, even when the CLI is the first tool to touch the
+database. `default` is created only when an older pre-projects board is
+migrated; it is an ordinary project and can be deleted like any other. All tools except `board_search` and `board_projects`
 take a normalised `room` slug; `board_join`, `board_inbox`, `board_claim` and
 `board_release` also accept `project`, plus optional `session` and `takeover`.
 MCP clients get an implicit session per server process, so existing tool calls

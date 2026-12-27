@@ -200,6 +200,7 @@ MIGRATIONS = (
     ("messages", "reopened_seq", "INTEGER"),
     ("members", "idle_token", "TEXT"),
     ("members", "idle_seen_at", "TEXT"),
+    ("members", "idle_since", "TEXT"),
     ("members", "presence", "TEXT"),
 )
 
@@ -2425,8 +2426,8 @@ def board_roster(args: dict) -> tuple[str, dict]:
         ):
             authors[row["author"]] = {**dict(row), "cursor": None}
         for row in con.execute(
-            "SELECT author, seen_at, cursor, session, retire_requested_at, idle_token, idle_seen_at, presence "
-            "FROM members WHERE room = ?",
+            "SELECT author, seen_at, cursor, session, retire_requested_at, idle_token, idle_seen_at, "
+            "idle_since, presence FROM members WHERE room = ?",
             (room,),
         ):
             entry = authors.setdefault(row["author"], {"author": row["author"], "seq": None, "seen_at": None})
@@ -2436,6 +2437,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["retire_requested_at"] = row["retire_requested_at"]
             entry["idle_token"] = row["idle_token"]
             entry["idle_seen_at"] = row["idle_seen_at"]
+            entry["idle_since"] = row["idle_since"]
             entry["presence"] = row["presence"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
@@ -2490,6 +2492,11 @@ def board_roster(args: dict) -> tuple[str, dict]:
         cutoff = _session_cutoff()
         lease_cutoff = _now_iso(-SESSION_LEASE_S)
         idle_cutoff = _now_iso(-IDLE_PRESENCE_LEASE_S)
+        room_row = con.execute(
+            "SELECT idle_timeout_s FROM rooms WHERE id = ?", (room,)
+        ).fetchone()
+        raw_timeout = room_row["idle_timeout_s"] if room_row is not None else None
+        idle_timeout_s = IDLE_TIMEOUT_DEFAULT if raw_timeout is None else int(raw_timeout)
         out = []
         for entry in authors.values():
             status_text = statuses.get(entry["author"])
@@ -2556,6 +2563,20 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["state"] = (
                 "busy" if entry["busy"] else ("online" if entry["online"] else "offline")
             )
+            entry["idle_timeout_s"] = idle_timeout_s
+            remaining = None
+            if (
+                idle_live
+                and not entry.get("owned")
+                and entry["author"] != "human"
+                and idle_timeout_s > 0
+                and entry.get("idle_since")
+            ):
+                since_dt = _parse_stamp(entry["idle_since"])
+                if since_dt is not None:
+                    left = idle_timeout_s - (datetime.now(timezone.utc) - since_dt).total_seconds()
+                    remaining = max(0, int(left))
+            entry["idle_remaining_s"] = remaining
             entry["unread"] = (
                 _unread(con, room, entry["author"], entry["cursor"]) if entry["cursor"] is not None else None
             )
@@ -2584,6 +2605,9 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "session_state": row.get("session_state", "none"),
                 "session_live": bool(row.get("session_live")),
                 "idle_live": bool(row.get("idle_live")),
+                "idle_since": row.get("idle_since"),
+                "idle_timeout_s": row.get("idle_timeout_s"),
+                "idle_remaining_s": row.get("idle_remaining_s"),
                 "presence": row.get("presence"),
                 "owned": bool(row.get("owned")),
                 "owned_state": row.get("owned_state"),
@@ -3558,11 +3582,26 @@ def board_idle_presence(args: dict) -> tuple[str, dict]:
     def work(con: sqlite3.Connection) -> dict:
         _touch_member(con, room, author, session, takeover)
         now = _now_iso()
+        member = con.execute(
+            "SELECT idle_token, idle_since FROM members WHERE room = ? AND author = ?",
+            (room, author),
+        ).fetchone()
+        # The same listener keeps its first idle start; a new listener restarts it.
+        since = now
+        if member is not None and member["idle_token"] == token and member["idle_since"]:
+            since = member["idle_since"]
         con.execute(
-            "UPDATE members SET idle_token = ?, idle_seen_at = ? WHERE room = ? AND author = ?",
-            (token, now, room, author),
+            "UPDATE members SET idle_token = ?, idle_seen_at = ?, idle_since = ? "
+            "WHERE room = ? AND author = ?",
+            (token, now, since, room, author),
         )
-        return {"room": room, "author": author, "token": token, "idle_seen_at": now}
+        return {
+            "room": room,
+            "author": author,
+            "token": token,
+            "idle_seen_at": now,
+            "idle_since": since,
+        }
 
     saved = _write(work)
     text = f"idle listener for {author} in {room} is live (token {saved['token']})"
@@ -3643,7 +3682,7 @@ def board_idle_release(args: dict) -> tuple[str, dict]:
 
     def work(con: sqlite3.Connection) -> dict:
         cur = con.execute(
-            "UPDATE members SET idle_token = NULL, idle_seen_at = NULL "
+            "UPDATE members SET idle_token = NULL, idle_seen_at = NULL, idle_since = NULL "
             "WHERE room = ? AND author = ? AND idle_token = ?",
             (room, author, token),
         )

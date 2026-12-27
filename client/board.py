@@ -569,6 +569,11 @@ def cmd_join(args, conn):
 
     row = conn.execute("SELECT purpose FROM rooms WHERE id = ?", (room,)).fetchone()
     if row is None:
+        if not args.project:
+            fail(
+                'project is required to create room %s; pass --project "<project>" '
+                "(a new project slug is created on join)" % room
+            )
         if not purpose:
             fail(
                 "join needs --purpose when creating a new room, e.g. "
@@ -647,14 +652,15 @@ def cmd_post(args, conn):
                 % (reply_to, target["room"], room)
             )
 
+    existing_room = conn.execute("SELECT 1 FROM rooms WHERE id = ?", (room,)).fetchone()
+    if existing_room is None:
+        fail(
+            'room %s does not exist; create it first with: board.py join %s --as %s '
+            '--project "<project>" --purpose "..."' % (room, room, author)
+        )
     with write_txn(conn):
         if srv is not None:
             srv._touch_member(conn, room, author, session, takeover)
-        else:
-            conn.execute(
-                "INSERT OR IGNORE INTO rooms(id, created_at, purpose) VALUES (?, ?, NULL)",
-                (room, now_iso()),
-            )
         columns = ["room", "author", "kind", "body", "refs", "reply_to", "created_at"]
         values = [
             room,

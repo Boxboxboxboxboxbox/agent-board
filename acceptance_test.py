@@ -944,13 +944,28 @@ def test_cli_on_old_database(home: Path) -> None:
         assert proc.returncode == 0, proc.stderr
         return proc.stdout
 
-    run("join", "cli-room", "--as", "a", "--purpose", "old shape")
+    # Build a genuine 1.0-shaped database (rooms/messages only, no projects).
+    con = _connect(home)
+    try:
+        con.executescript(
+            "CREATE TABLE rooms (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, purpose TEXT);"
+            "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "room TEXT NOT NULL REFERENCES rooms(id), author TEXT NOT NULL, kind TEXT NOT NULL, "
+            "body TEXT NOT NULL, refs TEXT, reply_to INTEGER, created_at TEXT NOT NULL);"
+        )
+        con.execute(
+            "INSERT INTO rooms (id, created_at, purpose) VALUES ('cli-room', '2026-12-20T00:00:00Z', 'old shape')"
+        )
+        con.commit()
+    finally:
+        con.close()
+    assert "old shape" in run("join", "cli-room", "--as", "a")
     con = _connect(home)
     try:
         columns = {row[1] for row in con.execute("PRAGMA table_info(messages)")}
     finally:
         con.close()
-    assert "to_author" not in columns, "the plain CLI join should still create the 1.0 shape"
+    assert "to_author" not in columns, "joining an existing old room should not migrate it yet"
     assert "to:b" in run("post", "cli-room", "--as", "a", "--kind", "ask", "--to", "b", "--body", "hi b")
     inbox = run("inbox", "cli-room", "--as", "b")
     assert "@b hi b" in inbox and "open asks for you: 1" in inbox, inbox
@@ -958,6 +973,35 @@ def test_cli_on_old_database(home: Path) -> None:
     assert "hi b" in run("search", "hi", "--room", "cli-room")
     assert "released 1" in run("release", "cli-room", "--as", "b")
     print("     1.0-shaped db migrated; CLI post --to, inbox, claim, search, release all work")
+
+
+def test_cli_fresh_board_no_default_project(home: Path) -> None:
+    """A fresh CLI board needs --project for new rooms and never gets a Default project."""
+    env = dict(os.environ, AGENT_BOARD_HOME=str(home))
+    env.pop("AGENT_BOARD_DB", None)
+    env.pop("AGENT_BOARD_SESSION", None)
+    cli = [PYTHON, str(HERE / "client" / "board.py")]
+
+    def run(*args: str):
+        return subprocess.run([*cli, *args], capture_output=True, text=True, env=env, timeout=60)
+
+    proc = run("join", "fresh-room", "--as", "a", "--purpose", "new room")
+    assert proc.returncode != 0 and "project is required" in proc.stderr, (proc.returncode, proc.stdout, proc.stderr)
+    proc = run("post", "fresh-room", "--as", "a", "--kind", "note", "--body", "hi")
+    assert proc.returncode != 0 and "does not exist" in proc.stderr, (proc.returncode, proc.stdout, proc.stderr)
+    proc = run("join", "fresh-room", "--as", "a", "--project", "proj-new", "--purpose", "new room")
+    assert proc.returncode == 0, proc.stderr
+    con = _connect(home)
+    try:
+        projects = {row[0] for row in con.execute("SELECT id FROM projects")}
+        rooms = con.execute("SELECT id, project FROM rooms").fetchall()
+        messages = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    finally:
+        con.close()
+    assert projects == {"proj-new"}, projects
+    assert rooms == [("fresh-room", "proj-new")], rooms
+    assert messages == 0, messages
+    print("     fresh CLI board requires --project; no Default project created")
 
 
 def test_projects_claims_scope(home: Path) -> None:
@@ -1279,6 +1323,8 @@ def test_cli_sessions(home: Path) -> None:
         return proc.returncode, proc.stdout, proc.stderr
 
     rc, out, err = run("join", "cli-sess", "--as", "legacy", "--purpose", "old style")
+    assert rc != 0 and "project is required" in err, (rc, out, err)
+    rc, out, err = run("join", "cli-sess", "--as", "legacy", "--project", "cli-sess-proj", "--purpose", "old style")
     assert rc == 0, err
     rc, out, err = run("post", "cli-sess", "--as", "legacy", "--kind", "note", "--body", "legacy post")
     assert rc == 0 and "posted [" in out, err
@@ -1333,6 +1379,7 @@ def main() -> int:
         test_hooks,
         test_cursor_hooks,
         test_cli_on_old_database,
+        test_cli_fresh_board_no_default_project,
         test_projects_claims_scope,
         test_project_inbox,
         test_migrate_11_database,

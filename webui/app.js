@@ -1265,12 +1265,10 @@ function applyProjectCollapsed(projectId, collapsed) {
   const list = group.querySelector('.room-list');
   const create = group.querySelector('.project-create');
   const swarmRow = group.querySelector('.project-swarm-row');
-  const meta = group.querySelector('.project-meta');
   if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   if (list) list.hidden = collapsed;
   if (create) create.hidden = collapsed;
   if (swarmRow) swarmRow.hidden = collapsed;
-  if (meta) meta.hidden = collapsed;
 }
 
 function setProjectCollapsed(projectId, collapsed) {
@@ -1446,7 +1444,6 @@ function renderRooms(rooms, projects = []) {
     projectGroups.map((project) => [
       project.id,
       project.name,
-      project.purpose,
       project.root_path,
       state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
       state.controlOpen && state.controlProject === project.id ? 'control-open' : '',
@@ -1477,7 +1474,6 @@ function renderRooms(rooms, projects = []) {
   for (const project of projectGroups) {
     const collapsed = state.collapsedProjects.has(project.id);
     const label = project.name || project.id;
-    const meta = project.purpose || '';
     const roomsId = `project-rooms-${project.id}`;
     const roomList = el('ul', { class: 'room-list', id: roomsId, hidden: collapsed || null });
     roomList.appendChild(buildControlRoomItem(project, state.controlOpen && state.controlProject === project.id));
@@ -1505,7 +1501,7 @@ function renderRooms(rooms, projects = []) {
         class: 'project-toggle',
         'aria-expanded': collapsed ? 'false' : 'true',
         'aria-controls': roomsId,
-        title: meta || `Project ${project.id}`,
+        title: `Project ${project.id}`,
         onclick: () => setProjectCollapsed(project.id, !state.collapsedProjects.has(project.id)),
       },
       icon('chevron', 'icon icon-sm project-chevron'),
@@ -1592,20 +1588,12 @@ function renderRooms(rooms, projects = []) {
       },
       icon('trash', 'icon icon-sm')
     );
-    const metaRow = meta
-      ? el(
-          'div',
-          { class: 'project-meta', title: meta, hidden: collapsed || null },
-          el('span', { class: 'project-purpose' }, meta)
-        )
-      : null;
     list.appendChild(
       el(
         'section',
         { class: 'project-group', dataset: { project: project.id } },
         el('div', { class: 'project-head' }, toggle, folderBtn, editBtn, deleteBtn),
         el('div', { class: 'project-swarm-row', hidden: collapsed || null }, swarmBtn),
-        metaRow,
         roomList,
         createRow
       )
@@ -2981,6 +2969,28 @@ function scrollToMessage(seq) {
 
 // --------------------------------------------------------------------------- right rail
 
+function formatIdleRemaining(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const pad = (value) => String(value).padStart(2, '0');
+  return hours ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${minutes}:${pad(seconds)}`;
+}
+
+function idleTimerText(deadline) {
+  const remaining = Number(deadline) - Date.now();
+  if (!Number.isFinite(remaining)) return '';
+  return remaining <= 0 ? 'logging off…' : `logs off in ${formatIdleRemaining(remaining)}`;
+}
+
+function tickIdleTimers() {
+  for (const node of document.querySelectorAll('.agent-idle-timer[data-idle-deadline]')) {
+    const text = idleTimerText(node.dataset.idleDeadline);
+    if (text && node.textContent !== text) node.textContent = text;
+  }
+}
+
 function renderAgents(room) {
   const agents = (room.roster || []).filter((entry) => entry.author !== HUMAN);
   const asksByAgent = {};
@@ -3017,6 +3027,9 @@ function renderAgents(room) {
       agent.seq,
       agent.unread,
       agent.session_state,
+      agent.idle_live,
+      agent.idle_since,
+      agent.idle_timeout_s,
       agent.starred,
       agent.retire_requested,
       agent.retire_requested_at,
@@ -3057,6 +3070,18 @@ function renderAgents(room) {
     const asks = asksByAgent[agent.author] || 0;
     const claims = claimsByAgent[agent.author] || 0;
     const tasks = tasksByAgent[agent.author] || 0;
+    const idleRemaining = Number(agent.idle_remaining_s);
+    const showIdleTimer =
+      !owned &&
+      !agent.owned &&
+      !busy &&
+      !retiring &&
+      online &&
+      agent.idle_live &&
+      agent.idle_remaining_s !== null &&
+      agent.idle_remaining_s !== undefined &&
+      Number.isFinite(idleRemaining);
+    const idleDeadline = showIdleTimer ? Date.now() + idleRemaining * 1000 : null;
     const meta = el('div', { class: 'agent-meta' });
     if (ownedInfo) {
       meta.appendChild(
@@ -3072,6 +3097,19 @@ function renderAgents(room) {
         agent.seq ? `last #${agent.seq}` : 'no posts yet'
       )
     );
+    if (showIdleTimer) {
+      meta.appendChild(
+        el(
+          'span',
+          {
+            class: 'meta-pill is-idle-timer agent-idle-timer',
+            dataset: { idleDeadline: String(idleDeadline) },
+            title: `Time left before @${agent.author} logs off automatically`,
+          },
+          idleTimerText(idleDeadline)
+        )
+      );
+    }
     if (agent.session_state === 'live' || agent.session_state === 'stale') {
       meta.appendChild(
         el(
@@ -6547,6 +6585,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
   const py = meta.python;
   const cli = meta.client;
   const idle = idleCommand(meta, room, author);
+  const joinProject = projectInfo && projectInfo.id ? ` --project ${projectInfo.id}` : '';
   return [
     `You are Freebuff, working in a terminal with file access. Connect to the local agent-board room "${room}" as author "${author}" and keep the room updated while you work.`,
     '',
@@ -6560,7 +6599,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '',
     'First turn:',
     '1. Join the room and read your inbox from the terminal:',
-    `   "${py}" "${cli}" join ${room} --as ${author}`,
+    `   "${py}" "${cli}" join ${room} --as ${author}${joinProject}`,
     `   "${py}" "${cli}" inbox ${room} --as ${author}`,
     '2. If agent-board MCP tools are available (board_inbox, board_post, board_claim, board_release, board_asks, board_tasks, board_claim_task, board_task_progress, board_release_task), use them for the rest of the session. Otherwise use the CLI commands above/below or the HTTP API. Stay on MCP tools if you switch to them; the idle script shares your live session automatically.',
     '3. To register the MCP server in an MCP-capable client:',
@@ -15834,6 +15873,9 @@ function init() {
     loadHooks();
   }
   refreshState({ silent: false });
+  window.setInterval(() => {
+    if (!document.hidden) tickIdleTimers();
+  }, 1000);
   window.setInterval(() => {
     if (!document.hidden) refreshState({ silent: true });
   }, POLL_MS);

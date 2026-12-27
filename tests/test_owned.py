@@ -548,6 +548,53 @@ class PresenceTest(MasterServiceTestCase):
         want = "online" if want_online else "offline"
         self.fail(f"{author} did not become {want}: {entry!r}")
 
+    def test_roster_reports_time_left_before_an_idle_agent_logs_off(self):
+        board.board_join({"room": "room1", "author": "worker-3"})
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = 120 WHERE id = 'room1'"
+            )
+        )
+        token = f"idle-{os.getpid()}-timer"
+        board.board_idle_presence({"room": "room1", "author": "worker-3", "token": token})
+        entry = self.roster_entry("worker-3")
+        self.assertTrue(entry["online"], entry)
+        self.assertTrue(entry["idle_live"], entry)
+        self.assertEqual(entry["idle_timeout_s"], 120)
+        self.assertIsNotNone(entry["idle_since"])
+        self.assertTrue(
+            100 <= entry["idle_remaining_s"] <= 120, entry["idle_remaining_s"]
+        )
+        # A heartbeat from the same listener keeps the original idle start.
+        board._write(
+            lambda con: con.execute(
+                "UPDATE members SET idle_since = ? "
+                "WHERE room = 'room1' AND author = 'worker-3'",
+                (board._now_iso(-30),),
+            )
+        )
+        board.board_idle_presence({"room": "room1", "author": "worker-3", "token": token})
+        entry = self.roster_entry("worker-3")
+        self.assertTrue(
+            85 <= entry["idle_remaining_s"] <= 92, entry["idle_remaining_s"]
+        )
+        # Releasing the listener clears the timer.
+        board.board_idle_release({"room": "room1", "author": "worker-3", "token": token})
+        entry = self.roster_entry("worker-3")
+        self.assertIsNone(entry["idle_remaining_s"])
+        self.assertIsNone(entry["idle_since"])
+        # An idle timeout of 0 means never log off: no timer.
+        board._write(
+            lambda con: con.execute(
+                "UPDATE rooms SET idle_timeout_s = 0 WHERE id = 'room1'"
+            )
+        )
+        board.board_join({"room": "room1", "author": "worker-4"})
+        board.board_idle_presence({"room": "room1", "author": "worker-4", "token": "idle-never"})
+        entry = self.roster_entry("worker-4")
+        self.assertTrue(entry["online"], entry)
+        self.assertIsNone(entry["idle_remaining_s"])
+
     def test_idle_script_registers_heartbeats_and_releases_listener(self):
         proc = self._start_idle("idler-1", 2)
         entry = self._wait_for_online("idler-1", True)

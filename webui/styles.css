@@ -739,22 +739,6 @@ a {
   background: var(--rose-soft);
 }
 
-.project-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px;
-  padding: 0 8px 4px 25px;
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-
-.project-meta[hidden] {
-  display: none;
-}
-
 .project-group .room-list {
   margin-left: 5px;
   padding-left: 8px;
@@ -4090,6 +4074,12 @@ html[data-blur="off"] .image-focus-tool {
 .meta-pill.is-retiring {
   color: var(--rose);
   background: var(--rose-soft);
+}
+
+.meta-pill.is-idle-timer {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-text);
+  background: var(--accent-soft);
 }
 
 .agent-retire-btn,
