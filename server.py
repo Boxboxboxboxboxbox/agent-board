@@ -341,6 +341,7 @@ HOOK_FEATURE_DEFAULTS = {
     "freebuff_guard": True,
     "freebuff_mail_alert": False,
     "freebuff_touch": True,
+    "freebuff_todos": True,
 }
 
 

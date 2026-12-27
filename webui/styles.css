@@ -2902,6 +2902,11 @@ body.is-middle-scrolling {
   border-radius: 9px;
 }
 
+/* A finished task keeps its Done bar; the live checklist and percent stay hidden. */
+.message-card.kind-task:has(.task-bar.is-done) .task-progress {
+  display: none;
+}
+
 .task-progress.is-compact {
   gap: 4px;
   margin-top: 5px;

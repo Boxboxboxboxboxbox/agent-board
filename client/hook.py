@@ -23,7 +23,7 @@ Freebuff hooks run only PreToolUse and PostToolUse, receive JSON on stdin
                                             # agent's claimed file, optionally
                                             # alert once when @mentioned or addressed
                                             # directly (alert_mail)
-    hook.py tool --client freebuff --touch   # PostToolUse: refresh lease/edit claims
+    hook.py tool --client freebuff --touch   # PostToolUse: refresh lease/edit claims, sync built-in todos
 Freebuff passes no session id and strips custom env, so its author comes from
 --author, then "author" in .agent-board.json, then "freebuff".
 
@@ -649,21 +649,103 @@ def freebuff_auto_claim(project: str, author: str, candidates: list[tuple[str, s
     return server._write(work) or []
 
 
+def freebuff_todo_items(tool_input) -> list[dict] | None:
+    """Read Freebuff's built-in write_todos input as agent-board todo items."""
+    data = tool_input
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(data, dict) or "todos" not in data:
+        return None
+    raw = data.get("todos")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, list):
+        return None
+    items: list[dict] = []
+    for item in raw:
+        if len(items) >= server.TODO_MAX_ITEMS:
+            break
+        done = False
+        if isinstance(item, dict):
+            text = item.get("task")
+            if not isinstance(text, str):
+                text = item.get("text") or item.get("content") or ""
+            if not isinstance(text, str):
+                continue
+            if "completed" in item:
+                done = bool(item.get("completed"))
+            elif "done" in item:
+                done = bool(item.get("done"))
+            elif "status" in item:
+                done = str(item.get("status") or "").strip().lower() in (
+                    "completed",
+                    "complete",
+                    "done",
+                )
+            elif isinstance(item.get("checked"), bool):
+                done = item["checked"]
+        elif isinstance(item, str):
+            text = item
+        else:
+            continue
+        text = " ".join(text.split())[: server.TODO_TEXT_MAX]
+        if text:
+            items.append({"text": text, "done": done})
+    return items
+
+
+def freebuff_claimed_task(
+    con, room: str | None, project: str | None, author: str
+) -> dict | None:
+    """The author's open claimed task (latest claimed) in the room or project."""
+    if room:
+        rows = server._open_tasks(con, room)
+    elif project:
+        rows = server._open_tasks_for_project(con, project)
+    else:
+        return None
+    mine = [row for row in rows if row.get("claimed_by") == author]
+    if not mine:
+        return None
+    mine.sort(
+        key=lambda row: (str(row.get("claimed_at") or ""), int(row.get("seq") or 0)),
+        reverse=True,
+    )
+    return mine[0]
+
+
 def freebuff_touch(
-    room: str | None, project: str | None, author: str, event: dict | None = None
+    room: str | None,
+    project: str | None,
+    author: str,
+    event: dict | None = None,
+    touch: bool = True,
+    sync_todos: bool = True,
 ) -> int:
-    """Refresh seen_at for an existing member and renew auto-claims for edited paths."""
+    """Refresh seen_at/claims for edited paths and mirror Freebuff write_todos to the claimed task."""
     try:
         server.init_db()
         cwd = event_cwd(event or {})
         root = find_config_root(cwd) or cwd
         event_data = event or {}
         tool = str(event_data.get("tool_name") or "")
+        tool_key = tool.strip().lower().replace("_", "").replace("-", "")
         tool_input = event_data.get("tool_input")
         candidates = (
             freebuff_path_candidates(tool_input, cwd, root)
-            if isinstance(tool_input, dict) and tool.lower() in FREEBUFF_WRITE_TOOLS
+            if touch and isinstance(tool_input, dict) and tool.lower() in FREEBUFF_WRITE_TOOLS
             else []
+        )
+        todo_items = (
+            freebuff_todo_items(tool_input)
+            if sync_todos and tool_key in ("writetodos", "todowrite")
+            else None
         )
 
         def work(con):
@@ -673,42 +755,59 @@ def freebuff_touch(
                 claim_project = row["project"] if row else None
             else:
                 claim_project = project
-            if room:
-                rooms = [room]
-            elif project:
-                rooms = [
-                    row["id"]
-                    for row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
-                ]
-            else:
-                rooms = []
             touched = 0
-            for name in rooms:
-                cur = con.execute(
-                    "UPDATE members SET seen_at = ? WHERE room = ? AND author = ?",
-                    (now, name, author),
-                )
-                touched += cur.rowcount
-            if claim_project and candidates:
-                expires = server._now_iso(FREEBUFF_CLAIM_TTL_S)
-                rows = [
-                    dict(row)
-                    for row in con.execute(
-                        "SELECT * FROM claims WHERE project = ? AND author = ?",
-                        (claim_project, author),
+            if touch:
+                if room:
+                    rooms = [room]
+                elif project:
+                    rooms = [
+                        row["id"]
+                        for row in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
+                    ]
+                else:
+                    rooms = []
+                for name in rooms:
+                    cur = con.execute(
+                        "UPDATE members SET seen_at = ? WHERE room = ? AND author = ?",
+                        (now, name, author),
                     )
-                ]
-                for row in rows:
-                    if any(
-                        server._paths_overlap(variant, row["path"])
-                        for raw, variants in candidates
-                        for variant in variants
-                    ):
-                        con.execute(
-                            "UPDATE claims SET expires_at = ? "
-                            "WHERE project = ? AND path = ? AND author = ?",
-                            (expires, claim_project, row["path"], author),
+                    touched += cur.rowcount
+                if claim_project and candidates:
+                    expires = server._now_iso(FREEBUFF_CLAIM_TTL_S)
+                    rows = [
+                        dict(row)
+                        for row in con.execute(
+                            "SELECT * FROM claims WHERE project = ? AND author = ?",
+                            (claim_project, author),
                         )
+                    ]
+                    for row in rows:
+                        if any(
+                            server._paths_overlap(variant, row["path"])
+                            for raw, variants in candidates
+                            for variant in variants
+                        ):
+                            con.execute(
+                                "UPDATE claims SET expires_at = ? "
+                                "WHERE project = ? AND path = ? AND author = ?",
+                                (expires, claim_project, row["path"], author),
+                            )
+            if todo_items is not None:
+                target = freebuff_claimed_task(con, room, claim_project, author)
+                if target is not None:
+                    percent = server._percent_from_todos(todo_items)
+                    con.execute(
+                        "UPDATE messages SET task_todos = ?, task_percent = ?, "
+                        "task_progress_at = ? WHERE room = ? AND seq = ? AND claimed_by = ?",
+                        (
+                            server._todos_json(todo_items),
+                            percent,
+                            now if todo_items or percent is not None else None,
+                            target["room"],
+                            target["seq"],
+                            author,
+                        ),
+                    )
             return touched
 
         server._write(work)
@@ -832,9 +931,13 @@ def main(argv=None) -> int:
 
     if args.client == "freebuff" and args.event == "tool":
         if args.touch:
-            if not features.get("freebuff_touch", True):
+            touch = bool(features.get("freebuff_touch", True))
+            sync_todos = bool(features.get("freebuff_todos", True))
+            if not touch and not sync_todos:
                 return 0
-            return freebuff_touch(room, project, author, event)
+            return freebuff_touch(
+                room, project, author, event, touch=touch, sync_todos=sync_todos
+            )
         if args.guard:
             guard = bool(features.get("freebuff_guard", True))
             alert = (

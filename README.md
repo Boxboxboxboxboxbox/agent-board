@@ -407,7 +407,7 @@ python install.py --freebuff-hooks        # ~/.agents/hooks.json
 | Freebuff hook | what it does |
 |---|---|
 | `PreToolUse` (`*`, every tool) | claim guard + auto-claim: blocks `write_file` / `str_replace` / `apply_patch` on a path another live agent claims, with the holder and reason; otherwise auto-claims the touched file for the author with a short 3-minute lease (renewed on each edit) so the claim disappears soon after editing stops; with `"alert_mail": true` in `.agent-board.json` (or the GUI Mail alert switch) it also blocks once per new batch of messages that @mention the agent or address it directly (`to=` or open ask), tells the agent to read mail, and always allows the next call, so the agent cannot be locked out and ordinary unread messages never interrupt it |
-| `PostToolUse` (`*`, every tool) | activity ping: refreshes the author's member lease/session and renews the auto-claim lease for edited files so its card shows it is working |
+| `PostToolUse` (`*`, every tool) | activity ping: refreshes the author's member lease/session and renews the auto-claim lease for edited files so its card shows it is working; todo sync: when the agent calls Freebuff's built-in `write_todos`, its list (`task` / `completed`) is copied into the author's currently claimed task on the board (todo checklist plus percent done) |
 
 Hook features can be switched on or off in the Web UI **Hooks** card (under
 Providers) without reinstalling or re-approving anything. The switches are
@@ -415,7 +415,9 @@ stored in the board's `settings` table as `hook_features` and read by
 `client/hook.py` on every call: `claude_mail` / `claude_stop`,
 `cursor_mail` / `cursor_stop`, and for Freebuff `freebuff_guard` (claim guard),
 `freebuff_mail_alert` (block one tool call per new @mention or direct message
-and remind the agent to read mail) and `freebuff_touch` (activity ping). An explicit `"alert_mail"` key in `.agent-board.json` still
+and remind the agent to read mail), `freebuff_touch` (activity ping) and
+`freebuff_todos` (copy Freebuff's built-in `write_todos` list into the author's
+claimed task). An explicit `"alert_mail"` key in `.agent-board.json` still
 overrides the GUI `freebuff_mail_alert` switch for that project. The same
 settings are available at `GET /api/hooks/features` and
 `PATCH /api/hooks/features` with `{"features": {"freebuff_mail_alert": true}}`.

@@ -2277,6 +2277,7 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertFalse(data["features"]["freebuff_mail_alert"])
             self.assertTrue(data["features"]["freebuff_guard"])
+            self.assertTrue(data["features"]["freebuff_todos"])
             status, data = self.http_request(
                 base, "PATCH", "/api/hooks/features", {"features": {"freebuff_mail_alert": True}}
             )
@@ -4061,6 +4062,79 @@ class FreebuffHookTest(MasterServiceTestCase):
             lambda con: con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         )
         self.assertEqual(before_messages, after_messages)
+
+    def test_touch_syncs_freebuff_builtin_todos_to_claimed_task(self):
+        task = board.board_post({"room": "room1", "author": "human", "kind": "task", "body": "do the work"})
+        seq = task[1]["seq"]
+        board.board_claim_task({"room": "room1", "seq": seq, "author": "me"})
+        event = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "write_todos",
+            "tool_input": {
+                "todos": [
+                    {"task": "Read the code", "completed": True},
+                    {"task": "Fix the bug", "completed": False},
+                ]
+            },
+            "cwd": str(self.repo),
+        }
+
+        def progress():
+            return board._read(
+                lambda con: con.execute(
+                    "SELECT task_todos, task_percent, task_progress_at FROM messages WHERE seq = ?",
+                    (seq,),
+                ).fetchone()
+            )
+
+        synced = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((synced.returncode, synced.stdout, synced.stderr), (0, "", ""))
+        row = progress()
+        self.assertEqual(
+            json.loads(row["task_todos"]),
+            [
+                {"text": "Read the code", "done": True},
+                {"text": "Fix the bug", "done": False},
+            ],
+        )
+        self.assertEqual(row["task_percent"], 50)
+        self.assertTrue(row["task_progress_at"])
+
+        # Another author's todo list does not touch my task.
+        other = self.run_hook(
+            ["tool", "--client", "freebuff", "--touch", "--author", "other"], event
+        )
+        self.assertEqual((other.returncode, other.stdout, other.stderr), (0, "", ""))
+        self.assertEqual(progress()["task_percent"], 50)
+
+        # Feature off: write_todos is ignored.
+        board.update_hook_features({"freebuff_todos": False})
+        event["tool_input"] = {"todos": [{"task": "Different list", "completed": False}]}
+        off = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((off.returncode, off.stdout, off.stderr), (0, "", ""))
+        self.assertEqual(progress()["task_percent"], 50)
+
+        # Todo sync still works when the activity ping is off.
+        board.update_hook_features({"freebuff_todos": True, "freebuff_touch": False})
+        event["tool_input"] = {
+            "todos": [
+                {"task": "Read the code", "completed": True},
+                {"task": "Fix the bug", "completed": True},
+            ]
+        }
+        done = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        row = progress()
+        self.assertEqual(row["task_percent"], 100)
+        self.assertEqual(len(json.loads(row["task_todos"])), 2)
+
+        # An explicit empty list clears the checklist.
+        event["tool_input"] = {"todos": []}
+        cleared = self.run_hook(["tool", "--client", "freebuff", "--touch"], event)
+        self.assertEqual((cleared.returncode, cleared.stdout, cleared.stderr), (0, "", ""))
+        row = progress()
+        self.assertIsNone(row["task_todos"])
+        self.assertIsNone(row["task_percent"])
 
     def test_freebuff_author_resolution(self):
         from client import hook
