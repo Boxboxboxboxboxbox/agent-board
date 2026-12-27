@@ -6,6 +6,14 @@ A thin Electron shell around the existing web UI. The backend stays Python:
 
 ## Run
 
+From the repo root:
+
+```sh
+./build-electron.sh
+```
+
+It runs `npm install` in `electron/` and opens the app. Or run the steps by hand:
+
 ```sh
 cd electron
 npm install

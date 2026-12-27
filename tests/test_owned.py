@@ -4205,6 +4205,69 @@ class HooksHttpTest(MasterServiceTestCase):
                 status, data = self.http_request(base, "POST", "/api/hooks/nope/install", {})
                 self.assertEqual(status, 404, data)
 
+    def test_hooks_uninstall_endpoint_removes_only_agent_board_entries(self):
+        userhome = self.home / "userhome"
+        (userhome / ".claude").mkdir(parents=True)
+        (userhome / ".claude" / "settings.json").write_text(
+            json.dumps({
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo keep"}]}]}
+            }),
+            encoding="utf-8",
+        )
+        (userhome / ".agents").mkdir(parents=True)
+        (userhome / ".agents" / "hooks.json").write_text(
+            json.dumps({
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "*", "hooks": [{"type": "command", "command": "echo other"}]}
+                    ]
+                }
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"HOME": str(userhome)}):
+            with self.running_server(with_master=True) as (base, httpd):
+                for client in ("claude", "cursor", "freebuff"):
+                    status, data = self.http_request(
+                        base, "POST", f"/api/hooks/{client}/install", {}
+                    )
+                    self.assertEqual(status, 200, data)
+
+                status, data = self.http_request(base, "POST", "/api/hooks/freebuff/uninstall", {})
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["ok"], data)
+                self.assertFalse(data["hook"]["installed"], data)
+                self.assertEqual(data["hook"]["events"], [])
+                freebuff_text = (userhome / ".agents" / "hooks.json").read_text(encoding="utf-8")
+                self.assertIn("echo other", freebuff_text)
+                self.assertNotIn("hook.py", freebuff_text)
+
+                status, data = self.http_request(base, "POST", "/api/hooks/claude/uninstall", {})
+                self.assertEqual(status, 200, data)
+                self.assertFalse(data["hook"]["installed"], data)
+                claude_text = (userhome / ".claude" / "settings.json").read_text(encoding="utf-8")
+                self.assertIn("echo keep", claude_text)
+                self.assertNotIn("hook.py", claude_text)
+
+                status, data = self.http_request(base, "POST", "/api/hooks/cursor/uninstall", {})
+                self.assertEqual(status, 200, data)
+                self.assertFalse(data["hook"]["installed"], data)
+                cursor_text = (userhome / ".cursor" / "hooks.json").read_text(encoding="utf-8")
+                self.assertNotIn("hook.py", cursor_text)
+
+                # Uninstall again is a harmless no-op; unknown clients are 404.
+                status, data = self.http_request(base, "POST", "/api/hooks/cursor/uninstall", {})
+                self.assertEqual(status, 200, data)
+                self.assertFalse(data["hook"]["installed"], data)
+                status, data = self.http_request(base, "POST", "/api/hooks/nope/uninstall", {})
+                self.assertEqual(status, 404, data)
+
+                # Invalid JSON refuses the uninstall instead of rewriting the file.
+                (userhome / ".claude" / "settings.json").write_text("{bad", encoding="utf-8")
+                status, data = self.http_request(base, "POST", "/api/hooks/claude/uninstall", {})
+                self.assertEqual(status, 400, data)
+                self.assertIn("not valid JSON", data["error"])
+
 
 class AgentStarTest(MasterServiceTestCase):
     """Star/unstar an agent from its card in the Connected agents rail."""

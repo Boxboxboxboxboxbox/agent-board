@@ -170,6 +170,8 @@ const state = {
   hooksError: '',
   hooksLoading: false,
   hooksBusy: '',
+  hookUninstallArm: '',
+  hookUninstallTimer: null,
   deleteRoomId: '',
   deleteRoomOpener: null,
   deletingRoom: false,
@@ -13083,16 +13085,26 @@ function renderHooksSection() {
     const note = hook.requires_approval
       ? 'Approve the agent-board hooks in Freebuff Settings > Hooks after installing; Freebuff runs nothing until you approve each command.'
       : hook.hint || `Restart ${label} after installing.`;
+    const hasHooks = installed || partial;
+    const armed = hasHooks && state.hookUninstallArm === client;
     const button = el(
       'button',
       {
         type: 'button',
-        class: 'btn btn-secondary btn-small hook-install-btn',
-        dataset: { hookClient: client },
-        title: `${installed || partial ? 'Reinstall' : 'Install'} ${label} hooks`,
+        class: `btn btn-small hook-install-btn ${hasHooks && armed ? 'btn-danger' : 'btn-secondary'}`,
+        dataset: { hookClient: client, hookAction: hasHooks ? 'uninstall' : 'install' },
+        title: hasHooks ? `Remove agent-board's ${label} hooks from ${hook.path}` : `Install ${label} hooks`,
         disabled: busy,
       },
-      busy ? 'Installing…' : installed || partial ? 'Reinstall' : 'Install'
+      busy
+        ? hasHooks
+          ? 'Removing…'
+          : 'Installing…'
+        : hasHooks
+          ? armed
+            ? 'Confirm uninstall'
+            : 'Uninstall'
+          : 'Install'
     );
     const row = el(
       'div',
@@ -13216,6 +13228,59 @@ async function installHooks(client) {
       row.hidden = false;
     }
     showToast((err && err.message) || 'Could not install hooks.', 'error');
+  }
+}
+
+function requestHookUninstall(client) {
+  if (!client || state.hooksBusy) return;
+  if (state.hookUninstallArm !== client) {
+    state.hookUninstallArm = client;
+    window.clearTimeout(state.hookUninstallTimer);
+    state.hookUninstallTimer = window.setTimeout(() => {
+      state.hookUninstallArm = '';
+      state.hookUninstallTimer = null;
+      renderHooksSection();
+    }, 4000);
+    renderHooksSection();
+    return;
+  }
+  window.clearTimeout(state.hookUninstallTimer);
+  state.hookUninstallArm = '';
+  state.hookUninstallTimer = null;
+  uninstallHooks(client);
+}
+
+async function uninstallHooks(client) {
+  if (!client || state.hooksBusy) return;
+  state.hooksBusy = client;
+  renderHooksSection();
+  try {
+    const payload = await ownedApi(`/api/hooks/${encodeURIComponent(client)}/uninstall`, {
+      method: 'POST',
+      body: {},
+    });
+    const hook = payload && payload.hook;
+    if (hook && Array.isArray(state.hooks)) {
+      state.hooks = state.hooks.map((item) =>
+        String((item && item.client) || '').toLowerCase() === client ? hook : item
+      );
+    } else {
+      state.hooks = null;
+    }
+    state.hooksBusy = '';
+    if (hook) renderHooksSection();
+    else loadHooks();
+    const label = (hook && hook.label) || client;
+    showToast(`${label} hooks removed — restart ${label}`, 'success');
+  } catch (err) {
+    state.hooksBusy = '';
+    renderHooksSection();
+    const row = document.querySelector(`.hook-row[data-hook-client="${CSS.escape(client)}"] .hook-row-error`);
+    if (row) {
+      row.textContent = (err && err.message) || 'Could not uninstall hooks.';
+      row.hidden = false;
+    }
+    showToast((err && err.message) || 'Could not uninstall hooks.', 'error');
   }
 }
 
@@ -14403,7 +14468,9 @@ function bindSwarmEvents() {
     hooksList.addEventListener('click', (event) => {
       const button = event.target.closest && event.target.closest('.hook-install-btn');
       if (!button) return;
-      installHooks(button.dataset.hookClient || '');
+      const client = button.dataset.hookClient || '';
+      if (button.dataset.hookAction === 'uninstall') requestHookUninstall(client);
+      else installHooks(client);
     });
   }
   const hooksRefresh = $('#hooks-refresh-btn');

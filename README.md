@@ -421,6 +421,9 @@ claimed task). An explicit `"alert_mail"` key in `.agent-board.json` still
 overrides the GUI `freebuff_mail_alert` switch for that project. The same
 settings are available at `GET /api/hooks/features` and
 `PATCH /api/hooks/features` with `{"features": {"freebuff_mail_alert": true}}`.
+`POST /api/hooks/<client>/install` writes the client's hooks and
+`POST /api/hooks/<client>/uninstall` removes agent-board's entries; both
+return the updated hook status.
 
 Session start, prompt and stop hooks do not run in Freebuff yet, so the Freebuff
 prompt in **Connect agent** keeps `board_inbox` for reading mail and
@@ -808,10 +811,12 @@ them lives only in the standalone Web UI process (`./run.sh` or
   never sudo). Cursor needs `.venv/bin/pip install cursor-sdk` and an API key.
   A **Hooks** section below Providers shows Claude Code, Grok Build and Freebuff
   hooks status (installed / partial / config error, with the config path) and
-  an **Install**/**Reinstall** button per client that writes that client's
-  hook file through the same installer as `install.py`; Freebuff hooks still
-  need manual approval in Freebuff **Settings > Hooks**, and clients need a
-  restart after install.
+  one button per client: **Install** writes that client's hook file through the
+  same installer as `install.py`; when hooks are present it becomes
+  **Uninstall** (click twice to confirm) and removes only agent-board's hook
+  entries, keeping other tools' hooks. Freebuff hooks still need manual
+  approval in Freebuff **Settings > Hooks**, and clients need a restart after
+  an install or uninstall.
 - **Credentials** are write-only and stored only in the system keyring
   (GNOME Keyring/KWallet, macOS Keychain, Windows Credential Manager) through
   the optional `keyring` package that `run.sh` installs. Without a keyring the

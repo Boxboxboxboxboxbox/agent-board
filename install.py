@@ -146,6 +146,85 @@ def install_hooks(client: str, path: Path | None = None, python: str | None = No
     }
 
 
+def uninstall_hooks(client: str, path: Path | None = None) -> dict:
+    """Remove agent-board's hook entries from a client's hook config (idempotent).
+
+    Only entries that call client/hook.py are removed; other tools' hooks and
+    other config keys stay. A timestamped backup is written before the file
+    changes.
+    """
+    name = normalise_hook_client(client)
+    target = Path(path).expanduser() if path else hooks_path_for(name)
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _uninstall_hooks_file(target)
+    output = (out.getvalue() + err.getvalue()).strip()
+    return {
+        "ok": code == 0,
+        "code": code,
+        "client": name,
+        "output": output,
+        "status": hook_status(name, target),
+    }
+
+
+def _uninstall_hooks_file(path: Path) -> int:
+    hook_py = str(HERE / "client" / "hook.py")
+    if not path.exists():
+        print(f"no hook config at {path}; nothing to remove")
+        return 0
+    config = load_json(path)
+    if config is None:
+        return 2
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        print(f"no agent-board hooks in {path}; nothing to remove")
+        return 0
+    removed = 0
+    for event in list(hooks.keys()):
+        groups = hooks[event]
+        if not isinstance(groups, list):
+            continue
+        kept = []
+        for group in groups:
+            if not isinstance(group, dict):
+                kept.append(group)
+                continue
+            inner = group.get("hooks")
+            if isinstance(inner, list):
+                rest = [
+                    hook
+                    for hook in inner
+                    if not (
+                        isinstance(hook, dict)
+                        and hook_py in str(hook.get("command", ""))
+                    )
+                ]
+                if len(rest) != len(inner):
+                    removed += len(inner) - len(rest)
+                    if rest:
+                        trimmed = dict(group)
+                        trimmed["hooks"] = rest
+                        kept.append(trimmed)
+                    continue
+                kept.append(group)
+            elif hook_py in str(group.get("command", "")):
+                removed += 1
+            else:
+                kept.append(group)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if not removed:
+        print(f"no agent-board hooks in {path}; nothing to remove")
+        return 0
+    save_json(path, config)
+    print(f"removed {removed} agent-board hook entr{'y' if removed == 1 else 'ies'} from {path}")
+    return 0
+
+
 def load_json(path: Path) -> dict | None:
     if not path.exists():
         return {}

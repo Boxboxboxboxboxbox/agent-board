@@ -27,6 +27,9 @@
   --cyan-soft: rgba(103, 232, 249, 0.11);
   --amber: #fcd34d;
   --amber-soft: rgba(252, 211, 77, 0.11);
+  /* Busy status stays amber even when the message highlight color overrides --amber. */
+  --busy-amber: #fcd34d;
+  --busy-amber-soft: rgba(252, 211, 77, 0.11);
   --rose: #fda4af;
   --rose-soft: rgba(251, 113, 133, 0.12);
   --red: #ff5c5c;
@@ -70,6 +73,8 @@
   --cyan-soft: rgba(14, 116, 144, 0.10);
   --amber: #92400e;
   --amber-soft: rgba(180, 83, 9, 0.10);
+  --busy-amber: #92400e;
+  --busy-amber-soft: rgba(180, 83, 9, 0.10);
   --rose: #9f1239;
   --rose-soft: rgba(190, 18, 60, 0.09);
   --red: #c81e1e;
@@ -2713,13 +2718,13 @@ body.is-middle-scrolling {
 }
 
 .status-event.is-busy .status-event-icon {
-  background: var(--amber-soft);
-  border-color: var(--amber-soft);
+  background: var(--busy-amber-soft);
+  border-color: var(--busy-amber-soft);
 }
 
 .status-event.is-busy .status-event-dot {
-  background: var(--amber);
-  box-shadow: 0 0 0 3px var(--amber-soft);
+  background: var(--busy-amber);
+  box-shadow: 0 0 0 3px var(--busy-amber-soft);
 }
 
 .status-event.is-offline .status-event-dot {
@@ -4052,14 +4057,14 @@ html[data-blur="off"] .image-focus-tool {
 .agent-star-btn:focus-visible {
   color: var(--amber);
   background: var(--amber-soft);
-  border-color: rgba(252, 211, 77, 0.36);
+  border-color: color-mix(in srgb, var(--amber) 36%, transparent);
   opacity: 1;
 }
 
 .agent-star-btn.is-starred {
   color: var(--amber);
   background: var(--amber-soft);
-  border-color: rgba(252, 211, 77, 0.36);
+  border-color: color-mix(in srgb, var(--amber) 36%, transparent);
   opacity: 1;
 }
 
@@ -4153,16 +4158,16 @@ html[data-blur="off"] .image-focus-tool {
 }
 
 .agent-card.is-busy .presence-dot {
-  background: var(--amber);
-  box-shadow: 0 0 0 3px var(--amber-soft);
+  background: var(--busy-amber);
+  box-shadow: 0 0 0 3px var(--busy-amber-soft);
 }
 
 .agent-card.is-busy .agent-presence {
-  color: var(--amber);
+  color: var(--busy-amber);
 }
 
 .agent-card.is-busy .agent-status {
-  color: var(--amber);
+  color: var(--busy-amber);
 }
 
 .agent-card.is-recent .presence-dot {
@@ -5714,7 +5719,7 @@ html[data-blur="off"] .image-focus-tool {
 
 .swarm-provider-chip.is-unconfigured {
   color: var(--amber);
-  border-color: rgba(252, 211, 77, 0.4);
+  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
 }
 
 .provider-dot {
@@ -5934,14 +5939,14 @@ html[data-blur="off"] .image-focus-tool {
 }
 
 .state-badge.is-busy {
-  color: var(--amber);
-  background: var(--amber-soft);
-  border-color: rgba(252, 211, 77, 0.36);
+  color: var(--busy-amber);
+  background: var(--busy-amber-soft);
+  border-color: color-mix(in srgb, var(--busy-amber) 36%, transparent);
 }
 
 .state-badge.is-busy .presence-dot {
-  background: var(--amber);
-  box-shadow: 0 0 0 3px var(--amber-soft);
+  background: var(--busy-amber);
+  box-shadow: 0 0 0 3px var(--busy-amber-soft);
 }
 
 .state-badge.is-offline .presence-dot {
@@ -6133,7 +6138,7 @@ html[data-blur="off"] .image-focus-tool {
 .hook-status.is-missing {
   color: var(--amber);
   background: var(--amber-soft);
-  border: 1px solid rgba(252, 211, 77, 0.36);
+  border: 1px solid color-mix(in srgb, var(--amber) 36%, transparent);
 }
 
 .hook-status.is-partial {
@@ -6286,7 +6291,7 @@ html[data-blur="off"] .image-focus-tool {
 .provider-config.is-off {
   color: var(--amber);
   background: var(--amber-soft);
-  border: 1px solid rgba(252, 211, 77, 0.36);
+  border: 1px solid color-mix(in srgb, var(--amber) 36%, transparent);
 }
 
 .provider-config.is-unknown {
@@ -9666,7 +9671,7 @@ html[data-blur="off"] .brand-badge {
   line-height: 1.5;
   color: var(--amber);
   background: var(--amber-soft);
-  border: 1px solid rgba(252, 211, 77, 0.36);
+  border: 1px solid color-mix(in srgb, var(--amber) 36%, transparent);
   border-radius: 9px;
 }
 

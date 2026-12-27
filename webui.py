@@ -2196,20 +2196,25 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 
-        if len(parts) == 4 and parts[:2] == ["api", "hooks"] and parts[3] == "install":
+        if len(parts) == 4 and parts[:2] == ["api", "hooks"] and parts[3] in ("install", "uninstall"):
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             installer = load_hook_installer()
             client = parts[2].strip().lower()
             if client not in installer.HOOK_CLIENTS:
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown hook client")
+            action = parts[3]
             try:
-                result = installer.install_hooks(client)
+                if action == "install":
+                    result = installer.install_hooks(client)
+                else:
+                    result = installer.uninstall_hooks(client)
             except ValueError as exc:
                 raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
             if not result.get("ok"):
                 status = HTTPStatus.BAD_REQUEST if result.get("code") == 2 else HTTPStatus.INTERNAL_SERVER_ERROR
-                raise ApiError(status, result.get("output") or f"Could not install {client} hooks")
+                fallback = f"Could not {action} {client} hooks"
+                raise ApiError(status, result.get("output") or fallback)
             self._send_json(
                 HTTPStatus.OK,
                 {
