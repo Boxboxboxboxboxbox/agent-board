@@ -223,9 +223,18 @@ function openExternal(url) {
 }
 
 function configureSession() {
+  const allowedPermission = (permission) =>
+    permission === 'media' || permission === 'clipboard-sanitized-write';
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin) => {
+      if (!allowedPermission(permission)) return false;
+      const origin = requestingOrigin || (webContents && webContents.getURL()) || '';
+      return origin.startsWith(BASE_URL);
+    }
+  );
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
     const origin = (details && details.requestingUrl) || webContents.getURL() || '';
-    callback(permission === 'media' && origin.startsWith(BASE_URL));
+    callback(allowedPermission(permission) && origin.startsWith(BASE_URL));
   });
 }
 

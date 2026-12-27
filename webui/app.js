@@ -1100,12 +1100,33 @@ async function copyText(text, successMessage) {
 }
 
 function fallbackCopy(text) {
-  const area = el('textarea', { class: 'sr-only', readonly: true });
+  // A modal <dialog> makes everything outside it inert, so mount the copy
+  // textarea inside the open dialog (when there is one) or selection fails.
+  const openDialogs = document.querySelectorAll('dialog[open]');
+  const host = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
+  const previous = document.activeElement;
+  const area = document.createElement('textarea');
   area.value = text;
-  document.body.appendChild(area);
+  area.setAttribute('readonly', '');
+  area.setAttribute('aria-hidden', 'true');
+  area.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;';
+  host.appendChild(area);
+  area.focus({ preventScroll: true });
   area.select();
-  const ok = document.execCommand('copy');
-  area.remove();
+  area.setSelectionRange(0, area.value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } finally {
+    area.remove();
+    if (previous && typeof previous.focus === 'function') {
+      try {
+        previous.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus restoration failures.
+      }
+    }
+  }
   if (!ok) throw new Error('copy command failed');
 }
 
