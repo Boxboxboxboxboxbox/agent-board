@@ -4355,6 +4355,29 @@ class VoiceEnginesTest(MasterServiceTestCase):
                 self.assertEqual(again["freed_bytes"], 0)
 
 
+class PortConfigTest(unittest.TestCase):
+    def test_default_port_is_8047_and_configurable(self):
+        self.assertEqual(webui.DEFAULT_PORT, 8047)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_BOARD_PORT", None)
+            self.assertEqual(webui.board_port(), 8047)
+            self.assertEqual(webui.board_url("0.0.0.0"), "http://127.0.0.1:8047")
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_PORT": "9012"}):
+            self.assertEqual(webui.board_port(), 9012)
+            self.assertEqual(webui.board_url("127.0.0.1"), "http://127.0.0.1:9012")
+        for bad in ("", "abc", "0", "70000", "-1"):
+            with mock.patch.dict(os.environ, {"AGENT_BOARD_PORT": bad}):
+                self.assertEqual(webui.board_port(), 8047)
+
+    def test_restart_script_defaults_to_8047(self):
+        script = (ROOT / "restart.sh").read_text(encoding="utf-8")
+        self.assertIn('PORT="${1:-${AGENT_BOARD_PORT:-8047}}"', script)
+
+    def test_electron_default_port_is_8047(self):
+        source = (ROOT / "electron" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("process.env.AGENT_BOARD_ELECTRON_PORT || process.env.AGENT_BOARD_PORT || 8047", source)
+
+
 class LanAccessTest(MasterServiceTestCase):
     def raw_request(self, base, method, path, headers=None, body=None):
         parsed = urlparse(base)
@@ -4405,8 +4428,8 @@ class LanAccessTest(MasterServiceTestCase):
         self.assertEqual(lan_access.read_config(board.HOME)["key"], rotated["key"])
         # Link format matches the X-Files style ?key= token.
         self.assertEqual(
-            lan_access.access_url("192.168.1.200", 8787, "abc_DEF-123"),
-            "http://192.168.1.200:8787/?key=abc_DEF-123",
+            lan_access.access_url("192.168.1.200", 8047, "abc_DEF-123"),
+            "http://192.168.1.200:8047/?key=abc_DEF-123",
         )
 
     def test_lan_routes_local_and_patch(self):
@@ -4527,16 +4550,16 @@ class LanAccessTest(MasterServiceTestCase):
                 lan_access, "local_ip_addresses", return_value={"192.168.1.200"}
             ):
                 status, headers, data = self.raw_request(
-                    base, "GET", f"/?key={key}", {"Host": "192.168.1.200:8787"}
+                    base, "GET", f"/?key={key}", {"Host": "192.168.1.200:8047"}
                 )
                 self.assertEqual(status, 200, data)
                 status, headers, data = self.raw_request(
-                    base, "GET", "/api/health", {"Host": "evil.example:8787"}
+                    base, "GET", "/api/health", {"Host": "evil.example:8047"}
                 )
                 self.assertEqual(status, 403, data)
                 self.assertIn("is not this board", data["error"])
                 status, headers, data = self.raw_request(
-                    base, "GET", "/api/health", {"Host": "10.0.0.9:8787"}
+                    base, "GET", "/api/health", {"Host": "10.0.0.9:8047"}
                 )
                 self.assertEqual(status, 403, data)
                 self.assertIn("is not this board", data["error"])

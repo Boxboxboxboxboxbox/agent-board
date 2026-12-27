@@ -4,13 +4,13 @@
 Serves a small single-page dashboard and a JSON API over the same SQLite
 board used by the MCP server and CLI. Standard library only.
 
-    python webui.py                 # foreground web server on 0.0.0.0:8787
+    python webui.py                 # foreground web server on 0.0.0.0:8047
     python webui.py --port 9000
     AGENT_BOARD_PORT=9000 python server.py    # MCP server + background web UI
 
 The UI is enabled by default when server.py runs. Set AGENT_BOARD_WEB=0 (or
 pass --no-web to server.py) to turn it off. Bind address and port come from
-AGENT_BOARD_HOST (default 0.0.0.0) and AGENT_BOARD_PORT (default 8787).
+AGENT_BOARD_HOST (default 0.0.0.0) and AGENT_BOARD_PORT (default 8047).
 
 Loopback clients (localhost) need no key. LAN clients must open the link from
 Settings > LAN access, which ends in ?key=...; the key is stored in
@@ -49,7 +49,7 @@ import voice_setup
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "webui"
 DEFAULT_HOST = "0.0.0.0"
-DEFAULT_PORT = 8787
+DEFAULT_PORT = 8047
 MAX_BODY = 64 * 1024
 MAX_UPLOAD = 8 * 1024 * 1024
 MAX_VOICE_BODY = 16 * 1024 * 1024

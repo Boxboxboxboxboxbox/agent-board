@@ -132,10 +132,10 @@ already answered form returns 409.
 Agents and scripts can use the same API:
 
     # inspect the pending form
-    curl -s http://127.0.0.1:8787/api/owned/master-agent/history   # live.pending_question
+    curl -s http://127.0.0.1:8047/api/owned/master-agent/history   # live.pending_question
 
     # answer it (multiselect answers are string arrays)
-    curl -s -X POST http://127.0.0.1:8787/api/owned/master-agent/question \
+    curl -s -X POST http://127.0.0.1:8047/api/owned/master-agent/question \
       -H "Content-Type: application/json" \
       -d '{"form_id":"frm_...","answers":{"q0":"Blue"}}'
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # agent-board launcher: creates .venv on first run, then starts the local web UI.
-#   ./run.sh              start the Web UI (http://127.0.0.1:8787)
+#   ./run.sh              start the Web UI (http://127.0.0.1:8047)
 #   ./run.sh --web        start the Web UI in the foreground without a terminal
 #   ./run.sh --serve      start the stdio MCP server (Web UI also starts in background)
 #   ./run.sh --self-test  show board status

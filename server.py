@@ -12,7 +12,7 @@ Storage: one SQLite file (WAL), no network, no accounts.
 
 Run as a stdio MCP server:   python server.py   (also starts the local web UI)
 Inspect it:                  python server.py --self-test
-Web UI only:                 python webui.py    (http://127.0.0.1:8787)
+Web UI only:                 python webui.py    (http://127.0.0.1:8047)
 
 Tools: board_join, board_projects, board_inbox, board_post, board_read,
 board_wait, board_asks, board_tasks, board_roster, board_search, board_claim,

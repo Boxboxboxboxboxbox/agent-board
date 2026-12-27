@@ -2,7 +2,7 @@
 
 A thin Electron shell around the existing web UI. The backend stays Python:
 `electron/main.js` starts `../webui.py` (or reuses one already running on
-`127.0.0.1:8787`) and opens the same pages in a desktop window.
+`127.0.0.1:8047`) and opens the same pages in a desktop window.
 
 ## Run
 
@@ -17,9 +17,9 @@ missing). No build step.
 
 ## What it does
 
-- Reuses a running board at `http://127.0.0.1:8787` when `/api/health` answers,
+- Reuses a running board at `http://127.0.0.1:8047` when `/api/health` answers,
   otherwise starts the backend with `../run.sh --web` (`../run.bat --web` on
-  Windows) on `127.0.0.1:8787`. The launchers build `.venv` on first run and
+  Windows) on `127.0.0.1:8047`. The launchers build `.venv` on first run and
   then run `webui.py` in the foreground.
 - Shows a loading screen like Ghostline's while the backend starts: dark card,
   agent-board logo, "Starting agent-board…", spinner and "Loading". The window
@@ -62,6 +62,6 @@ missing). No build step.
 
 | Env var | Default | Use |
 | --- | --- | --- |
-| `AGENT_BOARD_ELECTRON_PORT` | `AGENT_BOARD_PORT` or `8787` | Port to use |
+| `AGENT_BOARD_ELECTRON_PORT` | `AGENT_BOARD_PORT` or `8047` | Port to use |
 | `AGENT_BOARD_ELECTRON_HOST` | `127.0.0.1` | Host to use |
 | `AGENT_BOARD_HOME` | `~/.agent-board` | State folder and log location |

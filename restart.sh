@@ -4,7 +4,7 @@
 # server runs in its own session, detached from this shell, and the script
 # exits 0 only after /api/health answers.
 #
-#   ./restart.sh                 restart on the default port (8787)
+#   ./restart.sh                 restart on the default port (8047)
 #   ./restart.sh 9000            restart on another port
 #   ./restart.sh --status        show health and whether server.py/webui.py changed since start
 #   AGENT_BOARD_PORT=9000 ./restart.sh
@@ -25,7 +25,7 @@ if [ "${1:-}" = "--status" ]; then
     MODE="status"
     shift
 fi
-PORT="${1:-${AGENT_BOARD_PORT:-8787}}"
+PORT="${1:-${AGENT_BOARD_PORT:-8047}}"
 STATE_DIR="${AGENT_BOARD_HOME:-$HOME/.agent-board}"
 LOG="$STATE_DIR/webui.log"
 PIDFILE="$STATE_DIR/webui-$PORT.pid"

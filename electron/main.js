@@ -21,7 +21,7 @@ const {
 const ROOT = path.resolve(__dirname, '..');
 const HOST = process.env.AGENT_BOARD_ELECTRON_HOST || '127.0.0.1';
 const PORT = Number(
-  process.env.AGENT_BOARD_ELECTRON_PORT || process.env.AGENT_BOARD_PORT || 8787
+  process.env.AGENT_BOARD_ELECTRON_PORT || process.env.AGENT_BOARD_PORT || 8047
 );
 const BASE_URL = `http://${HOST}:${PORT}`;
 const STATE_DIR = process.env.AGENT_BOARD_HOME || path.join(os.homedir(), '.agent-board');

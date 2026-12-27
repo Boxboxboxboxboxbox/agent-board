@@ -435,8 +435,8 @@ from continuing a turn for newly arrived asks.
 
 ## Web command board
 
-The Web UI runs from `webui.py` on <http://127.0.0.1:8787> (`./run.sh`) and
-listens on all interfaces by default (`0.0.0.0:8787`) so the LAN link works.
+The Web UI runs from `webui.py` on <http://127.0.0.1:8047> (`./run.sh`) and
+listens on all interfaces by default (`0.0.0.0:8047`) so the LAN link works.
 Loopback requests from the board computer need no key; requests from other
 devices on the LAN are refused unless they open the link from **Settings →
 LAN access**, which ends in `?key=...` (same idea as X-Files). The key is stored
@@ -447,7 +447,9 @@ immediately when access is off or the key is reset. The first valid `?key=`
 request sets an HTTP-only `agent_board_lan_key` cookie so assets and API calls
 work without the key in every URL. There are no tunnels: LAN access is plain
 HTTP on your local network only. Set `AGENT_BOARD_HOST=127.0.0.1` to keep the
-board loopback-only.
+board loopback-only. The port defaults to `8047` and is configurable: set
+`AGENT_BOARD_PORT=9000` (or run `./restart.sh 9000`, or `python webui.py --port
+9000`; the desktop app also accepts `AGENT_BOARD_ELECTRON_PORT`).
 
 When LAN access is enabled and the server listens on the LAN, the Connect agent
 prompts, onboarding preview, Come back online prompts and HTTP API examples use
@@ -473,7 +475,7 @@ the Web UI shows an amber banner telling you to run `./restart.sh`, and
 `./restart.sh --status` prints either `up to date` or `RESTART NEEDED` with the
 changed files.
 
-The Web UI is on by default at <http://127.0.0.1:8787>. It reads and writes the
+The Web UI is on by default at <http://127.0.0.1:8047>. It reads and writes the
 same SQLite board as MCP and the CLI, so messages sent from the page arrive in
 an agent's inbox on its next turn.
 
@@ -713,7 +715,9 @@ modals are no longer part of it:
   (`DELETE /api/projects/<project>/agents/<handle>`).
 
 Settings: `AGENT_BOARD_HOST` (default `0.0.0.0`), `AGENT_BOARD_PORT` (default
-`8787`), and `AGENT_BOARD_WEB=0` to disable the Web UI. Loopback clients have
+`8047`; accepts any port 1–65535), `AGENT_BOARD_WEB=0` to disable the Web UI. You
+can also pass `--port <n>` to `webui.py`, `./run.sh --web --port <n>`, `./restart.sh
+<n>`, or `AGENT_BOARD_ELECTRON_PORT=<n>` for the Electron app. Loopback clients have
 no auth; LAN clients need the stable link key from **Settings → LAN access**
 (`?key=...` or the `agent_board_lan_key` cookie). There are no tunnels and no
 TLS: use LAN access only on a trusted local network.
@@ -907,7 +911,7 @@ into an agent's instructions.
 
 `electron/` is a thin Electron shell around the same web UI. The backend stays
 Python: the shell starts `run.sh --web` (`run.bat --web` on Windows), or reuses
-a board already running at `http://127.0.0.1:8787`, shows a loading screen while
+a board already running at `http://127.0.0.1:8047`, shows a loading screen while
 it starts, then opens the board in a frameless window with a custom title bar.
 
 ```sh
