@@ -14353,9 +14353,7 @@ function bindSwarmEvents() {
     $('#history-close').addEventListener('click', closeHistoryDialog);
     const historyStop = $('#history-stop');
     if (historyStop) historyStop.addEventListener('click', stopHistoryAgent);
-    historyDialog.addEventListener('click', (event) => {
-      if (event.target === historyDialog) closeHistoryDialog();
-    });
+    bindDialogBackdropClose(historyDialog, closeHistoryDialog);
     historyDialog.addEventListener('close', () => {
       if (state.historyTimer) window.clearInterval(state.historyTimer);
       state.historyTimer = null;
@@ -14399,8 +14397,8 @@ function bindSwarmEvents() {
     spawnDialog.addEventListener('cancel', (event) => {
       if (state.spawningOwned) event.preventDefault();
     });
-    spawnDialog.addEventListener('click', (event) => {
-      if (event.target === spawnDialog && !state.spawningOwned) closeSpawnDialog();
+    bindDialogBackdropClose(spawnDialog, () => {
+      if (!state.spawningOwned) closeSpawnDialog();
     });
     spawnDialog.addEventListener('close', () => {
       state.spawnProject = '';
@@ -14429,8 +14427,8 @@ function bindSwarmEvents() {
     promptDialog.addEventListener('cancel', (event) => {
       if (state.promptingOwned) event.preventDefault();
     });
-    promptDialog.addEventListener('click', (event) => {
-      if (event.target === promptDialog && !state.promptingOwned) closePromptDialog();
+    bindDialogBackdropClose(promptDialog, () => {
+      if (!state.promptingOwned) closePromptDialog();
     });
     state.promptExtras = createChatExtras({
       input: $('#prompt-text'),
@@ -14472,8 +14470,8 @@ function bindSwarmEvents() {
     retireDialog.addEventListener('cancel', (event) => {
       if (state.retiringOwned) event.preventDefault();
     });
-    retireDialog.addEventListener('click', (event) => {
-      if (event.target === retireDialog && !state.retiringOwned) closeRetireOwnedDialog();
+    bindDialogBackdropClose(retireDialog, () => {
+      if (!state.retiringOwned) closeRetireOwnedDialog();
     });
     retireDialog.addEventListener('close', () => {
       state.retireOwnedHandle = '';
@@ -14676,6 +14674,22 @@ function bindSwarmEvents() {
 
 // --------------------------------------------------------------------------- events
 
+function bindDialogBackdropClose(dialog, close) {
+  if (!dialog) return;
+  let pressedOnBackdrop = false;
+  dialog.addEventListener('pointerdown', (event) => {
+    pressedOnBackdrop = event.target === dialog;
+  });
+  dialog.addEventListener('click', (event) => {
+    const onBackdrop = pressedOnBackdrop && event.target === dialog;
+    pressedOnBackdrop = false;
+    if (onBackdrop) close();
+  });
+  dialog.addEventListener('close', () => {
+    pressedOnBackdrop = false;
+  });
+}
+
 function bindEvents() {
   // sidebar / mobile drawer
   $('#menu-btn').addEventListener('click', openSidebar);
@@ -14852,9 +14866,7 @@ function bindEvents() {
   if (lanLinkInput) {
     lanLinkInput.addEventListener('focus', () => lanLinkInput.select());
   }
-  settingsDialog.addEventListener('click', (event) => {
-    if (event.target === settingsDialog) closeSettingsDialog();
-  });
+  bindDialogBackdropClose(settingsDialog, closeSettingsDialog);
   settingsDialog.addEventListener('close', () => {
     stopVoiceStatusPolling();
     stopVoiceMonitor();
@@ -14905,8 +14917,8 @@ function bindEvents() {
   projectDialog.addEventListener('cancel', (event) => {
     if (state.creatingProject || state.editingProject) event.preventDefault();
   });
-  projectDialog.addEventListener('click', (event) => {
-    if (event.target === projectDialog && !state.creatingProject && !state.editingProject) closeProjectDialog();
+  bindDialogBackdropClose(projectDialog, () => {
+    if (!state.creatingProject && !state.editingProject) closeProjectDialog();
   });
   projectDialog.addEventListener('close', () => {
     const opener = state.projectOpener;
@@ -14944,9 +14956,7 @@ function bindEvents() {
   $('#room-close').addEventListener('click', closeRoomDialog);
   $('#room-cancel').addEventListener('click', closeRoomDialog);
   const roomDialog = $('#room-dialog');
-  roomDialog.addEventListener('click', (event) => {
-    if (event.target === roomDialog) roomDialog.close();
-  });
+  bindDialogBackdropClose(roomDialog, () => roomDialog.close());
   roomDialog.addEventListener('close', () => {
     const opener = state.roomOpener;
     state.roomOpener = null;
@@ -15061,8 +15071,8 @@ function bindEvents() {
   renameRoomDialog.addEventListener('cancel', (event) => {
     if (state.renamingRoom) event.preventDefault();
   });
-  renameRoomDialog.addEventListener('click', (event) => {
-    if (event.target === renameRoomDialog && !state.renamingRoom) closeRenameRoomDialog();
+  bindDialogBackdropClose(renameRoomDialog, () => {
+    if (!state.renamingRoom) closeRenameRoomDialog();
   });
   renameRoomDialog.addEventListener('close', () => {
     if (state.renameRoomOpener && document.contains(state.renameRoomOpener)) {
@@ -15078,8 +15088,8 @@ function bindEvents() {
   clearRoomDialog.addEventListener('cancel', (event) => {
     if (state.clearingRoom) event.preventDefault();
   });
-  clearRoomDialog.addEventListener('click', (event) => {
-    if (event.target === clearRoomDialog && !state.clearingRoom) closeClearRoomDialog();
+  bindDialogBackdropClose(clearRoomDialog, () => {
+    if (!state.clearingRoom) closeClearRoomDialog();
   });
   clearRoomDialog.addEventListener('close', () => {
     if (state.clearRoomOpener && document.contains(state.clearRoomOpener)) {
@@ -15101,8 +15111,8 @@ function bindEvents() {
   deleteRoomDialog.addEventListener('cancel', (event) => {
     if (state.deletingRoom) event.preventDefault();
   });
-  deleteRoomDialog.addEventListener('click', (event) => {
-    if (event.target === deleteRoomDialog && !state.deletingRoom) closeDeleteRoomDialog();
+  bindDialogBackdropClose(deleteRoomDialog, () => {
+    if (!state.deletingRoom) closeDeleteRoomDialog();
   });
   deleteRoomDialog.addEventListener('close', () => {
     if (state.deleteRoomOpener && document.contains(state.deleteRoomOpener)) {
@@ -15118,8 +15128,8 @@ function bindEvents() {
   deleteProjectDialog.addEventListener('cancel', (event) => {
     if (state.deletingProject) event.preventDefault();
   });
-  deleteProjectDialog.addEventListener('click', (event) => {
-    if (event.target === deleteProjectDialog && !state.deletingProject) closeDeleteProjectDialog();
+  bindDialogBackdropClose(deleteProjectDialog, () => {
+    if (!state.deletingProject) closeDeleteProjectDialog();
   });
   deleteProjectDialog.addEventListener('close', () => {
     if (state.deleteProjectOpener && document.contains(state.deleteProjectOpener)) {
@@ -15138,8 +15148,8 @@ function bindEvents() {
   directiveDialog.addEventListener('cancel', (event) => {
     if (state.savingDirective) event.preventDefault();
   });
-  directiveDialog.addEventListener('click', (event) => {
-    if (event.target === directiveDialog && !state.savingDirective) closeDirectiveDialog();
+  bindDialogBackdropClose(directiveDialog, () => {
+    if (!state.savingDirective) closeDirectiveDialog();
   });
   directiveDialog.addEventListener('close', () => {
     if (state.directiveOpener && document.contains(state.directiveOpener)) {
@@ -15155,8 +15165,8 @@ function bindEvents() {
   deleteMessageDialog.addEventListener('cancel', (event) => {
     if (state.deletingMessage) event.preventDefault();
   });
-  deleteMessageDialog.addEventListener('click', (event) => {
-    if (event.target === deleteMessageDialog && !state.deletingMessage) closeDeleteMessageDialog();
+  bindDialogBackdropClose(deleteMessageDialog, () => {
+    if (!state.deletingMessage) closeDeleteMessageDialog();
   });
   deleteMessageDialog.addEventListener('close', () => {
     if (state.deleteMessageOpener && document.contains(state.deleteMessageOpener)) {
@@ -15174,8 +15184,8 @@ function bindEvents() {
   removeAgentDialog.addEventListener('cancel', (event) => {
     if (state.removingAgent) event.preventDefault();
   });
-  removeAgentDialog.addEventListener('click', (event) => {
-    if (event.target === removeAgentDialog && !state.removingAgent) closeRemoveAgentDialog();
+  bindDialogBackdropClose(removeAgentDialog, () => {
+    if (!state.removingAgent) closeRemoveAgentDialog();
   });
   removeAgentDialog.addEventListener('close', () => {
     if (state.removeAgentOpener && document.contains(state.removeAgentOpener)) {
@@ -15195,9 +15205,7 @@ function bindEvents() {
   );
   $('#connect-close').addEventListener('click', closeConnectDialog);
   const connectDialog = $('#connect-dialog');
-  connectDialog.addEventListener('click', (event) => {
-    if (event.target === connectDialog) connectDialog.close();
-  });
+  bindDialogBackdropClose(connectDialog, () => connectDialog.close());
   connectDialog.addEventListener('close', () => {
     const opener = state.connectOpener;
     state.connectOpener = null;
@@ -15250,9 +15258,7 @@ function bindEvents() {
   const pinsDialog = $('#pins-dialog');
   $('#pins-open-btn').addEventListener('click', (event) => openPinsDialog(event.currentTarget));
   $('#pins-close').addEventListener('click', closePinsDialog);
-  pinsDialog.addEventListener('click', (event) => {
-    if (event.target === pinsDialog) closePinsDialog();
-  });
+  bindDialogBackdropClose(pinsDialog, closePinsDialog);
   pinsDialog.addEventListener('close', () => {
     if (state.pinsOpener && document.contains(state.pinsOpener)) state.pinsOpener.focus();
     state.pinsOpener = null;
@@ -15274,9 +15280,7 @@ function bindEvents() {
     setNoteStatus('Unsaved changes');
     queueNoteSave();
   });
-  notesDialog.addEventListener('click', (event) => {
-    if (event.target === notesDialog) closeNotesDialog();
-  });
+  bindDialogBackdropClose(notesDialog, closeNotesDialog);
   notesDialog.addEventListener('cancel', (event) => {
     event.preventDefault();
     closeNotesDialog();
