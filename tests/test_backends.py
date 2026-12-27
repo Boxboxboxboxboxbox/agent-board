@@ -263,11 +263,15 @@ class _StubOpenCode:
         require_auth: str | None = None,
         fail_mcp: bool = False,
         ask_question: bool = False,
+        mcp_delay_polls: int = 0,
     ):
         self.flavor = flavor
         self.require_auth = require_auth
         self.fail_mcp = fail_mcp
         self.ask_question = ask_question
+        self.mcp_delay_polls = mcp_delay_polls
+        self.mcp_servers: set[str] = set()
+        self.mcp_poll_count = 0
         self.requests: list[dict] = []
         self.prompt_seen = threading.Event()
         self.answer_seen = threading.Event()
@@ -334,6 +338,30 @@ class _StubOpenCode:
                         self._send_json(404, {"error": "not found"})
                     return
                 if stub.flavor == "desktop":
+                    if path == "/api/mcp":
+                        query = parse_qs(urlparse(self.path).query)
+                        with stub.lock:
+                            stub.mcp_poll_count += 1
+                            ready = stub.mcp_poll_count > stub.mcp_delay_polls
+                            names = sorted(stub.mcp_servers)
+                        self._send_json(
+                            200,
+                            {
+                                "location": {
+                                    "directory": query.get("location[directory]", [""])[0]
+                                },
+                                "data": [
+                                    {
+                                        "name": name,
+                                        "status": {
+                                            "status": "connected" if ready else "pending"
+                                        },
+                                    }
+                                    for name in names
+                                ],
+                            },
+                        )
+                        return
                     if path == "/api/model":
                         self._send_json(
                             200,
@@ -457,6 +485,9 @@ class _StubOpenCode:
                     if stub.fail_mcp:
                         self._send_json(500, {"error": "mcp failed"})
                         return
+                    name = path[len("/api/experimental/mcp/") :]
+                    with stub.lock:
+                        stub.mcp_servers.add(name)
                     self.send_response(204)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -638,6 +669,38 @@ class OpenCodeBackendTest(unittest.TestCase):
             self.assertEqual(req["headers"].get("authorization"), expected_auth, req["path"])
         prompt_req = next(req for req in stub.requests if req["path"] == "/api/session/sess-1/prompt")
         self.assertEqual(prompt_req["body"], {"text": "hello"})
+
+    def test_desktop_create_waits_for_mcp_connected(self):
+        stub = _StubOpenCode(flavor="desktop", mcp_delay_polls=2)
+        self.addCleanup(stub.close)
+        backend = create_backend(
+            "opencode",
+            {"base_url": stub.url, "auto_start": False, "model": "opencode/test-model"},
+        )
+        backend.connect(self.cwd)
+        servers = {"agent-board": {"command": "cmd", "args": ["srv.py"]}}
+        agent = backend.create(
+            self.cwd, model="opencode/test-model", mcp_servers=servers
+        )
+        self.assertEqual(agent.agent_id, "sess-1")
+        mcp_gets = [
+            req
+            for req in stub.requests
+            if req["method"] == "GET" and urlparse(req["path"]).path == "/api/mcp"
+        ]
+        self.assertGreaterEqual(len(mcp_gets), 3)
+        create_index = next(
+            i
+            for i, req in enumerate(stub.requests)
+            if req["method"] == "POST" and urlparse(req["path"]).path == "/api/session"
+        )
+        last_poll_index = max(
+            i
+            for i, req in enumerate(stub.requests)
+            if req["method"] == "GET" and urlparse(req["path"]).path == "/api/mcp"
+        )
+        self.assertLess(last_poll_index, create_index)
+        backend.close()
 
     def test_desktop_question_form_answer_round_trip(self):
         stub = _StubOpenCode(flavor="desktop", ask_question=True)

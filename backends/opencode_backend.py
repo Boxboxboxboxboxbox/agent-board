@@ -1683,6 +1683,64 @@ class OpenCodeBackend:
             raise RuntimeError("OpenCode backend not connected")
         return self._client
 
+    MCP_READY_TIMEOUT = 30.0
+
+    def _wait_for_mcp_servers(
+        self, client: "_HttpClient", cwd: str, names: list[str]
+    ) -> None:
+        """Wait for runtime MCP servers to finish connecting.
+
+        OpenCode's desktop MCP PUT returns while the stdio server is still
+        pending. A session created in that window gets a tool snapshot without
+        the MCP tools, so wait for every server to report connected first.
+        """
+        pending = set(names)
+        deadline = time.monotonic() + self.MCP_READY_TIMEOUT
+        last_error: str | None = None
+        while pending:
+            statuses: dict[str, dict[str, Any]] = {}
+            try:
+                payload = _unwrap(
+                    client.get(
+                        "/api/mcp",
+                        params={"location[directory]": cwd},
+                        timeout=10.0,
+                    )
+                )
+            except RuntimeError as exc:
+                last_error = str(exc)
+                if "HTTP 404" in last_error:
+                    return  # older desktop without the MCP status endpoint
+                payload = None
+            items = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("name")
+                    status = item.get("status")
+                    if isinstance(name, str) and isinstance(status, dict):
+                        statuses[name] = status
+            for name in list(pending):
+                state_info = statuses.get(name) or {}
+                state = str(state_info.get("status") or "")
+                if state == "connected":
+                    pending.discard(name)
+                elif state in {"failed", "needs_auth", "disabled"}:
+                    detail = state_info.get("error") or state
+                    raise RuntimeError(
+                        f"OpenCode MCP server {name!r} did not connect: {detail}"
+                    )
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                detail = f" ({last_error})" if last_error else ""
+                raise RuntimeError(
+                    "OpenCode MCP server(s) not ready after "
+                    f"{self.MCP_READY_TIMEOUT:g}s{detail}: {', '.join(sorted(pending))}"
+                )
+            time.sleep(0.1)
+
     def _apply_mcp_servers(
         self,
         cwd: str,
@@ -1713,6 +1771,8 @@ class OpenCodeBackend:
                     json_body={"name": name, "config": config},
                     timeout=30.0,
                 )
+        if self._flavor == "desktop":
+            self._wait_for_mcp_servers(client, cwd, [name for name, _ in prepared])
 
     def _resolve_model_ref(self, model: str | None) -> dict[str, str] | None:
         text = (model if model is not None else self._model) or ""
