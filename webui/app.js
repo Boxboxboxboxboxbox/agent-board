@@ -7539,6 +7539,7 @@ function openProjectDialog() {
   state.creatingProject = false;
   state.editingProject = false;
   state.editProjectId = '';
+  $('#new-project-name').dataset.autofilled = '';
   const eyebrow = $('#project-eyebrow');
   if (eyebrow) eyebrow.textContent = 'New project';
   const title = $('#new-project-title');
@@ -7564,6 +7565,7 @@ function openEditProjectDialog(projectId, opener) {
   state.creatingProject = false;
   state.editingProject = true;
   state.editProjectId = projectId;
+  $('#new-project-name').dataset.autofilled = '';
   $('#new-project-name').value = project.name || projectId;
   $('#new-project-purpose').value = project.purpose || '';
   $('#new-project-root').value = project.root_path || '';
@@ -7594,6 +7596,36 @@ function clearProjectFormError() {
     const node = $(id);
     if (node) node.classList.remove('is-invalid');
   }
+}
+
+function projectNameFromRootPath(rawPath) {
+  const raw = String(rawPath || '').trim();
+  if (!raw) return '';
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const parts = trimmed.split(/[\\/]+/);
+  const base = (parts[parts.length - 1] || '').trim();
+  if (!base || /^[A-Za-z]:$/.test(base) || base === '.' || base === '..') return '';
+  return base.slice(0, 120);
+}
+
+function autofillProjectNameFromRoot() {
+  const nameInput = $('#new-project-name');
+  const rootInput = $('#new-project-root');
+  if (!nameInput || !rootInput || state.editProjectId) return;
+  const auto = nameInput.dataset.autofilled === '1';
+  if (nameInput.value.trim() && !auto) return;
+  const suggested = projectNameFromRootPath(rootInput.value);
+  if (!suggested) {
+    if (auto) {
+      nameInput.value = '';
+      nameInput.dataset.autofilled = '';
+    }
+    return;
+  }
+  nameInput.value = suggested;
+  nameInput.dataset.autofilled = '1';
+  nameInput.classList.remove('is-invalid');
 }
 
 async function pickProjectRootFolder() {
@@ -14898,6 +14930,16 @@ function bindEvents() {
         error.textContent = '';
       });
     }
+  }
+  const projectRootInput = $('#new-project-root');
+  if (projectRootInput) {
+    projectRootInput.addEventListener('input', autofillProjectNameFromRoot);
+  }
+  const projectNameInput = $('#new-project-name');
+  if (projectNameInput) {
+    projectNameInput.addEventListener('input', () => {
+      projectNameInput.dataset.autofilled = '';
+    });
   }
   $('#room-close').addEventListener('click', closeRoomDialog);
   $('#room-cancel').addEventListener('click', closeRoomDialog);
