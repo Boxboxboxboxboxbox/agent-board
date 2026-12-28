@@ -4160,10 +4160,7 @@ async function handleComposerSubmit(event) {
   event.preventDefault();
   const voice = composerVoiceEngine();
   if (state.sending || voice.sendingAfterVoice()) return;
-  if (voice.active()) {
-    requestVoiceStopForSend();
-    return;
-  }
+  if (voice.active() && requestVoiceStopForSend()) return;
   const room = currentRoom();
   if (!room) return;
   const bodyEl = $('#composer-body');
@@ -4272,12 +4269,17 @@ function appendHighlightContent(overlay, text, tokens, tentativeStart) {
     const split = tentativeStart >= 0 && end > tentativeStart;
     const head = split ? Math.min(end, Math.max(start, tentativeStart)) : end;
     if (mark) {
-      const firstTentative = tentativeStart >= 0 && start >= tentativeStart;
-      if (head > start) {
-        overlay.appendChild(el('mark', { class: `mention-mark${firstTentative ? ' is-tentative' : ''}` }, text.slice(start, head)));
-      }
-      if (split && end > head) {
-        overlay.appendChild(el('mark', { class: 'mention-mark is-tentative' }, text.slice(head, end)));
+      if (split && head > start) {
+        overlay.appendChild(
+          el(
+            'mark',
+            { class: 'mention-mark' },
+            text.slice(start, head),
+            el('span', { class: 'mention-mark-tentative' }, text.slice(head, end))
+          )
+        );
+      } else {
+        overlay.appendChild(el('mark', { class: `mention-mark${split ? ' is-tentative' : ''}` }, text.slice(start, end)));
       }
       return;
     }
@@ -4311,19 +4313,84 @@ function renderComposerHighlight() {
     if (input.spellcheck !== true) input.spellcheck = true;
     if (typeof input.setAttribute === 'function') input.setAttribute('spellcheck', 'true');
   }
+  paintComposerHighlight(overlay, input, dots, text, tokens);
+}
+
+function paintComposerHighlight(overlay, input, dots, text, tokens) {
   clear(overlay);
   appendHighlightContent(overlay, text, tokens, tentativeStartForInput(input));
-  if (dots) overlay.appendChild(dots);
+  // A textarea keeps an empty last line after a trailing newline; a div does not.
+  if (text.endsWith('\n')) overlay.appendChild(document.createTextNode('\u200b'));
+  if (dots) {
+    let anchor = dots.parentElement;
+    if (!anchor || !anchor.classList.contains('voice-dots-anchor')) {
+      anchor = el('span', { class: 'voice-dots-anchor' });
+      anchor.appendChild(dots);
+    }
+    anchor.hidden = dots.hidden;
+    overlay.appendChild(anchor);
+  }
+  syncHighlightLayout(overlay, input, dots);
+}
+
+// Keep the overlay's text column as wide as the textarea's, which narrows
+// whenever a scrollbar shows, and mirror its scroll position.
+function syncHighlightLayout(overlay, input, dots) {
+  if (!overlay || !input) return;
+  if (input.offsetWidth && typeof getComputedStyle === 'function') {
+    const style = getComputedStyle(input);
+    const borders = (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0);
+    const gutter = Math.round(input.offsetWidth - input.clientWidth - borders);
+    const padding = gutter > 1 ? `${(parseFloat(style.paddingRight) || 0) + gutter}px` : '';
+    if (overlay.style.paddingRight !== padding) overlay.style.paddingRight = padding;
+  }
   overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
   overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+  if (dots && !dots.hidden) placeVoiceDots(overlay, dots);
+}
+
+// Draw the voice dots right after the text without changing how it wraps.
+function placeVoiceDots(overlay, dots) {
+  const anchor = dots.parentElement;
+  if (!anchor || !overlay.clientWidth) return;
+  const style = getComputedStyle(overlay);
+  const box = overlay.getBoundingClientRect();
+  const spot = anchor.getBoundingClientRect();
+  const lineHeight = parseFloat(style.lineHeight) || 18;
+  const left = box.left + overlay.clientLeft + (parseFloat(style.paddingLeft) || 0);
+  const right = box.left + overlay.clientLeft + overlay.clientWidth - (parseFloat(style.paddingRight) || 0);
+  const bottom = box.top + overlay.clientTop + overlay.clientHeight;
+  const full = VOICE_DOT_COLUMNS * 6 - 3;
+  const gap = 4;
+  const room = right - spot.left - gap;
+  let x = gap;
+  let y = 0;
+  let width = full;
+  if (room < full) {
+    const nextLineFits = spot.top + spot.height / 2 + lineHeight + 4 <= bottom;
+    if (room >= 21) {
+      width = Math.floor((room + 3) / 6) * 6 - 3;
+    } else if (nextLineFits) {
+      x = left - spot.left;
+      y = lineHeight;
+    } else {
+      // No room beside or below: tuck a short indicator into the side padding.
+      width = 21;
+      x = Math.min(gap, box.right - overlay.clientLeft - spot.left - width - 2);
+    }
+  }
+  dots.style.left = `${x}px`;
+  dots.style.top = y ? `calc(50% + ${y}px)` : '50%';
+  dots.style.width = `${width}px`;
+}
+
+function watchHighlightLayout(overlay, input, dots) {
+  if (!overlay || !input || typeof ResizeObserver !== 'function') return;
+  new ResizeObserver(() => syncHighlightLayout(overlay, input, dots)).observe(input);
 }
 
 function syncComposerHighlightScroll() {
-  const overlay = $('#composer-highlight');
-  const input = $('#composer-body');
-  if (!overlay || !input) return;
-  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
-  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+  syncHighlightLayout($('#composer-highlight'), $('#composer-body'), $('#voice-dots'));
 }
 
 function setVoiceUi(listening) {
@@ -4760,6 +4827,9 @@ function voiceCaptureErrorMessage(err) {
     return 'Microphone access was denied. Allow the microphone in your browser and try again.';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No microphone was found.';
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'The microphone is busy or unavailable. Close other apps using it and try again.';
+  }
   return 'Could not start the microphone.';
 }
 
@@ -4938,39 +5008,48 @@ function voiceDownsample(samples, inRate) {
   return out;
 }
 
+function stopVoiceStream(stream) {
+  try {
+    if (stream) stream.getTracks().forEach((track) => track.stop());
+  } catch (err) {
+    /* already released */
+  }
+}
+
+function closeVoiceContext(ctx) {
+  try {
+    if (ctx && ctx.close && ctx.state !== 'closed') {
+      const closing = ctx.close();
+      if (closing && typeof closing.catch === 'function') closing.catch(() => {});
+    }
+  } catch (err) {
+    /* already released */
+  }
+}
+
 function releaseLocalDictation(local) {
   if (!local) return;
   local.stopped = true;
+  if (local.released) return;
+  local.released = true;
+  if (local.watchdog) {
+    window.clearTimeout(local.watchdog);
+    local.watchdog = null;
+  }
   try {
     if (local.node) local.node.onaudioprocess = null;
   } catch (err) {
     /* already released */
   }
-  try {
-    if (local.node) local.node.disconnect();
-  } catch (err) {
-    /* already released */
+  for (const node of [local.node, local.source, local.sink]) {
+    try {
+      if (node) node.disconnect();
+    } catch (err) {
+      /* already released */
+    }
   }
-  try {
-    if (local.source) local.source.disconnect();
-  } catch (err) {
-    /* already released */
-  }
-  try {
-    if (local.sink) local.sink.disconnect();
-  } catch (err) {
-    /* already released */
-  }
-  try {
-    if (local.stream) local.stream.getTracks().forEach((track) => track.stop());
-  } catch (err) {
-    /* already released */
-  }
-  try {
-    if (local.ctx && local.ctx.close) local.ctx.close();
-  } catch (err) {
-    /* already released */
-  }
+  stopVoiceStream(local.stream);
+  closeVoiceContext(local.ctx);
 }
 
 async function localTranscribe(pcmBuffer, engine) {
@@ -4991,70 +5070,80 @@ async function localTranscribe(pcmBuffer, engine) {
   return typeof data.text === 'string' ? data.text.trim() : '';
 }
 
+function voiceFailureText(err, fallback) {
+  const message = err && err.message ? String(err.message) : '';
+  if (!message) return fallback;
+  if (err.name === 'TypeError' && /fetch|network/i.test(message)) return `${fallback} The board server did not respond.`;
+  return message;
+}
+
+// Each spoken segment owns its own transcript, so a late result can only
+// replace that segment's text and never sit beside it.
+function syncLocalVoiceText(voice, local) {
+  while (local.segments.length && local.segments[0].done) {
+    const segment = local.segments.shift();
+    if (segment.text) voice.finals.push(segment.text);
+  }
+  const parts = local.segments.filter((segment) => segment.text);
+  voice.interim = parts.map((segment) => segment.text).join(' ');
+  const last = parts[parts.length - 1];
+  voice.tentative = last && !last.done ? last.tentative : '';
+  voice._commitText();
+  if (typeof voice._onText === 'function') voice._onText();
+}
+
 function finishStoppedLocal(voice, local) {
   if (voice.local !== local || !local.wantStop || local.pendingFinals > 0) return;
   local.wantStop = false;
   voice._finalize();
 }
 
+function failLocalDictation(voice, local, err) {
+  if (voice.local !== local || local.failed) return;
+  local.failed = true;
+  showToast(voiceFailureText(err, 'Voice typing stopped.'), 'error');
+  stopLocalDictation(voice);
+}
+
+const VOICE_STOP_TIMEOUT_MS = 30000;
+
 function stopLocalDictation(voice) {
   const local = voice.local;
-  if (!local) return;
+  if (!local || local.wantStop) return;
+  if (local.current) endLocalSegment(voice, local);
   local.wantStop = true;
-  local.stopped = true;
   releaseLocalDictation(local);
-  const chunks = local.speaking ? local.chunks : [];
-  local.speaking = false;
-  local.chunks = [];
-  if (chunks.length) {
-    local.segId += 1;
-    const pcm = voicePcm16(voiceConcat(chunks));
-    local.pendingFinals += 1;
-    localTranscribe(pcm.buffer, local.engine)
-      .then((text) => {
-        if (voice.local !== local) return;
-        if (text) voice.finals.push(text);
-        voice.interim = '';
-        voice.tentative = '';
-        local.committed = '';
-        local.tentative = '';
-        voice._commitText();
-      })
-      .catch(() => {})
-      .finally(() => {
-        local.pendingFinals = Math.max(0, local.pendingFinals - 1);
-        finishStoppedLocal(voice, local);
-      });
+  if (local.pendingFinals > 0) {
+    local.stopTimer = window.setTimeout(() => {
+      local.stopTimer = null;
+      if (voice.local !== local) return;
+      showToast('Voice typing took too long to finish. Kept the words heard so far.', 'error');
+      voice._finalize();
+    }, VOICE_STOP_TIMEOUT_MS);
   }
   finishStoppedLocal(voice, local);
 }
 
-function localInterimPass(voice, local, segId) {
-  if (voice.local !== local || local.stopped || local.inFlight || !local.chunks.length) return;
+function localInterimPass(voice, local, segment) {
+  if (voice.local !== local || local.stopped || local.inFlight || !segment.chunks.length) return;
   local.inFlight = true;
-  const pcm = voicePcm16(voiceConcat(local.chunks));
+  const pcm = voicePcm16(voiceConcat(segment.chunks));
   localTranscribe(pcm.buffer, local.engine)
     .then((text) => {
-      if (voice.local !== local || local.stopped || segId !== local.segId) return;
+      if (voice.local !== local || local.stopped || segment.closed) return;
       const words = text ? text.split(/\s+/).filter(Boolean) : [];
-      const prev = local.prevHyp;
+      const prev = segment.prevHyp;
       let same = 0;
       while (same < prev.length && same < words.length && prev[same].toLowerCase() === words[same].toLowerCase()) {
         same += 1;
       }
-      local.committed = words.slice(0, same).join(' ');
-      local.tentative = words.slice(same).join(' ');
-      local.prevHyp = words;
-      voice.interim = [local.committed, local.tentative].filter(Boolean).join(' ');
-      voice.tentative = local.tentative;
-      voice._commitText();
-      if (typeof voice._onText === 'function') voice._onText();
+      segment.text = words.join(' ');
+      segment.tentative = words.slice(same).join(' ');
+      segment.prevHyp = words;
+      syncLocalVoiceText(voice, local);
     })
     .catch((err) => {
-      if (voice.local === local && !local.stopped) {
-        showToast(err.message || 'Voice typing stopped.', 'error');
-        stopLocalDictation(voice);
-      }
+      if (!local.stopped) failLocalDictation(voice, local, err);
     })
     .finally(() => {
       local.inFlight = false;
@@ -5062,40 +5151,35 @@ function localInterimPass(voice, local, segId) {
 }
 
 function endLocalSegment(voice, local) {
-  if (voice.local !== local || !local.speaking) return;
-  local.speaking = false;
-  const chunks = local.chunks;
-  local.chunks = [];
-  local.segId += 1;
-  const segId = local.segId;
-  if (!chunks.length) {
-    voice.interim = '';
-    voice.tentative = '';
-    voice._commitText();
+  const segment = local.current;
+  if (voice.local !== local || !segment) return;
+  local.current = null;
+  segment.closed = true;
+  const chunks = segment.chunks;
+  segment.chunks = [];
+  if (!chunks.length || local.failed) {
+    segment.done = true;
+    syncLocalVoiceText(voice, local);
     return;
   }
   const pcm = voicePcm16(voiceConcat(chunks));
   local.pendingFinals += 1;
   localTranscribe(pcm.buffer, local.engine)
-    .then((text) => {
-      if (voice.local !== local) return;
-      if (text) voice.finals.push(text);
-      if (!local.stopped && !local.speaking && segId === local.segId) {
-        voice.interim = '';
-        voice.tentative = '';
-        local.committed = '';
-        local.tentative = '';
-        local.prevHyp = [];
+    .then(
+      (text) => {
+        if (voice.local !== local) return;
+        segment.text = text;
+        segment.tentative = '';
+        segment.done = true;
+        syncLocalVoiceText(voice, local);
+      },
+      (err) => {
+        if (voice.local !== local) return;
+        segment.done = true;
+        syncLocalVoiceText(voice, local);
+        failLocalDictation(voice, local, err);
       }
-      voice._commitText();
-      if (typeof voice._onText === 'function') voice._onText();
-    })
-    .catch((err) => {
-      if (voice.local === local && !local.stopped) {
-        showToast(err.message || 'Voice typing stopped.', 'error');
-        stopLocalDictation(voice);
-      }
-    })
+    )
     .finally(() => {
       local.pendingFinals = Math.max(0, local.pendingFinals - 1);
       finishStoppedLocal(voice, local);
@@ -5116,19 +5200,16 @@ function handleLocalChunk(voice, local, samples) {
     local.calibrationFrames += 1;
   }
   const threshold = Math.max(0.009, (local.noiseFloor || 0.004) * 3.0);
-  if (!local.speaking) {
+  if (!local.current) {
     if (rms < threshold) return;
-    local.speaking = true;
+    local.current = { chunks: [], text: '', tentative: '', prevHyp: [], closed: false, done: false };
+    local.segments.push(local.current);
     local.silenceMs = 0;
     local.segmentMs = 0;
-    local.chunks = [];
-    local.prevHyp = [];
-    local.committed = '';
-    local.tentative = '';
-    local.segId += 1;
     local.lastSendAt = 0;
   }
-  local.chunks.push(samples);
+  const segment = local.current;
+  segment.chunks.push(samples);
   local.segmentMs += durationMs;
   const quiet = Math.max(0.006, (local.noiseFloor || 0.004) * 2.2);
   if (rms < quiet) local.silenceMs += durationMs;
@@ -5140,59 +5221,125 @@ function handleLocalChunk(voice, local, samples) {
   const now = performance.now();
   if (local.segmentMs >= 400 && now - local.lastSendAt >= 420) {
     local.lastSendAt = now;
-    localInterimPass(voice, local, local.segId);
+    localInterimPass(voice, local, segment);
   }
 }
 
-async function startLocalDictation(voice, engine) {
+async function resumeVoiceContext(ctx) {
+  if (ctx.state !== 'suspended' || !ctx.resume) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise((resolve) => {
+        timer = window.setTimeout(resolve, 2000);
+      }),
+    ]);
+  } catch (err) {
+    /* checked below */
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+// Firefox refuses a microphone source on a context with another sample rate,
+// so fall back to the device rate and downsample in voiceDownsample.
+async function openVoiceContext(stream) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  let lastError = null;
+  for (const options of [{ sampleRate: 16000 }, undefined]) {
+    let ctx = null;
+    try {
+      ctx = options ? new Ctx(options) : new Ctx();
+      await resumeVoiceContext(ctx);
+      if (ctx.state && ctx.state !== 'running') throw new Error('The browser paused audio. Click the microphone again.');
+      return { ctx, source: ctx.createMediaStreamSource(stream) };
+    } catch (err) {
+      lastError = err;
+      closeVoiceContext(ctx);
+    }
+  }
+  throw lastError || new Error('Could not open audio.');
+}
+
+function warmVoiceEngine(voice, local) {
+  fetch('/api/voice/warm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ engine: local.engine }),
+  })
+    .then(async (res) => {
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok === false) {
+        throw new Error((data && data.error) || `Voice typing failed (${res.status})`);
+      }
+    })
+    .catch((err) => {
+      if (voice.local === local && !local.stopped) failLocalDictation(voice, local, err);
+    });
+}
+
+async function startLocalDictation(voice, engine, attempt) {
+  const cancelled = () => voice.starting !== attempt;
   if (!localVoiceHardwareSupported()) {
     showToast('Voice typing is not supported in this browser. Try Chrome, Edge or Firefox.', 'error');
     return;
   }
+  if (voiceMonitor) stopVoiceMonitor();
   let stream;
   try {
     stream = await openVoiceMicStream();
   } catch (err) {
-    showToast(voiceCaptureErrorMessage(err), 'error');
+    if (!cancelled()) showToast(voiceCaptureErrorMessage(err), 'error');
+    return;
+  }
+  if (cancelled()) {
+    stopVoiceStream(stream);
     return;
   }
   refreshVoiceMicList();
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  let ctx;
+  let audio;
   try {
-    ctx = new Ctx({ sampleRate: 16000 });
+    audio = await openVoiceContext(stream);
   } catch (err) {
-    ctx = new Ctx();
+    stopVoiceStream(stream);
+    if (!cancelled()) {
+      const detail = err && err.message ? ` ${err.message}` : '';
+      showToast(`Could not start voice typing.${detail}`, 'error');
+    }
+    return;
   }
-  try {
-    if (ctx.state === 'suspended' && ctx.resume) await ctx.resume();
-  } catch (err) {
-    /* resume is best effort */
+  if (cancelled()) {
+    stopVoiceStream(stream);
+    closeVoiceContext(audio.ctx);
+    return;
   }
+  const { ctx, source } = audio;
   const local = {
     engine,
     stream,
     ctx,
-    source: null,
+    source,
     node: null,
     sink: null,
-    chunks: [],
-    speaking: false,
+    segments: [],
+    current: null,
     silenceMs: 0,
     segmentMs: 0,
-    segId: 0,
     lastSendAt: 0,
     inFlight: false,
     pendingFinals: 0,
     wantStop: false,
     stopped: false,
-    prevHyp: [],
-    committed: '',
-    tentative: '',
+    released: false,
+    failed: false,
+    watchdog: null,
+    stopTimer: null,
     noiseFloor: 0,
     calibrationFrames: 0,
   };
   const inputEl = voice._input || null;
+  voice.starting = null;
   voice.local = local;
   voice.base = inputEl ? inputEl.value : '';
   voice.finals = [];
@@ -5200,18 +5347,17 @@ async function startLocalDictation(voice, engine) {
   voice.tentative = '';
   if (inputEl) inputEl._voiceTentativeStart = -1;
   try {
-    const source = ctx.createMediaStreamSource(stream);
     const node = ctx.createScriptProcessor(4096, 1, 1);
-    const sink = ctx.createGain();
-    sink.gain.value = 0;
-    source.connect(node);
-    node.connect(sink);
-    sink.connect(ctx.destination);
-    local.source = source;
     local.node = node;
+    const sink = ctx.createGain();
     local.sink = sink;
+    sink.gain.value = 0;
     node.onaudioprocess = (event) => {
       if (voice.local !== local || local.stopped) return;
+      if (local.watchdog) {
+        window.clearTimeout(local.watchdog);
+        local.watchdog = null;
+      }
       const inputData = event.inputBuffer.getChannelData(0);
       const samples = voiceDownsample(new Float32Array(inputData), ctx.sampleRate);
       const gain = state.voiceVolume / 100;
@@ -5222,14 +5368,33 @@ async function startLocalDictation(voice, engine) {
       }
       handleLocalChunk(voice, local, samples);
     };
-    if (typeof voice._setButton === 'function') voice._setButton(true);
-    if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+    local.watchdog = window.setTimeout(() => {
+      local.watchdog = null;
+      if (voice.local === local && !local.stopped) {
+        failLocalDictation(voice, local, new Error('No audio came from the microphone. Check your input device and try again.'));
+      }
+    }, 4000);
+    source.connect(node);
+    node.connect(sink);
+    sink.connect(ctx.destination);
+    for (const track of stream.getTracks()) {
+      if (typeof track.addEventListener === 'function') {
+        track.addEventListener('ended', () => {
+          if (voice.local === local && !local.stopped) {
+            failLocalDictation(voice, local, new Error('The microphone was disconnected.'));
+          }
+        });
+      }
+    }
+    warmVoiceEngine(voice, local);
+    voice._begin();
   } catch (err) {
-    releaseLocalDictation(local);
-    if (voice.local === local) voice.local = null;
+    voice._clear();
     showToast('Could not start voice typing.', 'error');
   }
 }
+
+let activeVoiceTyping = null;
 
 // Shared voice typing engine for the room composer and the agent chat boxes.
 function createVoiceTyping(options) {
@@ -5237,6 +5402,7 @@ function createVoiceTyping(options) {
   const voice = {
     recognition: null,
     local: null,
+    starting: null,
     base: '',
     finals: [],
     interim: '',
@@ -5247,19 +5413,27 @@ function createVoiceTyping(options) {
   };
 
   const setButton = (listening) => {
+    if (typeof onState === 'function') onState(listening);
     if (button) {
       button.classList.toggle('is-listening', listening);
+      button.classList.toggle('is-starting', Boolean(voice.starting));
       button.setAttribute('aria-pressed', listening ? 'true' : 'false');
       button.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
-      button.title = listening ? 'Stop voice typing' : 'Voice typing';
+      button.title = voice.starting ? 'Starting voice typing…' : listening ? 'Stop voice typing' : 'Voice typing';
     }
-    if (typeof onState === 'function') onState(listening);
   };
 
   const clear = () => {
     const local = voice.local;
     voice.local = null;
-    if (local) releaseLocalDictation(local);
+    voice.starting = null;
+    if (local) {
+      releaseLocalDictation(local);
+      if (local.stopTimer) {
+        window.clearTimeout(local.stopTimer);
+        local.stopTimer = null;
+      }
+    }
     voice.recognition = null;
     voice.base = '';
     voice.finals = [];
@@ -5272,6 +5446,7 @@ function createVoiceTyping(options) {
       window.clearTimeout(voice.stopTimer);
       voice.stopTimer = null;
     }
+    if (activeVoiceTyping === controller) activeVoiceTyping = null;
     setButton(false);
   };
 
@@ -5310,103 +5485,183 @@ function createVoiceTyping(options) {
     if (callback) window.setTimeout(callback, 0);
   };
 
+  // Dictation appends to the end, so show the end where the dots sit.
+  const begin = () => {
+    if (!voice.local && !voice.recognition) return;
+    if (input) {
+      if (typeof input.focus === 'function') input.focus();
+      const end = (input.value || '').length;
+      if (typeof input.setSelectionRange === 'function') input.setSelectionRange(end, end);
+      if (typeof input.scrollTop === 'number' && typeof input.scrollHeight === 'number') {
+        input.scrollTop = input.scrollHeight;
+      }
+    }
+    setButton(true);
+  };
+
+  const stopRecognition = (recognition, timeoutMs) => {
+    if (voice.stopTimer) window.clearTimeout(voice.stopTimer);
+    voice.stopTimer = window.setTimeout(() => {
+      voice.stopTimer = null;
+      if (voice.recognition !== recognition) return;
+      finalize();
+      try {
+        recognition.abort();
+      } catch (err) {
+        /* already stopped */
+      }
+    }, timeoutMs);
+    try {
+      recognition.stop();
+    } catch (err) {
+      if (voice.recognition === recognition) finalize();
+    }
+  };
+
   voice._commitText = commitText;
   voice._finalize = finalize;
   voice._setButton = setButton;
+  voice._begin = begin;
+  voice._clear = clear;
   voice._onText = onText;
   voice._input = input;
 
-  return {
-    active: () => Boolean(voice.recognition || voice.local),
+  const start = async (attempt) => {
+    const config = VOICE_LOCAL_CONFIG.loaded ? VOICE_LOCAL_CONFIG.data : await loadVoiceConfig();
+    if (voice.starting !== attempt) return;
+    const engineId = (config && (config.engine || config.default_engine)) || 'browser';
+    const engines = (config && config.engines) || [];
+    const entry = engines.find((item) => item && item.id === engineId);
+    const isLocal = engineId === 'granite' || engineId === 'cohere';
+    if (isLocal && localVoiceHardwareSupported()) {
+      if (!entry || !entry.installed) {
+        showToast(
+          `${voiceEngineLabel(engineId, config)} is not installed yet. Install it in Settings > Voice typing. Using browser voice typing for now.`,
+          'error'
+        );
+      } else {
+        if (entry.installing) {
+          showToast(`${voiceEngineLabel(engineId, config)} is still installing. Your first words appear when the model is ready.`);
+        }
+        await startLocalDictation(voice, engineId, attempt);
+        return;
+      }
+    }
+    const Ctor = voiceRecognitionCtor();
+    if (!Ctor || !input) {
+      showToast(
+        isLocal
+          ? `Install ${voiceEngineLabel(engineId, config)} in Settings > Voice typing, or use a browser with SpeechRecognition.`
+          : 'Voice typing is not supported in this browser. Try Chrome, Edge or Safari.',
+        'error'
+      );
+      return;
+    }
+    const recognition = new Ctor();
+    recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    voice.starting = null;
+    voice.recognition = recognition;
+    voice.base = input.value;
+    voice.finals = [];
+    voice.interim = '';
+    voice.tentative = '';
+    input._voiceTentativeStart = -1;
+    recognition.onresult = (event) => {
+      if (voice.recognition !== recognition) return;
+      let interim = '';
+      const finals = [];
+      const results = (event && event.results) || [];
+      // results holds the whole session; rebuild it so a repeated event
+      // cannot add the same final result twice.
+      for (let i = 0; i < results.length; i += 1) {
+        const result = results[i];
+        const text = result && result[0] ? result[0].transcript || '' : '';
+        if (!text.trim()) continue;
+        if (result.isFinal) finals.push(text.trim());
+        else interim += `${text.trim()} `;
+      }
+      voice.finals = finals;
+      voice.interim = interim.trim();
+      voice.tentative = voice.interim;
+      commitText();
+      if (typeof onText === 'function') onText();
+    };
+    recognition.onerror = (event) => {
+      if (voice.recognition !== recognition) return;
+      const code = (event && event.error) || '';
+      if (code !== 'aborted') showToast(voiceErrorMessage(code), 'error');
+      if (!voice.stopTimer) {
+        voice.stopTimer = window.setTimeout(() => {
+          voice.stopTimer = null;
+          if (voice.recognition === recognition) finalize();
+        }, 1500);
+      }
+    };
+    recognition.onend = () => {
+      if (voice.recognition !== recognition) return;
+      finalize();
+    };
+    try {
+      recognition.start();
+      begin();
+    } catch (err) {
+      clear();
+      showToast('Could not start voice typing.', 'error');
+    }
+  };
+
+  const controller = {
+    active: () => Boolean(voice.recognition || voice.local || voice.starting),
     sendingAfterVoice: () => voice.sendAfterVoice,
     toggle: async () => {
+      if (voice.starting) {
+        clear();
+        return;
+      }
       if (voice.local) {
-        stopLocalDictation(voice);
+        if (voice.local.wantStop) finalize();
+        else stopLocalDictation(voice);
         return;
       }
       if (voice.recognition) {
-        try {
-          voice.recognition.stop();
-        } catch (err) {
-          if (voice.recognition) finalize();
-        }
-        return;
-      }
-      const config = VOICE_LOCAL_CONFIG.loaded ? VOICE_LOCAL_CONFIG.data : await loadVoiceConfig();
-      const engineId = (config && (config.engine || config.default_engine)) || 'browser';
-      const engines = (config && config.engines) || [];
-      const entry = engines.find((item) => item && item.id === engineId);
-      const isLocal = engineId === 'granite' || engineId === 'cohere';
-      if (isLocal && localVoiceHardwareSupported()) {
-        if (!entry || !entry.installed) {
-          showToast(
-            `${voiceEngineLabel(engineId, config)} is not installed yet. Install it in Settings > Voice typing. Using browser voice typing for now.`,
-            'error'
-          );
-        } else {
-          if (entry.installing) {
-            showToast(`${voiceEngineLabel(engineId, config)} is still installing. Your first words appear when the model is ready.`);
+        if (voice.stopTimer) {
+          const recognition = voice.recognition;
+          finalize();
+          try {
+            recognition.abort();
+          } catch (err) {
+            /* already stopped */
           }
-          await startLocalDictation(voice, engineId);
-          return;
+        } else {
+          stopRecognition(voice.recognition, 2500);
         }
-      }
-      const Ctor = voiceRecognitionCtor();
-      if (!Ctor || !input) {
-        showToast(
-          isLocal
-            ? `Install ${voiceEngineLabel(engineId, config)} in Settings > Voice typing, or use a browser with SpeechRecognition.`
-            : 'Voice typing is not supported in this browser. Try Chrome, Edge or Safari.',
-          'error'
-        );
         return;
       }
-      const recognition = new Ctor();
-      recognition.lang = document.documentElement.lang || navigator.language || 'en-US';
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-      voice.recognition = recognition;
-      voice.base = input.value;
-      voice.finals = [];
-      voice.interim = '';
-      voice.tentative = '';
-      input._voiceTentativeStart = -1;
-      recognition.onresult = (event) => {
-        if (voice.recognition !== recognition) return;
-        let interim = '';
-        const results = (event && event.results) || [];
-        for (let i = (event && event.resultIndex) || 0; i < results.length; i += 1) {
-          const result = results[i];
-          const text = result && result[0] ? result[0].transcript || '' : '';
-          if (!text.trim()) continue;
-          if (result.isFinal) voice.finals.push(text.trim());
-          else interim += `${text.trim()} `;
-        }
-        voice.interim = interim.trim();
-        voice.tentative = voice.interim;
-        commitText();
-        if (typeof onText === 'function') onText();
-      };
-      recognition.onerror = (event) => {
-        if (voice.recognition !== recognition) return;
-        const code = (event && event.error) || '';
-        if (code !== 'aborted') showToast(voiceErrorMessage(code), 'error');
-      };
-      recognition.onend = () => {
-        if (voice.recognition !== recognition) return;
-        finalize();
-      };
+      if (activeVoiceTyping && activeVoiceTyping !== controller) activeVoiceTyping.cancel();
+      const attempt = {};
+      voice.starting = attempt;
+      activeVoiceTyping = controller;
+      if (input && typeof input.scrollHeight === 'number') input.scrollTop = input.scrollHeight;
+      setButton(true);
       try {
-        recognition.start();
-        setButton(true);
-        if (input && typeof input.focus === 'function') input.focus();
+        await start(attempt);
       } catch (err) {
-        clear();
-        showToast('Could not start voice typing.', 'error');
+        if (voice.starting === attempt || voice.local || voice.recognition) {
+          clear();
+          showToast(voiceFailureText(err, 'Could not start voice typing.'), 'error');
+        }
+      } finally {
+        if (voice.starting === attempt) clear();
       }
     },
     stopForSend: (callback) => {
+      if (voice.starting) {
+        clear();
+        return false;
+      }
       if (voice.local) {
         if (voice.sendAfterVoice) return true;
         voice.sendAfterVoice = true;
@@ -5426,19 +5681,7 @@ function createVoiceTyping(options) {
       if (voice.sendAfterVoice) return true;
       voice.sendAfterVoice = true;
       voice.sendCallback = typeof callback === 'function' ? callback : null;
-      if (voice.stopTimer) window.clearTimeout(voice.stopTimer);
-      voice.stopTimer = window.setTimeout(() => {
-        voice.stopTimer = null;
-        if (!voice.sendAfterVoice) return;
-        if (voice.recognition === recognition) finalize();
-        else if (voice.sendCallback) voice.sendCallback();
-      }, 2500);
-      try {
-        recognition.stop();
-      } catch (err) {
-        if (voice.recognition === recognition) finalize();
-        else if (voice.sendCallback) voice.sendCallback();
-      }
+      stopRecognition(recognition, 2500);
       return true;
     },
     cancel: () => {
@@ -5453,6 +5696,7 @@ function createVoiceTyping(options) {
       }
     },
   };
+  return controller;
 }
 
 let composerVoice = null;
@@ -5502,7 +5746,7 @@ function startVoiceTyping() {
 
 // Attach/paste files and voice typing for an owned-agent prompt box. Uploads land in
 // the agent's home room; the server turns them into file paths the agent can open.
-function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, voiceNames, voiceDots, voiceWrap, onError }) {
+function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, voiceNames, voiceDots, voiceWrap, onVoiceState, onError }) {
   const extras = { attachments: [], uploading: 0, recognition: null };
 
   const render = () => {
@@ -5570,6 +5814,7 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
         voiceDots.hidden = !listening;
       }
       if (voiceWrap) voiceWrap.classList.toggle('is-dictating', listening);
+      if (typeof onVoiceState === 'function') onVoiceState(listening);
     },
     onText: () => {
       if (input) input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -12143,19 +12388,11 @@ function renderMasterHighlight() {
   const master = controlMaster();
   const names = projectVoiceNames(master && master.project, master && master.handle);
   const tokens = mentionTokens(text, mentionNameLookup(names));
-  clear(overlay);
-  appendHighlightContent(overlay, text, tokens, tentativeStartForInput(input));
-  if (dots) overlay.appendChild(dots);
-  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
-  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+  paintComposerHighlight(overlay, input, dots, text, tokens);
 }
 
 function syncMasterHighlightScroll() {
-  const overlay = $('#master-highlight');
-  const input = $('#master-input');
-  if (!overlay || !input) return;
-  overlay.scrollTop = typeof input.scrollTop === 'number' ? input.scrollTop : 0;
-  overlay.scrollLeft = typeof input.scrollLeft === 'number' ? input.scrollLeft : 0;
+  syncHighlightLayout($('#master-highlight'), $('#master-input'), $('#master-voice-dots'));
 }
 
 async function handleMasterSend(event) {
@@ -14353,6 +14590,7 @@ function bindSwarmEvents() {
       },
       voiceDots: $('#master-voice-dots'),
       voiceWrap: $('#master-input-wrap'),
+      onVoiceState: () => renderMasterHighlight(),
       onError: (message) => {
         const error = $('#master-error');
         if (!error) return;
@@ -14362,6 +14600,7 @@ function bindSwarmEvents() {
     });
     masterInput.addEventListener('input', renderMasterHighlight);
     masterInput.addEventListener('scroll', syncMasterHighlightScroll);
+    watchHighlightLayout($('#master-highlight'), masterInput, $('#master-voice-dots'));
     masterInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -15357,6 +15596,7 @@ function bindEvents() {
     if (state.inlineEdit) cancelInlineEdit(false);
   });
   $('#composer-body').addEventListener('scroll', syncComposerHighlightScroll);
+  watchHighlightLayout($('#composer-highlight'), $('#composer-body'), $('#voice-dots'));
   $('#composer-body').addEventListener('blur', () => {
     window.setTimeout(closeMentionPopup, 120);
   });

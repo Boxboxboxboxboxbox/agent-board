@@ -3732,13 +3732,16 @@ html[data-blur="off"] .image-focus-tool {
   pointer-events: none;
 }
 
+/* No padding, margin or border, so the overlay text stays exactly on the
+   textarea text. The 1px ring leaves a gap between neighbouring mentions. */
 .composer-highlight .mention-mark {
-  padding: 1px 4px;
-  margin: 0 -5px;
+  padding: 0;
+  margin: 0;
   color: var(--accent-text);
   background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  border-radius: 5px;
+  border: 0;
+  box-shadow: 0 0 0 1px var(--accent-border);
+  border-radius: 3px;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
@@ -3752,7 +3755,8 @@ html[data-blur="off"] .image-focus-tool {
   border-radius: 3px;
 }
 
-.composer-highlight .mention-mark.is-tentative {
+.composer-highlight .mention-mark.is-tentative,
+.composer-highlight .mention-mark-tentative {
   text-decoration: underline wavy var(--accent-text);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
@@ -3800,18 +3804,37 @@ html[data-blur="off"] .image-focus-tool {
   opacity: 1;
 }
 
+.voice-btn.is-starting {
+  opacity: 0.6;
+}
+
 .voice-btn.is-listening .icon {
   animation: voice-pulse 1.2s ease-in-out infinite;
 }
 
+.voice-dots-anchor {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 1em;
+  vertical-align: -0.15em;
+}
+
+.voice-dots-anchor[hidden] {
+  display: none;
+}
+
 .voice-dots {
-  display: inline-grid;
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  display: grid;
   grid-auto-flow: column;
   grid-template-rows: repeat(2, 3px);
   grid-auto-columns: 3px;
   gap: 2px 3px;
-  margin-left: 4px;
-  vertical-align: middle;
+  overflow: hidden;
+  transform: translateY(-50%);
   pointer-events: none;
 }
 
