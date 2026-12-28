@@ -8197,7 +8197,9 @@ html[data-blur="off"] .brand-badge {
   flex: 1;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
+  min-height: 0;
+  overflow-y: auto;
   gap: 8px;
   padding: 28px 24px;
   text-align: center;
@@ -8882,10 +8884,6 @@ html[data-blur="off"] .brand-badge {
   .swarm-main {
     overflow: visible;
   }
-
-  .master-dock {
-    height: 620px;
-  }
 }
 
 /* ------------------------------------------------------------------ no-default-project states + guided tour */
@@ -9394,6 +9392,8 @@ html[data-blur="off"] .brand-badge {
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  /* Fill whatever height is left below the topbar and any banners. */
+  grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
   gap: 14px;
   min-height: 0;
@@ -9402,8 +9402,15 @@ html[data-blur="off"] .brand-badge {
 .control-master,
 .git-panel {
   min-width: 0;
-  height: calc(100dvh - 168px);
-  min-height: 460px;
+  min-height: 0;
+}
+
+.master-dock-head,
+.control-git-head,
+.master-composer,
+.master-git-hint,
+.master-error {
+  flex: none;
 }
 
 .control-master-actions,
@@ -10582,14 +10589,21 @@ button.git-ref-pill:hover:not(:disabled) {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .control-master,
-  .git-panel {
-    height: auto;
-    min-height: 0;
+  .control-room {
+    overflow-y: auto;
+  }
+
+  .control-layout {
+    flex: none;
+    grid-template-rows: none;
   }
 
   .control-master {
-    min-height: 520px;
+    height: max(440px, calc(100dvh - var(--ab-titlebar-h, 0px) - 180px));
+  }
+
+  .main:has(> .stale-banner:not([hidden]), > .offline-banner:not([hidden])) .control-master {
+    height: max(440px, calc(100dvh - var(--ab-titlebar-h, 0px) - 240px));
   }
 
   .git-body {
@@ -10597,11 +10611,14 @@ button.git-ref-pill:hover:not(:disabled) {
   }
 }
 
-@media (max-width: 640px) {
-  .control-master {
-    min-height: 440px;
+@media (max-width: 1020px) {
+  .control-room {
+    flex: none;
+    overflow: visible;
   }
+}
 
+@media (max-width: 640px) {
   .owned-room-access {
     flex-wrap: wrap;
   }
