@@ -6113,10 +6113,67 @@ function renderNotes(room) {
     btn.setAttribute('aria-label', has ? 'Open private notes (saved)' : 'Open private notes');
   }
   if (dot) dot.hidden = !has;
+  if (room) setNotesSubtitle(state.noteRoom || room.id);
+}
+
+function setNotesSubtitle(roomId) {
   const subtitle = $('#notes-subtitle');
-  if (subtitle && room) {
-    subtitle.textContent = `A private notepad for #${room.id}. Agents cannot see it.`;
+  if (subtitle && roomId) {
+    subtitle.textContent = `A private notepad for #${roomId}. Agents cannot see it.`;
   }
+}
+
+function masterNotesRoom(projectId) {
+  const master = projectId ? projectMaster(projectId) : null;
+  const roomId = master && master.room ? String(master.room) : '';
+  if (!roomId) return '';
+  const rooms = (state.data && state.data.rooms) || [];
+  const room = rooms.find((item) => item && item.id === roomId);
+  return room && room.project === projectId ? roomId : '';
+}
+
+function rememberNoteState(roomId, has) {
+  state.noteFlags = state.noteFlags || {};
+  state.noteFlags[roomId] = has;
+  const room = currentRoom();
+  if (room && room.id === roomId) {
+    room.has_note = has;
+    renderNotes(room);
+  }
+  if (state.controlOpen) renderMasterNotes(state.controlProject);
+}
+
+async function refreshMasterNoteState(roomId) {
+  if (!roomId) return;
+  try {
+    const body = await loadNote(roomId);
+    if (state.noteRoom === roomId) return;
+    rememberNoteState(roomId, Boolean(body.trim()));
+  } catch (err) {
+    // The button still opens the dialog, which reports load errors itself.
+  }
+}
+
+function renderMasterNotes(projectId) {
+  const btn = $('#master-notes-btn');
+  if (!btn) return;
+  const roomId = masterNotesRoom(projectId);
+  if (roomId !== state.masterNoteRoom) {
+    state.masterNoteRoom = roomId;
+    refreshMasterNoteState(roomId);
+  }
+  const has = Boolean(roomId && state.noteFlags && state.noteFlags[roomId]);
+  btn.disabled = !roomId;
+  btn.classList.toggle('has-note', has);
+  if (roomId) {
+    btn.title = `Private notes for #${roomId}${has ? ' (saved)' : ''}`;
+    btn.setAttribute('aria-label', `Open private notes for #${roomId}${has ? ' (saved)' : ''}`);
+  } else {
+    btn.title = 'Configure a master agent to keep private notes for its room';
+    btn.setAttribute('aria-label', 'Private notes unavailable');
+  }
+  const dot = $('#master-notes-dot');
+  if (dot) dot.hidden = !has;
 }
 
 function setNoteStatus(text) {
@@ -6131,12 +6188,13 @@ async function loadNote(roomId) {
   return (response && response.data && response.data.body) || '';
 }
 
-async function openNotesDialog(opener) {
+async function openNotesDialog(opener, roomId) {
   const dialog = $('#notes-dialog');
-  const room = currentRoom();
-  if (!dialog || !room) return;
+  const target = roomId || (currentRoom() && currentRoom().id);
+  if (!dialog || !target) return;
   state.notesOpener = opener || document.activeElement;
-  state.noteRoom = room.id;
+  state.noteRoom = target;
+  setNotesSubtitle(target);
   state.noteDirty = false;
   const input = $('#note-text');
   const saveBtn = $('#note-save-btn');
@@ -6147,16 +6205,17 @@ async function openNotesDialog(opener) {
   setNoteStatus('Loading…');
   if (!dialog.open) dialog.showModal();
   try {
-    const body = await loadNote(room.id);
-    if (state.noteRoom !== room.id) return;
+    const body = await loadNote(target);
+    if (state.noteRoom !== target) return;
     input.value = body;
     state.noteDirty = false;
     setNoteStatus(body ? 'Saved' : '');
+    rememberNoteState(target, Boolean(body.trim()));
   } catch (err) {
-    if (state.noteRoom === room.id) setNoteStatus('Could not load');
+    if (state.noteRoom === target) setNoteStatus('Could not load');
     showToast(err.message || 'Could not load the note.', 'error');
   } finally {
-    if (state.noteRoom === room.id) {
+    if (state.noteRoom === target) {
       input.disabled = false;
       if (saveBtn) saveBtn.disabled = false;
     }
@@ -6194,11 +6253,7 @@ async function saveNote({ silent = false } = {}) {
       });
       const saved = (response && response.data && response.data.body) || '';
       const has = Boolean(saved.trim());
-      const room = currentRoom();
-      if (room && room.id === roomId) {
-        room.has_note = has;
-        renderNotes(room);
-      }
+      rememberNoteState(roomId, has);
       if (input.value === body) {
         state.noteDirty = false;
         setNoteStatus(has ? 'Saved' : 'Cleared');
@@ -9287,6 +9342,7 @@ function openControl(projectId, { focus = true } = {}) {
   if (changed) {
     state.controlSig = '';
     state.controlMode = 'chat';
+    state.masterNoteRoom = '';
     closeTerminalSession();
     if (state.masterExtras) state.masterExtras.reset();
     state.masterHandle = '';
@@ -10117,9 +10173,17 @@ function showTerminalPanel(terminal) {
   if (terminal) {
     ensureTerminalSession();
     fitTerminal();
+    const dock = $('.control-master');
+    if (dock) {
+      const topbar = $('.topbar');
+      const sticky = topbar && getComputedStyle(topbar).position === 'sticky' ? topbar.getBoundingClientRect().bottom : 0;
+      dock.style.scrollMarginTop = `${Math.max(0, sticky) + 12}px`;
+      if (dock.getBoundingClientRect().top < sticky) dock.scrollIntoView({ block: 'start' });
+    }
     focusTerminal();
   } else {
     pauseTerminalPoll();
+    pollGit();
     window.setTimeout(() => {
       const input = $('#master-input');
       if (input) input.focus();
@@ -10182,7 +10246,7 @@ const GIT_POLL_MS = 5000;
 function gitDataSig() {
   const git = state.git;
   try {
-    return JSON.stringify([git.status, git.branches, git.graph, git.graphHead, git.graphCurrent, git.graphDetached, git.graphHasMore, git.auth]);
+    return JSON.stringify([git.status, git.branches, git.graph, git.graphHead, git.graphCurrent, git.graphDetached, git.graphHasMore, git.auth, git.error]);
   } catch (err) {
     return '';
   }
@@ -12432,6 +12496,7 @@ function renderMasterDock(projectId) {
   const chat = $('#master-chat');
   const meta = $('#master-dock-meta');
   const stateSlot = $('#master-dock-state');
+  renderMasterNotes(projectId);
   if (empty) empty.hidden = Boolean(master) || terminalMode;
   if (chat) chat.hidden = !master || terminalMode;
   if (stateSlot) clear(stateSlot);
@@ -12519,7 +12584,10 @@ async function pollMaster() {
     renderMasterLog();
     syncMasterStop(master);
     const was = before ? before.state : master.state;
-    if (store.agent && store.agent.state !== was) refreshOwned();
+    if (store.agent && store.agent.state !== was) {
+      refreshOwned();
+      if (was === 'running') pollGit();
+    }
   } catch (err) {
     // A missed poll is retried on the next tick.
   }
@@ -14715,6 +14783,15 @@ function bindSwarmEvents() {
   if (controlToggle) {
     controlToggle.addEventListener('click', () => showTerminalPanel(state.controlMode !== 'terminal'));
   }
+  const terminalBack = $('#terminal-back');
+  if (terminalBack) terminalBack.addEventListener('click', () => showTerminalPanel(false));
+  const masterNotes = $('#master-notes-btn');
+  if (masterNotes) {
+    masterNotes.addEventListener('click', (event) => {
+      const roomId = masterNotesRoom(controlProjectId());
+      if (roomId) openNotesDialog(event.currentTarget, roomId);
+    });
+  }
   const terminalRestart = $('#terminal-restart');
   if (terminalRestart) terminalRestart.addEventListener('click', restartTerminal);
   const terminalClear = $('#terminal-clear');
@@ -14726,8 +14803,16 @@ function bindSwarmEvents() {
       }
     });
   }
-  const gitRefresh = $('#git-refresh-btn');
-  if (gitRefresh) gitRefresh.addEventListener('click', () => loadGit(state.controlProject || ''));
+  const refreshGitNow = () => {
+    if (state.controlOpen) pollGit();
+  };
+  window.addEventListener('focus', () => {
+    refreshGitNow();
+    if (state.controlOpen) refreshMasterNoteState(masterNotesRoom(controlProjectId()));
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshGitNow();
+  });
   const configureMaster = $('#master-configure-btn');
   if (configureMaster) {
     configureMaster.addEventListener('click', (event) =>

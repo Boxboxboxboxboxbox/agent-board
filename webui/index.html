@@ -541,9 +541,10 @@
                 <p class="master-dock-meta" id="master-dock-meta">Talk to this project's master agent on demand.</p>
               </div>
               <div class="control-master-actions">
-                <button class="btn btn-secondary btn-small" id="control-terminal-toggle" type="button" aria-pressed="false" title="Switch between master chat and terminal">
-                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"></use></svg>
-                  <span id="control-terminal-toggle-label">Terminal</span>
+                <button class="btn btn-secondary btn-small notes-open-btn" id="master-notes-btn" type="button" title="Private notes" aria-label="Open private notes" aria-haspopup="dialog" disabled>
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-note"></use></svg>
+                  <span>Notes</span>
+                  <span class="note-dot" id="master-notes-dot" hidden aria-hidden="true"></span>
                 </button>
               </div>
             </div>
@@ -593,6 +594,7 @@
                   <div class="terminal-bar-actions">
                     <button class="btn btn-ghost btn-small" id="terminal-clear" type="button" title="Clear the terminal screen">Clear</button>
                     <button class="btn btn-ghost btn-small" id="terminal-restart" type="button" title="Start a new shell in this project folder">Restart shell</button>
+                    <button class="btn btn-ghost btn-small" id="terminal-back" type="button" title="Back to master chat">Back to chat</button>
                   </div>
                 </div>
                 <div class="terminal-stage" id="terminal-stage" role="application" aria-label="Interactive terminal" tabindex="0"></div>
@@ -611,9 +613,9 @@
                 <p class="master-dock-meta" id="git-meta">Branches, changes, commits and push/pull for this project.</p>
               </div>
               <div class="git-head-actions">
-                <button class="btn btn-ghost btn-small" id="git-refresh-btn" type="button" title="Refresh git status">
-                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                  <span>Refresh</span>
+                <button class="btn btn-secondary btn-small" id="control-terminal-toggle" type="button" aria-pressed="false" aria-controls="control-terminal" title="Switch between master chat and terminal">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"></use></svg>
+                  <span id="control-terminal-toggle-label">Terminal</span>
                 </button>
               </div>
             </div>

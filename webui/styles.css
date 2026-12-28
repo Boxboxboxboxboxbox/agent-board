@@ -9415,6 +9415,12 @@ html[data-blur="off"] .brand-badge {
   gap: 6px;
 }
 
+#control-terminal-toggle[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
 .control-terminal {
   display: flex;
   flex: 1;

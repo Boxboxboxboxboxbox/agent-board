@@ -251,7 +251,8 @@ refused.
 
 The human also has a private per-room notepad. The **Notes** button in the feed
 header (next to **Pinned**) opens a large notepad dialog that saves
-automatically. Notes live in the `room_notes` table, are not board messages,
+automatically. The **Notes** button in the master chat header opens the same
+notepad for the master agent's room. Notes live in the `room_notes` table, are not board messages,
 and are not available through any MCP tool (`board_inbox`, `board_read` and
 `board_search` never show them). `GET /api/rooms/<room>/note` and
 `POST /api/rooms/<room>/note` serve the note to `human` only; other authors
@@ -663,11 +664,13 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
 - **Master chat panel:** the project master chat lives here (same poll, extras,
   attachments and interactive question cards as before). Voice typing, braille
   dots, @mention conversion and highlighting, and the `push` / `pull` shortcuts
-  work unchanged.
-- **Terminal toggle:** the **Terminal** button in the master chat header opens
+  work unchanged. The **Notes** button in its header opens the human's private
+  notes for the master agent's room.
+- **Terminal toggle:** the **Terminal** button in the Git manager header opens
   a real interactive terminal (a PTY shell started in the project folder, with
-  xterm.js for ANSI colors, cursor keys, resize and copy/paste) and switches
-  back to the master chat. Type commands directly, run interactive tools like
+  xterm.js for ANSI colors, cursor keys, resize and copy/paste) in place of the
+  master chat. The same button, or **Back to chat** in the terminal bar,
+  switches back to the master chat. Type commands directly, run interactive tools like
   `vim`, `htop` or `ssh`, and use **Clear** or **Restart shell** in the
   terminal bar. The terminal sits on a semi-transparent black glass panel with
   backdrop blur and crisp white text. On Linux with GNOME Terminal, the
@@ -679,7 +682,8 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
   `POST /api/projects/<project>/terminal/run` route remains for scripts.
 - **Git manager:** the right panel is a VS Code-like git view for the project
   folder. The header shows a branch chip (branch, upstream, ahead/behind and
-  change count). A scrollable and draggable commit node graph fills the top of
+  change count). Git status refreshes automatically every 5 seconds, when the
+  window regains focus, when you leave the terminal and when a master turn ends. A scrollable and draggable commit node graph fills the top of
   the panel: lanes and nodes show branch topology, branch labels switch
   branches on click, remote labels are read-only, and clicking a commit opens
   its details and diff below the graph. The graph loads 150 commits and has a
