@@ -73,6 +73,17 @@ STALE_SOURCES = (
 SERVER_STARTED_AT = time.time()
 
 
+def uploads_dirs(home: Path) -> list[str]:
+    """Spellings of the uploads folder the chat UI may map to /uploads/<stored>."""
+    folder = Path(home) / UPLOAD_DIRNAME
+    found = [str(folder.resolve()), os.path.abspath(folder)]
+    try:
+        found.append("~/" + folder.resolve().relative_to(Path.home().resolve()).as_posix())
+    except (ValueError, RuntimeError):
+        pass
+    return list(dict.fromkeys(found))
+
+
 def restart_status() -> dict:
     """Report server source files changed after this process started."""
     stale = []
@@ -824,6 +835,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return
             target = self.board.HOME / UPLOAD_DIRNAME / name
             try:
+                if target.is_symlink() or not target.is_file():
+                    raise FileNotFoundError(name)
                 body = target.read_bytes()
             except OSError:
                 self._send_error_json(HTTPStatus.NOT_FOUND, "file not found")
@@ -1026,8 +1039,9 @@ class BoardHandler(BaseHTTPRequestHandler):
             stored = item.get("id") if isinstance(item, dict) else item
             if not isinstance(stored, str) or not stored or "/" in stored or "\\" in stored or stored.startswith("."):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "attachments: each entry needs an uploaded file id")
-            path = (self.board.HOME / UPLOAD_DIRNAME / stored).resolve()
-            if not path.is_file():
+            upload = self.board.HOME / UPLOAD_DIRNAME / stored
+            path = upload.resolve()
+            if upload.is_symlink() or not path.is_file():
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"attachment {stored} was not found; upload it again")
             kind = "image" if (mimetypes.guess_type(stored)[0] or "").startswith("image/") else "file"
             name = item.get("name") if isinstance(item, dict) and isinstance(item.get("name"), str) else stored
@@ -1932,7 +1946,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 live = {"thinking": "", "exec": None, "tools": live_tools, "started_at": None}
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "turns": turns, "agent": agent, "live_tools": live_tools, "live": live},
+                {"ok": True, "turns": turns, "agent": agent, "live_tools": live_tools, "live": live,
+                 "uploads_dirs": uploads_dirs(self.board.HOME)},
             )
             return
 

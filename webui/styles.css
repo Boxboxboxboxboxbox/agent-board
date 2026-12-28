@@ -8328,6 +8328,47 @@ html[data-blur="off"] .brand-badge {
   overflow-wrap: anywhere;
 }
 
+.chat-image {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 6px 0;
+  white-space: normal;
+}
+
+.chat-image:first-child {
+  margin-top: 0;
+}
+
+.chat-image:last-child {
+  margin-bottom: 0;
+}
+
+.chat-image-caption,
+.chat-image-missing {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.chat-attached {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  white-space: normal;
+}
+
+.chat-attached:first-child {
+  margin-top: 0;
+}
+
+.chat-attached .chat-image {
+  margin: 0;
+}
+
 .chat-turn.is-system .chat-turn-body {
   max-height: 9.5em;
   overflow-y: auto;

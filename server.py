@@ -340,11 +340,21 @@ OWNED_INSTRUCTIONS = (
 OWNED_HIDDEN_TOOLS = frozenset({"board_wait"})
 # Author of notices the master service writes for handoffs. Nobody can post as it.
 SYSTEM_AUTHOR = "agent-board"
+MASTER_IMAGE_INSTRUCTIONS = (
+    "To show the human an image in your chat reply, write Markdown image syntax on its "
+    "own line, such as `![caption](/tmp/screenshot.png)`, without the backticks. The path "
+    "can be a PNG, JPEG, GIF, WebP or BMP file in the project folder (absolute, or relative "
+    "to it) or in the system temp folder, or an image already in the board's uploads "
+    "folder (`/uploads/<stored>` or its absolute path). When your turn ends the board "
+    "copies local images into uploads and shows them inline. Remote image URLs are not "
+    "shown."
+)
 MASTER_INSTRUCTIONS = (
     " As the project's master agent you also have handoff tools: board_replace_agent "
     "replaces a worker and briefs its successor, board_spawn_agent starts a worker, "
     "board_schedule_restart restarts the board after your turn ends and resumes "
-    "interrupted agents, and board_handoffs shows or cancels queued handoffs."
+    "interrupted agents, and board_handoffs shows or cancels queued handoffs. "
+    + MASTER_IMAGE_INSTRUCTIONS
 )
 
 

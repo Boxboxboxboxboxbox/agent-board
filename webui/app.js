@@ -2327,11 +2327,13 @@ function closeImageViewer(immediate = false) {
   }
 }
 
-function openImageViewer(url, name) {
+function openImageViewer(url, name, from) {
   if (!url) return;
   closeImageViewer(true);
   const label = name || 'Image preview';
   const opener = document.activeElement;
+  // A modal dialog sits in the top layer, so the viewer has to live inside it.
+  const host = (from && from.closest('dialog[open]')) || document.body;
   const overlay = el('div', {
     class: 'image-focus',
     role: 'dialog',
@@ -2411,9 +2413,11 @@ function openImageViewer(url, name) {
     paint(fitBox(natural.w, natural.h));
     centerStage();
   };
+  const onHostClose = () => closeImageViewer(true);
   const cleanup = () => {
-    window.removeEventListener('keydown', onKey);
+    window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
+    host.removeEventListener('close', onHostClose);
   };
 
   let loaded = false;
@@ -2454,14 +2458,32 @@ function openImageViewer(url, name) {
   overlay.addEventListener('contextmenu', (event) => {
     if (event.target === img) event.preventDefault();
   });
-  window.addEventListener('keydown', onKey);
+  window.addEventListener('keydown', onKey, true);
   window.addEventListener('resize', onResize);
+  if (host !== document.body) host.addEventListener('close', onHostClose);
 
   imageViewer = { overlay, opener: opener && opener !== document.body ? opener : null, cleanup };
-  document.body.appendChild(overlay);
+  host.appendChild(overlay);
   if (img.complete && img.naturalWidth) handleLoad();
   requestAnimationFrame(() => overlay.classList.add('open'));
   closeBtn.focus({ preventScroll: true });
+}
+
+function refImageLink(url, name) {
+  return el(
+    'a',
+    {
+      class: 'ref-image-link',
+      href: url,
+      title: `${name} — click to view`,
+      onclick: (event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openImageViewer(url, name, event.currentTarget);
+      },
+    },
+    el('img', { class: 'ref-image', src: url, alt: name, loading: 'lazy' })
+  );
 }
 
 function renderRefsRow(refs) {
@@ -2474,22 +2496,7 @@ function renderRefsRow(refs) {
     const name = isObject ? ref.name || ref.id || label : label;
     const kind = isObject ? ref.kind || '' : '';
     if (url && kind === 'image') {
-      refRow.appendChild(
-        el(
-          'a',
-          {
-            class: 'ref-image-link',
-            href: url,
-            title: `${name} — click to view`,
-            onclick: (event) => {
-              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-              event.preventDefault();
-              openImageViewer(url, name);
-            },
-          },
-          el('img', { class: 'ref-image', src: url, alt: name, loading: 'lazy' })
-        )
-      );
+      refRow.appendChild(refImageLink(url, name));
       continue;
     }
     if (url) {
@@ -2615,14 +2622,23 @@ function richTextTokens(text, names) {
   return [...urls, ...mentions].sort((a, b) => a.start - b.start);
 }
 
-function renderRichText(text, className, names) {
+function renderRichText(text, className, names, blocks = []) {
   const source = String(text || '');
   const node = el('p', { class: className });
   let cursor = 0;
-  for (const token of richTextTokens(source, names)) {
+  let tokens = richTextTokens(source, names);
+  if (blocks.length) {
+    tokens = [
+      ...blocks,
+      ...tokens.filter((token) => !blocks.some((block) => token.start < block.end && token.end > block.start)),
+    ].sort((a, b) => a.start - b.start);
+  }
+  for (const token of tokens) {
     if (token.start < cursor) continue;
     if (token.start > cursor) node.appendChild(document.createTextNode(source.slice(cursor, token.start)));
-    if (token.type === 'url') {
+    if (token.type === 'block') {
+      node.appendChild(token.node());
+    } else if (token.type === 'url') {
       node.appendChild(
         el(
           'a',
@@ -11713,9 +11729,153 @@ function toolListNode(events) {
   );
 }
 
-function chatTurnBodyNode(text, handle) {
+const CHAT_IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+const CHAT_ATTACH_HEADER = 'Attached files (open each path with your file-reading tool to see it):';
+let chatUploadsDirs = [];
+
+function chatPathKey(path) {
+  const value = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(value) ? value.toLowerCase() : value;
+}
+
+function setChatUploadsDirs(dirs) {
+  if (Array.isArray(dirs)) chatUploadsDirs = dirs.filter((dir) => typeof dir === 'string' && dir).map(chatPathKey);
+}
+
+function decodeChatPath(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch (err) {
+    return value;
+  }
+}
+
+// Map a reference to a file in the board's uploads folder to its /uploads/ URL.
+// Anything else (other folders, remote URLs, data: URLs) returns null.
+function chatUploadUrl(raw, imageOnly = true) {
+  let target = String(raw || '').trim();
+  if (/^file:/i.test(target)) {
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch (err) {
+      return null;
+    }
+    if (parsed.host && parsed.host !== 'localhost') return null;
+    target = decodeChatPath(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, '$1');
+  } else if (target.startsWith('/uploads/')) {
+    target = `/uploads/${decodeChatPath(target.slice('/uploads/'.length))}`;
+  }
+  const path = target.replace(/\\/g, '/');
+  const cut = path.lastIndexOf('/');
+  if (cut < 0) return null;
+  const folder = path.slice(0, cut);
+  const name = path.slice(cut + 1);
+  if (folder !== '/uploads' && !chatUploadsDirs.includes(chatPathKey(folder))) return null;
+  if (!name || name.startsWith('.') || /[\u0000-\u001f]/.test(name)) return null;
+  if (imageOnly && !CHAT_IMAGE_EXT.test(name)) return null;
+  return { url: `/uploads/${encodeURIComponent(name)}`, name };
+}
+
+function chatImageNode(url, name, caption) {
+  const link = refImageLink(url, caption || name);
+  const img = link.querySelector('img');
+  img.addEventListener('load', () => {
+    const log = img.closest('.chat-log');
+    if (!log) return;
+    const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+    if (gap - img.offsetHeight < 80) log.scrollTop = log.scrollHeight;
+  });
+  img.addEventListener('error', () => {
+    link.replaceWith(el('span', { class: 'chat-image-missing' }, `Image unavailable: ${caption || name}`));
+  });
+  return el(
+    'span',
+    { class: 'chat-image' },
+    link,
+    caption ? el('span', { class: 'chat-image-caption' }, caption) : null
+  );
+}
+
+function chatCodeRanges(source) {
+  const ranges = [];
+  const pattern = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))|(`+)(?!`)[^\n]*?(?<!`)\2(?!`)/gm;
+  let match;
+  while ((match = pattern.exec(source))) ranges.push([match.index, match.index + match[0].length]);
+  return ranges;
+}
+
+function chatImageTokens(source) {
+  if (!source.includes('![')) return [];
+  const code = chatCodeRanges(source);
+  const tokens = [];
+  const pattern = /!\[([^\]\r\n]*)\]\([ \t]*((?:<[^>\r\n]+>[^)\r\n]*|(?:[^()\r\n]|\([^()\r\n]*\))+?))[ \t]*\)/g;
+  let match;
+  while ((match = pattern.exec(source))) {
+    const at = match.index;
+    if (code.some(([from, to]) => at >= from && at < to)) continue;
+    let target = match[2].trim();
+    if (target.startsWith('<') && target.includes('>')) target = target.slice(1, target.indexOf('>')).trim();
+    else target = target.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
+    const found = chatUploadUrl(target);
+    if (!found) continue;
+    const caption = match[1].trim();
+    let start = at;
+    let end = at + match[0].length;
+    // The image is its own block, so drop the line breaks that frame it.
+    const floor = tokens.length ? tokens[tokens.length - 1].end : 0;
+    while (start > floor && source[start - 1] === '\n') start -= 1;
+    while (end < source.length && source[end] === '\n') end += 1;
+    tokens.push({ type: 'block', start, end, node: () => chatImageNode(found.url, found.name, caption) });
+  }
+  return tokens;
+}
+
+// Split the attachment list the server appends to a human prompt off its text.
+function splitChatAttachments(source) {
+  const at = source.lastIndexOf(CHAT_ATTACH_HEADER);
+  if (at < 0 || (at > 0 && source.slice(at - 2, at) !== '\n\n')) return null;
+  const lines = source.slice(at + CHAT_ATTACH_HEADER.length).replace(/^\n/, '').split('\n');
+  const refs = [];
+  for (const line of lines) {
+    const match = /^- (.+?) \((image|file): (.*)\)$/.exec(line);
+    if (!match) return null;
+    const image = match[2] === 'image' ? chatUploadUrl(match[1]) : null;
+    const found = image || chatUploadUrl(match[1], false);
+    if (!found) return null;
+    refs.push({ kind: image ? 'image' : 'file', id: found.name, name: match[3] || found.name, url: found.url });
+  }
+  return refs.length ? { text: source.slice(0, at).replace(/\n+$/, ''), refs } : null;
+}
+
+function chatTurnBodyNode(text, handle, turn = {}) {
   const agent = handle && state.ownedMap ? state.ownedMap[handle] : null;
-  return renderRichText(text, 'chat-turn-body', projectVoiceNames(agent && agent.project, handle));
+  const names = projectVoiceNames(agent && agent.project, handle);
+  const source = String(text || '');
+  const human = turn.role === 'user' && turn.source === 'human';
+  if (turn.role !== 'assistant' && !human) return renderRichText(source, 'chat-turn-body', names);
+  const attached = human ? splitChatAttachments(source) : null;
+  const body = attached ? attached.text : source;
+  const node = renderRichText(body, 'chat-turn-body', names, chatImageTokens(body));
+  if (attached) {
+    const row = el('span', { class: 'chat-attached' });
+    for (const ref of attached.refs) {
+      if (ref.kind === 'image') {
+        row.appendChild(chatImageNode(ref.url, ref.name, ''));
+      } else {
+        row.appendChild(
+          el(
+            'a',
+            { class: 'ref-chip ref-link', href: ref.url, target: '_blank', rel: 'noopener', download: ref.name, title: `Open ${ref.name}` },
+            el('span', { class: 'ref-kind' }, 'file:'),
+            ref.name
+          )
+        );
+      }
+    }
+    node.appendChild(row);
+  }
+  return node;
 }
 
 function chatTurnNode(turn, handle) {
@@ -11736,7 +11896,7 @@ function chatTurnNode(turn, handle) {
       el('time', { class: 'chat-turn-time', datetime: turn.at, title: fullTime(turn.at) }, relativeTime(turn.at)),
       turn.tokens ? el('span', { class: 'chat-turn-meta' }, `${formatTokens(turn.tokens)} tokens`) : null
     ),
-    chatTurnBodyNode(turn.text || (role === 'assistant' ? '(no text reply)' : ''), handle)
+    chatTurnBodyNode(turn.text || (role === 'assistant' ? '(no text reply)' : ''), handle, turn)
   );
 }
 
@@ -12202,6 +12362,7 @@ async function fetchTurns(handle) {
   const data = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/history?after=${store.lastId}&limit=2000`);
   const turns = Array.isArray(data && data.turns) ? data.turns : [];
   const firstLoad = !store.loaded;
+  setChatUploadsDirs(data && data.uploads_dirs);
   if (turns.length) {
     store.turns.push(...turns);
     store.lastId = turns[turns.length - 1].id;

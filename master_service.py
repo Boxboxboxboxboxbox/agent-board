@@ -37,6 +37,7 @@ and ``per_project_max_agents``:
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -50,6 +51,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -1050,7 +1052,8 @@ def agent_first_prompt(
             f"dev room (#{room} unless there is a dedicated dev room) with a clear spec and end "
             f"your turn so an agent can pick it up. You are woken only when someone explicitly "
             f"references you as @{handle} or addresses a message to you; unaddressed asks, "
-            f"tasks, human posts and @everyone do not wake you. {OWNED_TURN_RULES}"
+            f"tasks, human posts and @everyone do not wake you. {board.MASTER_IMAGE_INSTRUCTIONS} "
+            f"{OWNED_TURN_RULES}"
         )
     else:
         intro = f"you are {handle} in #{room}, use board_inbox to read your messages. {OWNED_TURN_RULES}"
@@ -1165,6 +1168,185 @@ def _project_cwd(proj: dict[str, Any]) -> Path:
     if not cwd.is_dir():
         raise MasterServiceError(f"project folder is not a directory: {cwd}")
     return cwd
+
+
+# --------------------------------------------------------------------------- chat images
+
+CHAT_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+CHAT_IMAGE_MAX_PER_REPLY = 12
+CHAT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+_CHAT_IMAGE_RE = re.compile(
+    r"!\[([^\]\r\n]*)\]\([ \t]*((?:<[^>\r\n]+>[^)\r\n]*|(?:[^()\r\n]|\([^()\r\n]*\))+?))[ \t]*\)"
+)
+_CHAT_CODE_RE = re.compile(
+    r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*$|\Z)|(`+)(?!`)[^\n]*?(?<!`)\2(?!`)"
+)
+_CHAT_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')\s*$""")
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+class ChatImageError(ValueError):
+    pass
+
+
+def _sniff_image(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"BM") and len(data) > 26:
+        return ".bmp"
+    return ""
+
+
+def _chat_image_target(raw: str) -> str:
+    target = raw.strip()
+    if target.startswith("<") and ">" in target:
+        return target[1:target.index(">")].strip()
+    return _CHAT_TITLE_RE.sub("", target).strip()
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def chat_image_roots(project_root: Any) -> list[Path]:
+    """Folders a master agent may attach local images from."""
+    candidates = [Path(str(project_root or HERE)).expanduser(), Path(tempfile.gettempdir())]
+    if os.name == "posix":
+        candidates += [Path("/tmp"), Path("/var/tmp")]
+    roots: list[Path] = []
+    for candidate in candidates:
+        if not candidate.is_absolute():
+            candidate = HERE / candidate
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_dir() and resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _local_image_path(target: str, project_root: Path) -> Path:
+    if target.lower().startswith("file:"):
+        parsed = urlparse(target)
+        if parsed.netloc not in ("", "localhost"):
+            raise ChatImageError("only local files can be attached")
+        target = unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", target):
+            target = target[1:]
+    elif _URL_SCHEME_RE.match(target) and not re.match(r"^[A-Za-z]:[\\/]", target):
+        raise ChatImageError("remote images are not shown")
+    elif target.startswith("//"):
+        raise ChatImageError("remote images are not shown")
+    if not target or "\x00" in target:
+        raise ChatImageError("missing path")
+    path = Path(target).expanduser()
+    if not path.is_absolute():
+        path = project_root / path
+    if "%" in target and not path.exists():
+        decoded = Path(unquote(target)).expanduser()
+        path = decoded if decoded.is_absolute() else project_root / decoded
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        raise ChatImageError("file not found") from None
+
+
+def _read_chat_image(path: Path, roots: list[Path]) -> bytes:
+    if not any(_inside(path, root) for root in roots):
+        raise ChatImageError("only images in the project folder or temp folder can be attached")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise ChatImageError("file not found") from None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ChatImageError("not a file")
+        proc = f"/proc/self/fd/{handle.fileno()}"
+        if os.path.exists(proc):
+            opened = Path(os.path.realpath(proc))
+            if not any(_inside(opened, root) for root in roots):
+                raise ChatImageError("only images in the project folder or temp folder can be attached")
+        if info.st_size > CHAT_IMAGE_MAX_BYTES:
+            raise ChatImageError("image is over the 8 MB limit")
+        data = handle.read(CHAT_IMAGE_MAX_BYTES + 1)
+    if len(data) > CHAT_IMAGE_MAX_BYTES:
+        raise ChatImageError("image is over the 8 MB limit")
+    return data
+
+
+def store_chat_image(target: str, uploads: Path, project_root: Any) -> str:
+    """Copy a local image into uploads (or reuse one already there); return its stored name."""
+    uploads = Path(uploads)
+    if target.startswith("/uploads/"):
+        name = unquote(target[len("/uploads/"):])
+        if not name or "/" in name or "\\" in name or name.startswith("."):
+            raise ChatImageError("invalid uploads path")
+        stored = uploads / name
+        if stored.is_symlink() or not stored.is_file():
+            raise ChatImageError("no such image in uploads")
+        if not name.lower().endswith(CHAT_IMAGE_EXTS):
+            raise ChatImageError("not a supported image")
+        return name
+    root = Path(str(project_root or HERE)).expanduser()
+    if not root.is_absolute():
+        root = HERE / root
+    path = _local_image_path(target, root)
+    upload_root = uploads.resolve()
+    if path.parent == upload_root:
+        return store_chat_image(f"/uploads/{path.name}", uploads, project_root)
+    data = _read_chat_image(path, chat_image_roots(root))
+    ext = _sniff_image(data)
+    if not ext:
+        raise ChatImageError("not a PNG, JPEG, GIF, WebP or BMP image")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", path.stem).strip(".-")[:70] or "image"
+    name = f"{hashlib.sha256(data).hexdigest()[:12]}-{stem}{ext}"
+    dest = uploads / name
+    try:
+        uploads.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or not dest.is_file() or dest.read_bytes() != data:
+            fd, tmp = tempfile.mkstemp(prefix=".chat-", dir=uploads)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(data)
+                os.replace(tmp, dest)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+    except OSError as exc:
+        raise ChatImageError(f"could not save the image ({exc.strerror or exc})") from None
+    return name
+
+
+def attach_chat_images(text: str, uploads: Path, project_root: Any) -> str:
+    """Rewrite Markdown images in a master reply to point at copies in uploads."""
+    if not text or "![" not in text:
+        return text
+    code = [(m.start(), m.end()) for m in _CHAT_CODE_RE.finditer(text)]
+    count = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal count
+        if any(start <= match.start() < end for start, end in code):
+            return match.group(0)
+        count += 1
+        if count > CHAT_IMAGE_MAX_PER_REPLY:
+            return f"{match.group(0)} (image not shown: at most {CHAT_IMAGE_MAX_PER_REPLY} per reply)"
+        try:
+            name = store_chat_image(_chat_image_target(match.group(2)), uploads, project_root)
+        except ChatImageError as exc:
+            return f"{match.group(0)} (image not shown: {exc})"
+        return f"![{match.group(1)}](/uploads/{name})"
+
+    return _CHAT_IMAGE_RE.sub(replace, text)
 
 
 def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
@@ -2630,6 +2812,12 @@ class MasterService:
                 with self._lock:
                     self._mark_error(handle, message, now=now)
                 raise MasterServiceError(f"provider error from {handle}: {message}")
+
+            if role == "master":
+                try:
+                    reply = attach_chat_images(reply, self.board.HOME / "uploads", cwd)
+                except Exception as exc:  # noqa: BLE001 - never lose a reply over an image
+                    self.board.log(f"could not attach chat images for {handle}: {exc}")
 
             def finish(con):
                 con.execute(

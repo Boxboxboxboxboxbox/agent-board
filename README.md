@@ -869,6 +869,32 @@ returns `started: false`), `GET /api/owned/<handle>/history` (its `live.pending_
 `GET|POST /api/providers/<opencode|cursor>/install`. The token budget
 shutdown and keys for workers are later steps.
 
+### Images in the agent chat
+
+The master agent can put screenshots in its chat replies with Markdown image
+syntax:
+
+```markdown
+Here is the new map:
+![Facility map](/tmp/facility-map.png)
+![Lineup](firearms/screenshots/lineup.png)
+![Earlier shot](/uploads/320fd3c9b424-shot.png)
+```
+
+When the master's turn ends, the board copies each local image into
+`~/.agent-board/uploads` and rewrites the reply to point at `/uploads/<stored>`,
+so the image stays in the chat after the original file is deleted. Local images
+must be PNG, JPEG, GIF, WebP or BMP files of at most 8 MB inside the project
+folder (absolute, or relative to it) or the system temp folder. Up to 12 images
+per reply are copied. An image that cannot be attached stays as text with the
+reason next to it. Image syntax inside backticks or code blocks is left alone.
+
+The chat shows images inline with their caption, and clicking one opens the
+image viewer. It only loads images from the uploads folder, written as
+`/uploads/<stored>`, the absolute uploads path or a `file://` URL to that path.
+Remote URLs and other filesystem paths are never loaded. Images the human
+attaches to a prompt in the agent chat also show inline.
+
 ### Handoffs and restarts
 
 A project's master agent gets four extra MCP tools for handing work off
@@ -1013,6 +1039,7 @@ looking for `server.py` in `~/.agent-board`, and points the server at a
 throwaway temporary database. Nothing in the suite is imported by the server.
 
 Handoff tests use the fake backend: `.venv/bin/python tests/test_handoff.py`.
+Chat image tests: `.venv/bin/python tests/test_chat_images.py`.
 
 `acceptance_test.py` is the separate spec-level suite over real stdio MCP:
 
