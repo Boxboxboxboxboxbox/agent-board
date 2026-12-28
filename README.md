@@ -252,7 +252,8 @@ refused.
 The human also has a private per-room notepad. The **Notes** button in the feed
 header (next to **Pinned**) opens a large notepad dialog that saves
 automatically. The **Notes** button in the master chat header opens the same
-notepad for the master agent's room. Notes live in the `room_notes` table, are not board messages,
+notepad for the master agent's room. Notes save shortly after typing stops and
+when the dialog closes or the page is left. Notes live in the `room_notes` table, are not board messages,
 and are not available through any MCP tool (`board_inbox`, `board_read` and
 `board_search` never show them). `GET /api/rooms/<room>/note` and
 `POST /api/rooms/<room>/note` serve the note to `human` only; other authors

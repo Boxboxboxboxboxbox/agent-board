@@ -6176,117 +6176,234 @@ function renderMasterNotes(projectId) {
   if (dot) dot.hidden = !has;
 }
 
-function setNoteStatus(text) {
+const NOTE_AUTOSAVE_MS = 600;
+const NOTE_RETRY_MS = 5000;
+const NOTE_DRAFT_PREFIX = 'ab-note-draft:';
+let noteLoadToken = 0;
+let noteRecovery = Promise.resolve();
+
+function setNoteStatus(text, { error = false } = {}) {
   const status = $('#note-status');
-  if (status) status.textContent = text || '';
+  if (!status) return;
+  status.textContent = text || '';
+  status.classList.toggle('is-error', error);
+}
+
+function savedNoteStatus(body) {
+  return body.trim() ? 'Saved' : 'Notes save automatically';
+}
+
+// Unsaved text is kept in this browser until the board confirms it, so a
+// closed tab or a failed save does not lose it.
+function readNoteDraft(roomId) {
+  try {
+    return localStorage.getItem(NOTE_DRAFT_PREFIX + roomId);
+  } catch (err) {
+    return null;
+  }
+}
+
+function writeNoteDraft(roomId, body) {
+  try {
+    localStorage.setItem(NOTE_DRAFT_PREFIX + roomId, body);
+  } catch (err) {}
+}
+
+function clearNoteDraft(roomId, body) {
+  try {
+    if (localStorage.getItem(NOTE_DRAFT_PREFIX + roomId) === body) localStorage.removeItem(NOTE_DRAFT_PREFIX + roomId);
+  } catch (err) {}
+}
+
+function noteRoute(roomId) {
+  return `/api/rooms/${encodeURIComponent(roomId)}/note`;
+}
+
+async function postNote(roomId, body) {
+  const response = await api(noteRoute(roomId), {
+    method: 'POST',
+    body: { author: HUMAN, session: HUMAN_SESSION, body },
+  });
+  clearNoteDraft(roomId, body);
+  const saved = (response && response.data && response.data.body) || '';
+  rememberNoteState(roomId, Boolean(saved.trim()));
+  return saved;
+}
+
+function recoverNoteDrafts() {
+  const rooms = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(NOTE_DRAFT_PREFIX)) rooms.push(key.slice(NOTE_DRAFT_PREFIX.length));
+    }
+  } catch (err) {}
+  noteRecovery = Promise.all(rooms.map(async (roomId) => {
+    const body = readNoteDraft(roomId);
+    if (body === null) return;
+    try {
+      await postNote(roomId, body);
+    } catch (err) {
+      if (/does not exist/.test(err.message || '')) clearNoteDraft(roomId, body);
+    }
+  }));
+  return noteRecovery;
 }
 
 async function loadNote(roomId) {
-  const response = await api(
-    `/api/rooms/${encodeURIComponent(roomId)}/note?session=${encodeURIComponent(HUMAN_SESSION)}`
-  );
+  const response = await api(`${noteRoute(roomId)}?session=${encodeURIComponent(HUMAN_SESSION)}`);
   return (response && response.data && response.data.body) || '';
+}
+
+function cancelNoteTimer() {
+  if (state.noteTimer) window.clearTimeout(state.noteTimer);
+  state.noteTimer = null;
 }
 
 async function openNotesDialog(opener, roomId) {
   const dialog = $('#notes-dialog');
   const target = roomId || (currentRoom() && currentRoom().id);
-  if (!dialog || !target) return;
+  const input = $('#note-text');
+  if (!dialog || !target || !input || dialog.open) return;
+  const token = ++noteLoadToken;
   state.notesOpener = opener || document.activeElement;
   state.noteRoom = target;
   setNotesSubtitle(target);
   state.noteDirty = false;
-  const input = $('#note-text');
-  const saveBtn = $('#note-save-btn');
-  if (!input) return;
   input.value = '';
   input.disabled = true;
-  if (saveBtn) saveBtn.disabled = true;
   setNoteStatus('Loading…');
-  if (!dialog.open) dialog.showModal();
+  dialog.showModal();
   try {
+    await noteRecovery;
     const body = await loadNote(target);
-    if (state.noteRoom !== target) return;
-    input.value = body;
-    state.noteDirty = false;
-    setNoteStatus(body ? 'Saved' : '');
+    if (token !== noteLoadToken) return;
+    const draft = readNoteDraft(target);
+    input.value = draft === null ? body : draft;
+    input.disabled = false;
     rememberNoteState(target, Boolean(body.trim()));
-  } catch (err) {
-    if (state.noteRoom === target) setNoteStatus('Could not load');
-    showToast(err.message || 'Could not load the note.', 'error');
-  } finally {
-    if (state.noteRoom === target) {
-      input.disabled = false;
-      if (saveBtn) saveBtn.disabled = false;
+    if (draft !== null && draft !== body) {
+      state.noteDirty = true;
+      saveNote();
+    } else {
+      if (draft !== null) clearNoteDraft(target, draft);
+      setNoteStatus(savedNoteStatus(body));
     }
-    if (dialog.open) window.setTimeout(() => input.focus(), 0);
+    window.setTimeout(() => input.focus(), 0);
+  } catch (err) {
+    if (token !== noteLoadToken) return;
+    setNoteStatus(`Could not load the note: ${err.message || 'unknown error'}`, { error: true });
   }
 }
 
-function queueNoteSave(delay = 800) {
-  if (state.noteTimer) window.clearTimeout(state.noteTimer);
-  state.noteTimer = window.setTimeout(async () => {
+function queueNoteSave(delay = NOTE_AUTOSAVE_MS) {
+  cancelNoteTimer();
+  state.noteTimer = window.setTimeout(() => {
     state.noteTimer = null;
     if (state.noteSaving) {
-      queueNoteSave(300);
+      queueNoteSave(200);
       return;
     }
-    if (state.noteDirty) await saveNote({ silent: true });
+    if (state.noteDirty) saveNote();
   }, delay);
 }
 
-async function saveNote({ silent = false } = {}) {
+function handleNoteInput() {
+  const input = $('#note-text');
+  if (!state.noteRoom || !input || input.disabled) return;
+  state.noteDirty = true;
+  writeNoteDraft(state.noteRoom, input.value);
+  setNoteStatus('Unsaved changes');
+  queueNoteSave();
+}
+
+function saveNote() {
   if (state.noteSaving && state.notePromise) return state.notePromise;
   const roomId = state.noteRoom;
   const input = $('#note-text');
-  if (!roomId || !input) return false;
+  if (!roomId || !input) return Promise.resolve(false);
+  cancelNoteTimer();
   const body = input.value;
-  const saveBtn = $('#note-save-btn');
+  const token = noteLoadToken;
   state.noteSaving = true;
-  if (saveBtn) saveBtn.disabled = true;
   setNoteStatus('Saving…');
   const run = (async () => {
+    let ok = false;
     try {
-      const response = await api(`/api/rooms/${encodeURIComponent(roomId)}/note`, {
-        method: 'POST',
-        body: { author: HUMAN, session: HUMAN_SESSION, body },
-      });
-      const saved = (response && response.data && response.data.body) || '';
-      const has = Boolean(saved.trim());
-      rememberNoteState(roomId, has);
-      if (input.value === body) {
+      const saved = await postNote(roomId, body);
+      ok = true;
+      if (token === noteLoadToken && input.value === body) {
         state.noteDirty = false;
-        setNoteStatus(has ? 'Saved' : 'Cleared');
-        if (!silent) showToast(has ? 'Private note saved' : 'Private note cleared', 'success');
+        setNoteStatus(saved.trim() ? 'Saved' : 'Cleared');
       }
-      return true;
     } catch (err) {
-      setNoteStatus('Not saved');
-      showToast(err.message || 'Could not save the note.', 'error');
-      return false;
+      if (token === noteLoadToken) {
+        const reason = String(err.message || 'unknown error').replace(/\.+$/, '');
+        setNoteStatus(`Could not save the note: ${reason}. Retrying…`, { error: true });
+      }
     } finally {
       state.noteSaving = false;
       state.notePromise = null;
-      if (saveBtn) saveBtn.disabled = false;
-      if (state.noteDirty && !state.noteTimer) queueNoteSave(400);
+      if (token === noteLoadToken && state.noteDirty && !state.noteTimer) {
+        queueNoteSave(ok ? NOTE_AUTOSAVE_MS : NOTE_RETRY_MS);
+      }
     }
+    return ok;
   })();
   state.notePromise = run;
   return run;
 }
 
+async function flushNote() {
+  cancelNoteTimer();
+  while (state.noteDirty || state.noteSaving) {
+    const ok = await saveNote();
+    if (!ok) return false;
+  }
+  return true;
+}
+
 async function closeNotesDialog() {
   const dialog = $('#notes-dialog');
   if (!dialog || !dialog.open) return;
-  if (state.noteTimer) {
-    window.clearTimeout(state.noteTimer);
-    state.noteTimer = null;
-  }
-  while (state.noteDirty || state.noteSaving) {
-    const ok = await saveNote({ silent: true });
-    if (!ok) return;
-  }
+  if (!(await flushNote())) return;
   if (dialog.open) dialog.close();
+}
+
+function handleNotesClosed() {
+  cancelNoteTimer();
+  const roomId = state.noteRoom;
+  const input = $('#note-text');
+  if (roomId && input && state.noteDirty) {
+    const body = input.value;
+    writeNoteDraft(roomId, body);
+    const pending = state.notePromise || Promise.resolve();
+    noteRecovery = pending
+      .then(() => postNote(roomId, body))
+      .catch((err) => showToast(`Could not save the note: ${err.message || 'unknown error'}`, 'error'));
+  }
+  noteLoadToken += 1;
+  state.noteRoom = '';
+  state.noteDirty = false;
+  if (state.notesOpener && document.contains(state.notesOpener)) state.notesOpener.focus();
+  state.notesOpener = null;
+}
+
+function flushNoteOnLeave() {
+  const roomId = state.noteRoom;
+  const input = $('#note-text');
+  if (!roomId || !input || !state.noteDirty) return;
+  const body = input.value;
+  writeNoteDraft(roomId, body);
+  cancelNoteTimer();
+  try {
+    fetch(noteRoute(roomId), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ author: HUMAN, session: HUMAN_SESSION, body }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (err) {}
 }
 
 // --------------------------------------------------------------------------- message edit/delete + room directive
@@ -15793,33 +15910,21 @@ function bindEvents() {
   const notesDialog = $('#notes-dialog');
   $('#notes-open-btn').addEventListener('click', (event) => openNotesDialog(event.currentTarget));
   $('#notes-close').addEventListener('click', () => closeNotesDialog());
-  $('#note-save-btn').addEventListener('click', () => {
-    if (state.noteTimer) {
-      window.clearTimeout(state.noteTimer);
-      state.noteTimer = null;
-    }
-    saveNote();
-  });
-  $('#note-text').addEventListener('input', () => {
-    state.noteDirty = true;
-    setNoteStatus('Unsaved changes');
-    queueNoteSave();
-  });
+  $('#note-text').addEventListener('input', handleNoteInput);
   bindDialogBackdropClose(notesDialog, closeNotesDialog);
   notesDialog.addEventListener('cancel', (event) => {
     event.preventDefault();
     closeNotesDialog();
   });
-  notesDialog.addEventListener('close', () => {
-    if (state.noteTimer) {
-      window.clearTimeout(state.noteTimer);
-      state.noteTimer = null;
-    }
-    state.noteRoom = '';
-    state.noteDirty = false;
-    if (state.notesOpener && document.contains(state.notesOpener)) state.notesOpener.focus();
-    state.notesOpener = null;
+  notesDialog.addEventListener('close', handleNotesClosed);
+  window.addEventListener('pagehide', flushNoteOnLeave);
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && state.noteDirty) flushNote();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.noteDirty) flushNote();
+  });
+  recoverNoteDrafts();
 
   // feed search + filters
   const feedScroller = $('#message-scroll');

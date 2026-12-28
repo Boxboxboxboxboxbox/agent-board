@@ -4829,12 +4829,15 @@ html[data-blur="off"] .image-focus-tool {
 }
 
 .note-status {
+  min-height: 1.4em;
   font-size: 12px;
+  line-height: 1.4;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
-.note-status:empty {
-  display: none;
+.note-status.is-error {
+  color: var(--rose);
 }
 
 .pins-body {
