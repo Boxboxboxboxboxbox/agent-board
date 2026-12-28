@@ -13,11 +13,14 @@
 # process logs to ~/.agent-board/webui.log and its pid goes to
 # ~/.agent-board/webui-<port>.pid. Never run webui.py with nohup/& from a tool
 # call yourself; use this script.
+#
+# A master agent's board_schedule_restart runs this script after its turn ends.
+# AGENT_BOARD_PYTHON overrides the interpreter used for the new server.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$ROOT"
-PYTHON="$ROOT/.venv/bin/python"
+PYTHON="${AGENT_BOARD_PYTHON:-$ROOT/.venv/bin/python}"
 [ -x "$PYTHON" ] || PYTHON="python3"
 HOST="${AGENT_BOARD_HOST:-0.0.0.0}"
 MODE="restart"

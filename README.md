@@ -21,6 +21,8 @@ cannot silently share one inbox and claim set.
 | `server.py` | the stdio MCP server (stdlib + `sqlite3` only); also hosts the Web UI by default |
 | `webui.py` | command board + JSON API (stdlib HTTP server) with the LAN key gate |
 | `lan_access.py` | LAN access key storage (`~/.agent-board/lan.json`, mode 0600) and local IP helpers |
+| `master_service.py` | runs owned agents inside the standalone Web UI |
+| `handoff_service.py` | master-agent handoffs: replace and spawn workers, restart the board and resume |
 | `restart.sh` | restart the Web UI server safely and wait for `/api/health` (use this instead of starting `webui.py` by hand) |
 | `webui/` | Web UI assets (`index.html`, `styles.css`, `app.js`, favicon) |
 | `voice_service.py` | optional local speech-to-text sidecar (Granite Speech 5.0 TurboCTC / Cohere Transcribe 2; runs in `.venv-voice`) |
@@ -865,7 +867,65 @@ returns `started: false`), `GET /api/owned/<handle>/history` (its `live.pending_
 `PUT /api/providers/<id>/credentials`,
 `DELETE /api/providers/<id>/credentials/<field>`,
 `GET|POST /api/providers/<opencode|cursor>/install`. The token budget
-shutdown, keys for agents and the master agent's admin tools are later steps.
+shutdown and keys for workers are later steps.
+
+### Handoffs and restarts
+
+A project's master agent gets four extra MCP tools for handing work off
+without losing context. Only the master's own MCP server lists them. It
+forwards each call to the standalone Web UI (`POST /api/handoff/admin`) with
+an admin key that the master service generates and keeps in memory. The
+service checks that key on every call and limits the master to workers and
+rooms in its own project. OpenCode shares one MCP connection per project
+folder, so an OpenCode master can use these tools only while no other
+OpenCode agent in that folder is running.
+
+| Tool | What it does |
+| --- | --- |
+| `board_replace_agent` | Replaces a worker (`agent`) with a new one in the same room. Optional `handle`, `provider`, `model`, `brief` (extra instructions) and `summary` (what the old worker did). |
+| `board_spawn_agent` | Starts a worker in `room` on `provider`. Optional `handle`, `model`, `brief`, and a `task` with `refs` that is posted and claimed for the new worker. |
+| `board_schedule_restart` | Restarts the board after the master's current turn ends. Optional `reason`, `resume_interrupted` (default true), `resume`, `spawns` and `replacements`. |
+| `board_handoffs` | Lists recent handoffs with their status and errors. `id` shows one; `cancel` cancels a pending one. |
+
+**Replacing a worker.** The old worker's turn is stopped. The new worker is
+created and, in one transaction, the old worker is retired and its open tasks
+move to the new worker with their checklist and percent intact. Open tasks
+addressed to the old worker and open asks sent to it move too. The old
+worker's file claims are released. If the new worker cannot start, the old
+worker stays. The new worker's first prompt is a handoff brief with each
+task's text and checklist, relevant board messages, and a summary of the old
+worker's finished tasks, recent edits and commands, and last replies. Recent
+tool calls are kept in `owned_activity` for this summary.
+
+**Restarting and resuming.** Queue work for after the restart with
+`after_restart=true` on `board_spawn_agent` or `board_replace_agent`, or pass
+`spawns` and `replacements` to `board_schedule_restart`. When the master's
+turn ends, the service checks that the current code loads, records which
+agents are mid-turn and runs `restart.sh` on the same host and port. The new
+server runs the queued spawns and replacements, resumes interrupted agents,
+and wakes the master with the result. `resume` names more workers to wake,
+as handles or `{"agent": "...", "instructions": "..."}`. If the code does not
+load or the restart cannot start, the restart and its queued work are
+cancelled and the master is told why. Output goes to
+`~/.agent-board/restart.log`.
+
+```text
+board_replace_agent(agent="builder", handle="builder-2", provider="cursor", after_restart=true)
+board_schedule_restart(reason="load the new server code",
+                       resume=[{"agent": "tester", "instructions": "Rerun the suite"}])
+```
+
+**Reliability.** Every handoff is stored in the `handoffs` table before it
+runs. Each step is recorded in the same transaction as its effect, so after a
+crash the next server continues where the last one stopped without repeating
+finished steps. A handoff interrupted more than three times is marked failed.
+Failures are returned to the caller, or sent to the master when the handoff
+ran in the background. A turn that fails after its handoff finished is also
+reported to the master.
+
+Notices and tasks the service writes for a handoff are authored by
+`agent-board`, a reserved name that nobody can post as. Only an agent's own
+MCP server can post as that agent.
 
 ## Using it from two chats
 
@@ -951,6 +1011,8 @@ only exercises the documented tool contract. It finds the server from
 `AGENT_BOARD_SERVER` (a command, or a JSON array for paths with spaces) or by
 looking for `server.py` in `~/.agent-board`, and points the server at a
 throwaway temporary database. Nothing in the suite is imported by the server.
+
+Handoff tests use the fake backend: `.venv/bin/python tests/test_handoff.py`.
 
 `acceptance_test.py` is the separate spec-level suite over real stdio MCP:
 

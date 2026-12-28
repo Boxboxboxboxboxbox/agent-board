@@ -1457,15 +1457,26 @@ class MasterService:
         self._active: dict[str, dict[str, Any]] = {}
         # Handles running a master-chat git command right now.
         self._git_active: set[str] = set()
+        # Handles the wake loop leaves alone while a handoff owns them.
+        self._wake_hold: set[str] = set()
+        self._wake_paused = False
 
         def recover(con):
+            interrupted = [
+                row["handle"]
+                for row in con.execute("SELECT handle FROM owned_agents WHERE state = 'running'")
+            ]
             con.execute(
                 "UPDATE owned_agents SET state = 'stopped', stop_reason = 'service-down' "
                 "WHERE state = 'running'"
             )
+            return interrupted
 
         # A turn cannot survive a service restart: clear stale running rows.
-        self.board._write(recover)
+        self.interrupted_at_start = self.board._write(recover)
+        import handoff_service  # noqa: PLC0415
+
+        self.handoffs = handoff_service.HandoffManager(self, sys.modules[__name__])
 
     @staticmethod
     def _default_backend_factory(provider: str, settings: dict[str, Any]):
@@ -1553,6 +1564,8 @@ class MasterService:
         taken = {row["handle"] for row in con.execute("SELECT handle FROM owned_agents")}
         taken.update(row["author"] for row in con.execute("SELECT DISTINCT author FROM members"))
         taken.add("human")
+        taken.add(getattr(self.board, "SYSTEM_AUTHOR", "agent-board"))
+        taken.update(self.handoffs.reserved_handles(con))
         max_len = int(getattr(self.board, "AUTHOR_MAX", 64))
         if bare_first and prefix[:max_len] not in taken:
             return prefix[:max_len]
@@ -1642,6 +1655,9 @@ class MasterService:
         handle: Any = None,
         role: Any = "worker",
         wait_brief: bool = True,
+        *,
+        _replacing: str | None = None,
+        _on_insert: Callable[[Any, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         role = str(role or "worker").strip().lower()
         if role not in ("worker", "master"):
@@ -1691,12 +1707,14 @@ class MasterService:
             active_provider, active_project = self.board._read(
                 lambda con: (
                     con.execute(
-                        "SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND state != 'retired'",
-                        (provider_id,),
+                        "SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND state != 'retired' "
+                        "AND handle != ?",
+                        (provider_id, _replacing or ""),
                     ).fetchone()[0],
                     con.execute(
-                        "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired'",
-                        (project,),
+                        "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired' "
+                        "AND handle != ?",
+                        (project, _replacing or ""),
                     ).fetchone()[0],
                 )
             )
@@ -1715,7 +1733,7 @@ class MasterService:
             providers_map = load_providers(self.providers_file)
             if requested_handle is not None:
                 handle = requested_handle
-                if handle in ("human",) or self.board._read(
+                if handle in ("human", "agent-board") or self.board._read(
                     lambda con: bool(
                         con.execute("SELECT 1 FROM owned_agents WHERE handle = ?", (handle,)).fetchone()
                         or con.execute("SELECT 1 FROM members WHERE author = ?", (handle,)).fetchone()
@@ -1730,7 +1748,8 @@ class MasterService:
                 else:
                     handle = self.board._read(lambda con: self._next_handle(con, provider_id))
             settings, provider_creds = _provider_backend_settings(provider_id, providers_map)
-            settings.update(owned_agent_settings(self.board, handle, room))
+            mcp_servers = self._mcp_servers(handle, room, role, project)
+            settings.update({"handle": handle, "room": room, "mcpServers": mcp_servers})
             backend = self._make_backend(provider_id, settings)
             cwd = proj.get("root_path") or str(HERE)
             try:
@@ -1755,7 +1774,7 @@ class MasterService:
                     cwd,
                     name=handle,
                     model=model_id,
-                    mcp_servers=agent_mcp_servers(self.board, handle, room),
+                    mcp_servers=mcp_servers,
                     credentials=provider_creds,
                 )
                 provider_chat = str(getattr(agent, "agent_id", "") or "")
@@ -1790,6 +1809,8 @@ class MasterService:
                     ),
                 )
                 row = con.execute("SELECT * FROM owned_agents WHERE handle = ?", (handle,)).fetchone()
+                if _on_insert is not None:
+                    _on_insert(con, dict(row))
                 return dict(row)
 
             try:
@@ -1808,6 +1829,12 @@ class MasterService:
                     self.prompt_async(handle, brief_text, source="brief")
                 row = self._get_agent(handle)
             return row
+
+    def _mcp_servers(self, handle: str, room: str, role: str, project: str) -> dict[str, Any]:
+        servers = agent_mcp_servers(self.board, handle, room)
+        if role == "master":
+            servers["agent-board"]["env"].update(self.handoffs.admin_env(handle, project))
+        return servers
 
     def _check_prompt_text(self, text: Any) -> None:
         if not isinstance(text, str) or not text.strip():
@@ -2001,7 +2028,17 @@ class MasterService:
 
             self.board._write(clear)
 
-    def prompt_async(self, handle: Any, text: Any, source: str = "human") -> dict[str, Any]:
+    def prompt_async(
+        self,
+        handle: Any,
+        text: Any,
+        source: str = "human",
+        *,
+        _on_start: Callable[[Any], None] | None = None,
+        _on_done: Callable[[Exception | None], None] | None = None,
+        _on_sent: Callable[[], None] | None = None,
+        _retry: bool = False,
+    ) -> dict[str, Any]:
         """Start a prompt turn in the background; poll history() for the reply."""
         handle = self._norm(self.board._normalise_author, handle)
         self._check_prompt_text(text)
@@ -2016,7 +2053,10 @@ class MasterService:
             active_busy = active is not None and not active["done"].is_set()
             if active_busy or row["state"] == "running" or handle in self._waking:
                 raise MasterServiceError(f"owned agent {handle} is already running", 409)
-            if row["state"] == "stopped" and not _human_can_retry(row, source):
+            if row["state"] == "stopped" and not (
+                _human_can_retry(row, source)
+                or (_retry and (row.get("stop_reason") or "") in RETRYABLE_STOP_REASONS)
+            ):
                 reason = row.get("stop_reason") or "stopped"
                 raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
 
@@ -2036,15 +2076,24 @@ class MasterService:
             self._waking_cancel.discard(handle)
 
         def run():
+            failure: Exception | None = None
             try:
-                self.prompt(handle, text, source=source, _reserved=True)
+                extra: dict[str, Any] = {}
+                if _on_start is not None:
+                    extra["_on_start"] = _on_start
+                if _on_sent is not None:
+                    extra["_on_sent"] = _on_sent
+                self.prompt(handle, text, source=source, _reserved=True, **extra)
             except Exception as exc:  # noqa: BLE001 - recorded as an error turn
+                failure = exc
                 self.board.log(f"master service: prompt to {handle} failed: {exc}")
                 self._release_reservation(handle)
             finally:
                 with self._lock:
                     self._waking.discard(handle)
                     self._waking_cancel.discard(handle)
+                if _on_done is not None:
+                    _on_done(failure)
 
         threading.Thread(target=run, name=f"prompt-{handle}", daemon=True).start()
         return row
@@ -2221,6 +2270,9 @@ class MasterService:
             providers_map = load_providers(self.providers_file)
             settings, provider_creds = _provider_backend_settings(current["provider"], providers_map)
             settings.update(owned_agent_settings(self.board, handle, current["room"]))
+            settings["mcpServers"] = self._mcp_servers(
+                handle, current["room"], current["role"], current["project"]
+            )
             backend = self._backends.get(handle)
             if backend is None:
                 backend = self._make_backend(current["provider"], settings)
@@ -2260,7 +2312,7 @@ class MasterService:
                 str(cwd),
                 provider_chat,
                 model=current["model"],
-                mcp_servers=agent_mcp_servers(self.board, handle, current["room"]),
+                mcp_servers=settings["mcpServers"],
                 credentials=provider_creds,
             )
             run = agent.send(ask, model=current["model"])
@@ -2314,7 +2366,14 @@ class MasterService:
         )
 
     def prompt(
-        self, handle: Any, text: Any, source: str = "human", *, _reserved: bool = False
+        self,
+        handle: Any,
+        text: Any,
+        source: str = "human",
+        *,
+        _reserved: bool = False,
+        _on_start: Callable[[Any], None] | None = None,
+        _on_sent: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         handle = self._norm(self.board._normalise_author, handle)
         self._check_prompt_text(text)
@@ -2405,6 +2464,9 @@ class MasterService:
                     row["provider"], providers_map
                 )
                 settings.update(owned_agent_settings(self.board, handle, row["room"]))
+                settings["mcpServers"] = self._mcp_servers(
+                    handle, row["room"], row["role"], row["project"]
+                )
                 backend = self._make_backend(row["provider"], settings)
                 try:
                     problem = _invoke_backend(backend.validate, credentials=provider_creds)
@@ -2433,6 +2495,8 @@ class MasterService:
                     "SELECT 1 FROM owned_turns WHERE handle = ? LIMIT 1", (handle,)
                 ).fetchone() is None
                 con.execute("UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,))
+                if _on_start is not None:
+                    _on_start(con)
                 if not first:
                     self._record_turn(con, handle, "user", text, source=source)
                     return self._append_budget(text, budget_notice)
@@ -2460,6 +2524,7 @@ class MasterService:
             project = row["project"]
             provider_id = row["provider"]
             room = row["room"]
+            role = row["role"]
 
         # Provider turns can take minutes: never hold self._lock across them.
         try:
@@ -2483,13 +2548,15 @@ class MasterService:
                         cwd,
                         provider_chat,
                         model=model,
-                        mcp_servers=agent_mcp_servers(self.board, handle, room),
+                        mcp_servers=self._mcp_servers(handle, room, role, project),
                         credentials=provider_creds,
                     )
                     if active.get("cancel_requested"):
                         result = cancelled_result()
                     else:
                         run = agent.send(sent_text, model=model)
+                        if _on_sent is not None:
+                            _on_sent()
                         with self._lock:
                             active["run"] = run
                             cancel_now = bool(active.get("cancel_requested"))
@@ -2498,6 +2565,13 @@ class MasterService:
                         try:
                             result = self._consume_run(run, handle)
                         finally:
+                            live = self._live_state.get(handle) or {}
+                            self.handoffs.record_activity(
+                                handle,
+                                (result or {}).get("status") or "error",
+                                list(self._live_tools.get(handle) or []),
+                                "".join(live.get("reply") or []),
+                            )
                             self._live_tools.pop(handle, None)
                             self._live_state.pop(handle, None)
                 except MasterServiceError as exc:
@@ -2617,6 +2691,7 @@ class MasterService:
 
             updated = self.board._write(update)
             self._close_backend(handle)
+            self.handoffs.forget_key(handle)
             return updated
 
     def providers_public(self) -> dict[str, Any]:
@@ -2656,6 +2731,7 @@ class MasterService:
 
         self._wake_thread = threading.Thread(target=loop, name="master-wake", daemon=True)
         self._wake_thread.start()
+        self.handoffs.start(interval)
 
     def stop_wake_loop(self) -> None:
         self._wake_stop.set()
@@ -2674,11 +2750,13 @@ class MasterService:
     def wake_tick(self, *, background: bool = True) -> list[str]:
         """Wake every idle owned agent with due mail; returns the handles woken."""
         with self._lock:
+            if self._wake_paused:
+                return []
             agents = self.board._read(
                 lambda con: [
                     (dict(row), due_mail(con, dict(row), self._wake_seen.get(row["handle"], 0)))
                     for row in con.execute("SELECT * FROM owned_agents WHERE state = 'idle'")
-                    if row["handle"] not in self._waking
+                    if row["handle"] not in self._waking and row["handle"] not in self._wake_hold
                 ]
             )
             due_agents = [(agent, due) for agent, due in agents if due]
@@ -2738,6 +2816,7 @@ class MasterService:
                 self._waking_cancel.discard(handle)
 
     def close(self) -> None:
+        self.handoffs.stop()
         self.stop_wake_loop()
         with self._lock:
             for handle in list(self._backends):
@@ -2790,6 +2869,7 @@ class MasterService:
             "exec": None,
             "tools": tools,
             "started_at": time.time(),
+            "reply": reply_parts,
         }
         if handle:
             self._live_tools[handle] = tools

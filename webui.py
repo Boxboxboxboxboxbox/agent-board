@@ -62,6 +62,8 @@ LAN_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
 STALE_SOURCES = (
     "server.py",
     "webui.py",
+    "master_service.py",
+    "handoff_service.py",
     "lan_access.py",
     "git_service.py",
     "terminal_service.py",
@@ -1854,6 +1856,26 @@ class BoardHandler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, name="agent-board-webui-stop", daemon=True).start()
             return
 
+        if parts == ["api", "handoff", "admin"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            same_host = str(self.client_address[0]) == str(self.server.server_address[0])
+            if not (self._client_is_local() or same_host) or self.headers.get("Origin"):
+                raise ApiError(HTTPStatus.FORBIDDEN, "handoff calls come only from a local master agent")
+            service = self._owned()
+            master = load_master_service()
+            body = self._read_json()
+            try:
+                text, data = service.handoffs.admin_call(
+                    self.headers.get("X-Agent-Board-Admin-Key") or "",
+                    str(body.get("tool") or ""),
+                    body.get("args") if body.get("args") is not None else {},
+                )
+            except master.MasterServiceError as exc:
+                raise ApiError(getattr(exc, "status", 400), str(exc)) from None
+            self._send_json(HTTPStatus.OK, {"ok": True, "text": text, "data": data})
+            return
+
         if parts == ["api", "owned"]:
             master = load_master_service()
             service = getattr(self.server, "master", None)
@@ -3148,6 +3170,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         master = load_master_service().MasterService(board)
         httpd.master = master
+        master.handoffs.enable_admin(host, bound_port)
         master.start_wake_loop()
         board.log("master service ready for owned agents")
     except Exception:

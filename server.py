@@ -181,6 +181,31 @@ CREATE TABLE IF NOT EXISTS project_agent_links (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (project, handle)
 );
+CREATE TABLE IF NOT EXISTS handoffs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  master TEXT NOT NULL,               -- master agent that queued it
+  kind TEXT NOT NULL,                 -- 'replace' | 'spawn' | 'restart'
+  status TEXT NOT NULL,               -- see handoff_service.py
+  params TEXT NOT NULL,               -- JSON request
+  progress TEXT NOT NULL DEFAULT '{}', -- JSON record of finished steps
+  error TEXT,
+  restart_id INTEGER,                 -- restart job a queued spawn/replace waits for
+  instance TEXT,                      -- master service instance that last owned it
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoffs_status ON handoffs(status, id);
+CREATE TABLE IF NOT EXISTS owned_activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  handle TEXT NOT NULL,
+  at TEXT NOT NULL,
+  status TEXT NOT NULL,               -- how the turn ended, or 'running'
+  events TEXT NOT NULL DEFAULT '[]',  -- JSON list of tool call labels
+  partial TEXT                        -- assistant text of an unfinished turn
+);
+CREATE INDEX IF NOT EXISTS owned_activity_handle ON owned_activity(handle, id);
 """ + CLAIMS_TABLE
 
 # columns added after 1.0.0; the CLI creates the 1.0.0 shape, so add them lazily
@@ -313,6 +338,14 @@ OWNED_INSTRUCTIONS = (
     "path or a link, not the artifact."
 )
 OWNED_HIDDEN_TOOLS = frozenset({"board_wait"})
+# Author of notices the master service writes for handoffs. Nobody can post as it.
+SYSTEM_AUTHOR = "agent-board"
+MASTER_INSTRUCTIONS = (
+    " As the project's master agent you also have handoff tools: board_replace_agent "
+    "replaces a worker and briefs its successor, board_spawn_agent starts a worker, "
+    "board_schedule_restart restarts the board after your turn ends and resumes "
+    "interrupted agents, and board_handoffs shows or cancels queued handoffs."
+)
 
 
 def _is_owned_process() -> bool:
@@ -1553,6 +1586,8 @@ def _touch_member(
 ) -> dict:
     """Create the room and the membership if missing; mark the author as seen now."""
     now = _now_iso()
+    if author == SYSTEM_AUTHOR:
+        raise BoardError(f'author "{author}" is reserved for notices from the board itself')
     if _owned_handle_reserved(con, author):
         raise BoardError(
             f'author "{author}" is an owned agent handle; only its own MCP server can use it'
@@ -2471,7 +2506,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "SELECT handle FROM owned_agents WHERE state = 'retired'"
             )
         }
-        for author_name in removed | retired_owned:
+        for author_name in removed | retired_owned | {SYSTEM_AUTHOR}:
             authors.pop(author_name, None)
         # Owned agents are listed even before their first post, and their state
         # comes from the master service row rather than idle.py presence.
@@ -3103,6 +3138,7 @@ def board_projects(args: dict) -> tuple[str, dict]:
                     """,
                     (project["id"], project["id"]),
                 )
+                if item["author"] != SYSTEM_AUTHOR
             ]
             asks = [
                 dict(item)
@@ -3865,7 +3901,68 @@ def _apply_agent_env_defaults(name: str, args: dict) -> None:
         args["room"] = room
 
 
+# --------------------------------------------------------------------------- master handoff tools
+
+HANDOFF_TOOL_NAMES = ("board_replace_agent", "board_spawn_agent", "board_schedule_restart", "board_handoffs")
+
+
+def _master_admin() -> tuple[str, str] | None:
+    """(key, url) when this MCP process serves a live project master agent."""
+    key = (os.environ.get("AGENT_BOARD_ADMIN_KEY") or "").strip()
+    url = (os.environ.get("AGENT_BOARD_ADMIN_URL") or "").strip()
+    handle = (os.environ.get("AGENT_BOARD_HANDLE") or "").strip()
+    if not (key and url and handle):
+        return None
+    try:
+        row = _read(lambda con: con.execute(
+            "SELECT role, state FROM owned_agents WHERE handle = ?", (handle,)
+        ).fetchone())
+    except BoardError:
+        return None
+    # The row may not exist yet while the master is being spawned. The master
+    # service checks the key and the role again on every call.
+    if row is not None and (row["role"] != "master" or row["state"] == "retired"):
+        return None
+    return key, url
+
+
+def _forward_handoff(name: str, args: dict) -> tuple[str, dict]:
+    import urllib.error
+    import urllib.request
+
+    admin = _master_admin()
+    if admin is None:
+        raise BoardError(f"{name} is only available to a project's master agent")
+    key, url = admin
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"tool": name, "args": args}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Agent-Board-Admin-Key": key},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=120) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.loads(exc.read().decode("utf-8")).get("error")
+        except (ValueError, AttributeError):
+            message = None
+        raise BoardError(message or f"{name} failed with HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise BoardError(
+            f"{name} could not reach the board's master service ({exc}); "
+            "check board_handoffs before retrying"
+        ) from None
+    return str(data.get("text") or ""), data.get("data") or {}
+
+
 def call_tool(name, args) -> tuple[str, dict | None]:
+    if name in HANDOFF_TOOL_NAMES:
+        if not isinstance(args, dict):
+            raise BoardError(f"{name}: arguments must be an object")
+        return _forward_handoff(name, args)
     tools = {
         "board_join": board_join,
         "board_projects": board_projects,
@@ -4371,6 +4468,91 @@ TOOLS = [
 ]
 
 
+_REPLACE_PROPS = {
+    "agent": {"type": "string", "description": "Handle of the owned worker to replace."},
+    "handle": {"type": "string", "description": "Optional: handle for the new worker."},
+    "provider": {"type": "string", "description": "Optional: provider for the new worker; defaults to the old one's."},
+    "model": {"type": "string", "description": "Optional: model for the new worker; defaults to the old model on the same provider."},
+    "brief": {"type": "string", "description": "Optional: extra instructions for the new worker."},
+    "summary": {"type": "string", "description": "Optional: your summary of what the old worker had done."},
+}
+_SPAWN_PROPS = {
+    "room": {"type": "string", "description": "Room in your project for the new worker."},
+    "provider": {"type": "string", "description": "Provider id, e.g. cursor or opencode."},
+    "model": {"type": "string", "description": "Optional: model id."},
+    "handle": {"type": "string", "description": "Optional: handle for the new worker."},
+    "brief": {"type": "string", "description": "Optional: standing instructions."},
+    "task": {"type": "string", "description": "Optional: task text, posted in the room and claimed for the new worker."},
+    "refs": {"type": "array", "items": {"type": ["object", "string"]}, "description": "Optional: refs for the task."},
+}
+_AFTER_RESTART = {"type": "boolean", "description": "Queue this to run after your scheduled board restart."}
+
+HANDOFF_TOOLS = [
+    {
+        "name": "board_replace_agent",
+        "description": (
+            "Master agent only. Replace an owned worker in your project: start a new worker in the "
+            "same room, retire the old one, move its open tasks (with their checklists) to the new "
+            "worker and give it a handoff brief with the task text, progress, relevant board "
+            "messages and a summary of the old worker's work. Set after_restart=true to queue it "
+            "for your scheduled restart."
+        ),
+        "inputSchema": {"type": "object", "properties": {**_REPLACE_PROPS, "after_restart": _AFTER_RESTART},
+                        "required": ["agent"]},
+    },
+    {
+        "name": "board_spawn_agent",
+        "description": (
+            "Master agent only. Start a new owned worker in a room of your project, optionally with "
+            "a brief and a task. Set after_restart=true to queue it for your scheduled restart."
+        ),
+        "inputSchema": {"type": "object", "properties": {**_SPAWN_PROPS, "after_restart": _AFTER_RESTART},
+                        "required": ["room", "provider"]},
+    },
+    {
+        "name": "board_schedule_restart",
+        "description": (
+            "Master agent only. Restart the board after your current turn ends. Afterwards queued "
+            "spawns and replacements run, agents whose turns were interrupted resume, and you are "
+            "woken with the result. End your turn after calling this."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Optional: why the board is restarting."},
+                "resume_interrupted": {"type": "boolean", "description": "Resume agents whose turns the restart interrupts. Default true."},
+                "resume": {
+                    "type": "array",
+                    "description": "Optional: more workers to wake after the restart, as handles or {agent, instructions}.",
+                    "items": {"type": ["string", "object"]},
+                },
+                "spawns": {"type": "array", "description": "Optional: workers to spawn after the restart.",
+                           "items": {"type": "object", "properties": _SPAWN_PROPS, "required": ["room", "provider"]}},
+                "replacements": {"type": "array", "description": "Optional: workers to replace after the restart.",
+                                 "items": {"type": "object", "properties": _REPLACE_PROPS, "required": ["agent"]}},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "board_handoffs",
+        "description": (
+            "Master agent only. List your project's recent handoffs with their status and errors, "
+            "show one with id, or cancel a pending one with cancel=<id>."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Optional: show this handoff."},
+                "cancel": {"type": "integer", "description": "Optional: cancel this pending handoff."},
+                "limit": {"type": "integer", "description": "Max handoffs, default 10, max 50."},
+            },
+            "required": [],
+        },
+    },
+]
+
+
 # --------------------------------------------------------------------------- stdio loop
 
 def send(message: dict) -> None:
@@ -4437,6 +4619,8 @@ def handle(message: dict) -> None:
         requested = (message.get("params") or {}).get("protocolVersion")
         version = requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
         instructions = OWNED_INSTRUCTIONS if _is_owned_process() else INSTRUCTIONS
+        if _master_admin() is not None:
+            instructions += MASTER_INSTRUCTIONS
         if _RECOVERY_NOTE:
             instructions += (
                 "\n\nRECOVERY NOTICE: " + _RECOVERY_NOTE
@@ -4467,6 +4651,8 @@ def handle(message: dict) -> None:
         tools = TOOLS
         if _is_owned_process():
             tools = [tool for tool in TOOLS if tool["name"] not in OWNED_HIDDEN_TOOLS]
+            if _master_admin() is not None:
+                tools = tools + HANDOFF_TOOLS
         respond(mid, {"tools": tools})
         return
 

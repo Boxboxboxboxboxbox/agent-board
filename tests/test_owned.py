@@ -2329,7 +2329,9 @@ class WebApiTest(MasterServiceTestCase):
                 self.assertTrue(data["restart_needed"], data)
                 stale_files = [
                     "git_service.py",
+                    "handoff_service.py",
                     "lan_access.py",
+                    "master_service.py",
                     "server.py",
                     "terminal_service.py",
                     "voice_service.py",
