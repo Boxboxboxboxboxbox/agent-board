@@ -8157,16 +8157,8 @@ html[data-blur="off"] .brand-badge {
   overflow: hidden;
 }
 
-.master-dock .chat-turn {
-  max-width: min(78%, 760px);
-}
-
-.master-dock .chat-turn.is-system,
-.master-dock .chat-turn.is-error {
-  max-width: none;
-}
-
 .master-dock .chat-log {
+  --chat-card-max: min(78%, 760px);
   padding: 16px 18px;
 }
 
@@ -8241,6 +8233,7 @@ html[data-blur="off"] .brand-badge {
 }
 
 .chat-log {
+  --chat-card-max: 92%;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -8264,7 +8257,7 @@ html[data-blur="off"] .brand-badge {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-width: 92%;
+  max-width: var(--chat-card-max, 92%);
   padding: 9px 11px;
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -8435,10 +8428,11 @@ html[data-blur="off"] .brand-badge {
 .chat-live {
   display: flex;
   flex-direction: column;
-  align-self: stretch;
+  align-self: flex-start;
   gap: 6px;
+  width: 100%;
   min-width: 0;
-  max-width: 100%;
+  max-width: var(--chat-card-max, 92%);
 }
 
 .chat-live-pane {
