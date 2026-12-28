@@ -13,6 +13,7 @@ import importlib.util
 import os
 import sys
 import threading
+import weakref
 from typing import Any, Callable, Iterator
 
 from .base import (
@@ -60,6 +61,13 @@ def install_command() -> str:
 
 _INSTALL_LOCK = threading.Lock()
 _INSTALL_JOB: OpenCodeInstallJob | None = None
+
+# The Cursor SDK default client is process-wide, while MasterService keeps one
+# CursorBackend per owned agent. Track which live backends share it so one
+# backend closing or recycling its workspace does not drop the connection
+# another backend's turn is using.
+_CLIENT_LOCK = threading.RLock()
+_LIVE_BACKENDS: "weakref.WeakSet[CursorBackend]" = weakref.WeakSet()
 
 
 def start_install() -> dict[str, Any]:
@@ -339,6 +347,8 @@ class CursorBackend:
         self._context_windows: dict[str, int] = {}
         self._context_window: int | None = None
         self._mcp_servers: Any = None
+        self._live = False
+        self._ensure_live()
 
     def configure(self, settings: dict[str, Any]) -> None:
         key = settings.get("api_key") or settings.get("api-key")
@@ -395,7 +405,7 @@ class CursorBackend:
 
     def validate(self, credentials: Any = None) -> str | None:
         try:
-            from cursor_sdk import Cursor, close_default_client
+            from cursor_sdk import Cursor
         except ImportError:
             return "pip install cursor-sdk to use the Cursor provider"
         api_key = self._resolve_api_key(credentials)
@@ -426,11 +436,6 @@ class CursorBackend:
                     "https://cursor.com/dashboard/integrations"
                 )
             return f"could not verify Cursor API key: {exc}"
-        finally:
-            try:
-                close_default_client()
-            except Exception:  # noqa: BLE001
-                pass
         return None
 
     def default_model(self) -> str:
@@ -440,26 +445,60 @@ class CursorBackend:
     def api_key(self) -> str:
         return self._api_key
 
+    def _ensure_live(self) -> None:
+        with _CLIENT_LOCK:
+            if not self._live:
+                self._live = True
+                _LIVE_BACKENDS.add(self)
+
+    def _recycle_shared_client(self) -> None:
+        """Drop the process-wide client unless another live backend uses it."""
+        with _CLIENT_LOCK:
+            if any(
+                backend is not self and getattr(backend, "_live", False)
+                for backend in _LIVE_BACKENDS
+            ):
+                return
+            try:
+                from cursor_sdk import close_default_client
+
+                close_default_client()
+            except Exception:
+                pass
+
     def connect(self, cwd: str, *, no_settings: bool = False) -> None:
         target = os.path.abspath(cwd)
         self._no_settings = no_settings
+        self._ensure_live()
         if self._client_cwd and self._client_cwd != target:
-            self.close()
+            self._recycle_shared_client()
+            self._client_cwd = ""
         # Keep the process cwd untouched: one board process runs backends for
         # several projects.  LocalAgentOptions.cwd carries the directory.
         self._cwd = target
 
     def close(self) -> None:
-        try:
-            from cursor_sdk import close_default_client
+        with _CLIENT_LOCK:
+            if not self._live:
+                self._client_cwd = ""
+                return
+            self._live = False
+            _LIVE_BACKENDS.discard(self)
+            if not any(
+                getattr(backend, "_live", False) for backend in _LIVE_BACKENDS
+            ):
+                try:
+                    from cursor_sdk import close_default_client
 
-            close_default_client()
-        except Exception:
-            pass
+                    close_default_client()
+                except Exception:
+                    pass
         self._client_cwd = ""
 
     def set_cwd(self, cwd: str) -> None:
-        self.close()
+        self._ensure_live()
+        self._recycle_shared_client()
+        self._client_cwd = ""
         self.connect(cwd, no_settings=self._no_settings)
 
     def _bind_client_cwd(self, cwd: str) -> None:

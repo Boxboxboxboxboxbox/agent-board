@@ -1093,7 +1093,71 @@ class CursorBackendTest(unittest.TestCase):
         backend.configure({"api_key": "test-key"})
         self.assertIsNone(backend.validate())
         self.assertEqual(mod.Cursor.calls, ["test-key"])
+        # Validation shares the process-wide client; only close() releases it.
+        self.assertEqual(mod.closes, [])
+        backend.close()
         self.assertEqual(len(mod.closes), 1)
+
+    def test_validate_and_close_keep_shared_client_for_other_backend(self):
+        mod = self._install_fake_sdk()
+        first = create_backend(
+            "cursor", {"api_key": "first-key", "model": "composer-2"}
+        )
+        second = create_backend(
+            "cursor", {"api_key": "second-key", "model": "composer-2"}
+        )
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first.connect(self.cwd)
+        first.create(self.cwd, model="composer-2")
+        self.assertEqual(mod.closes, [])
+
+        # Validating a second Cursor backend must not drop the shared client.
+        self.assertIsNone(second.validate())
+        self.assertEqual(mod.closes, [])
+
+        second.connect(self.cwd)
+        second.create(self.cwd, model="composer-2")
+        # Closing one of two live backends must leave the shared client open.
+        second.close()
+        self.assertEqual(mod.closes, [])
+
+        # Closing the last live backend shuts the shared client down once.
+        first.close()
+        self.assertEqual(len(mod.closes), 1)
+        second.close()
+        self.assertEqual(len(mod.closes), 1)
+
+    def test_workspace_recycle_keeps_client_while_another_backend_is_live(self):
+        mod = self._install_fake_sdk()
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        first = create_backend(
+            "cursor", {"api_key": "shared-key", "model": "composer-2"}
+        )
+        second = create_backend(
+            "cursor", {"api_key": "shared-key", "model": "composer-2"}
+        )
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first.connect(self.cwd)
+        first.create(self.cwd, model="composer-2")
+        second.connect(self.cwd)
+        second.create(self.cwd, model="composer-2")
+        self.assertEqual(mod.closes, [])
+
+        # Recycling for another workspace must not cut off the live peer.
+        first.connect(other.name)
+        first.set_cwd(other.name)
+        self.assertEqual(mod.closes, [])
+
+        # Once the peer is gone, workspace recycling still resets the client.
+        second.close()
+        self.assertEqual(mod.closes, [])
+        first.set_cwd(other.name)
+        self.assertEqual(len(mod.closes), 1)
+        first.close()
+        self.assertEqual(len(mod.closes), 2)
 
     def test_validate_rejects_bad_key_and_lists_models(self):
         mod = self._install_fake_sdk()
