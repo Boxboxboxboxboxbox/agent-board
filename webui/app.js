@@ -5186,6 +5186,8 @@ function endLocalSegment(voice, local) {
     });
 }
 
+const VOICE_MAX_NOISE_FLOOR = 0.012;
+
 function handleLocalChunk(voice, local, samples) {
   if (voice.local !== local || local.stopped || !samples.length) return;
   const durationMs = (samples.length / 16000) * 1000;
@@ -5195,11 +5197,15 @@ function handleLocalChunk(voice, local, samples) {
     sum += v * v;
   }
   const rms = Math.sqrt(sum / samples.length);
-  if (local.calibrationFrames < 5) {
-    local.noiseFloor = local.calibrationFrames === 0 ? rms : Math.min(local.noiseFloor, rms);
-    local.calibrationFrames += 1;
+  // Someone already talking when the microphone opens would otherwise set the
+  // noise floor at speech level and never be heard. Keep lowering the floor
+  // and cap it below ordinary speech.
+  if (rms > 0) {
+    local.noiseFloor = local.noiseFloor ? Math.min(local.noiseFloor, rms) : rms;
   }
-  const threshold = Math.max(0.009, (local.noiseFloor || 0.004) * 3.0);
+  const gain = Math.max(1, (Number(state.voiceVolume) || 100) / 100);
+  const floor = Math.min(local.noiseFloor || 0.004, VOICE_MAX_NOISE_FLOOR * gain);
+  const threshold = Math.max(0.009, floor * 3.0);
   if (!local.current) {
     if (rms < threshold) return;
     local.current = { chunks: [], text: '', tentative: '', prevHyp: [], closed: false, done: false };
@@ -5211,7 +5217,7 @@ function handleLocalChunk(voice, local, samples) {
   const segment = local.current;
   segment.chunks.push(samples);
   local.segmentMs += durationMs;
-  const quiet = Math.max(0.006, (local.noiseFloor || 0.004) * 2.2);
+  const quiet = Math.max(0.006, floor * 2.2);
   if (rms < quiet) local.silenceMs += durationMs;
   else local.silenceMs = 0;
   if (local.silenceMs >= 750 || local.segmentMs >= 10000) {
@@ -5336,7 +5342,6 @@ async function startLocalDictation(voice, engine, attempt) {
     watchdog: null,
     stopTimer: null,
     noiseFloor: 0,
-    calibrationFrames: 0,
   };
   const inputEl = voice._input || null;
   voice.starting = null;
