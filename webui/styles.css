@@ -9676,6 +9676,10 @@ html[data-blur="off"] .brand-badge {
   border-bottom: 1px solid var(--border);
 }
 
+.git-remote-link {
+  overflow-wrap: normal;
+}
+
 .git-branch-chip {
   display: inline-flex;
   align-items: center;

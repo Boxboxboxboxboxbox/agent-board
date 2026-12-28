@@ -683,7 +683,7 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
   `POST /api/projects/<project>/terminal/run` route remains for scripts.
 - **Git manager:** the right panel is a VS Code-like git view for the project
   folder. The header shows a branch chip (branch, upstream, ahead/behind and
-  change count). Git status refreshes automatically every 5 seconds, when the
+  change count) and a link to the remote repository. Git status refreshes automatically every 5 seconds, when the
   window regains focus, when you leave the terminal and when a master turn ends. A scrollable and draggable commit node graph fills the top of
   the panel: lanes and nodes show branch topology, branch labels switch
   branches on click, remote labels are read-only, and clicking a commit opens
@@ -750,7 +750,7 @@ API endpoints (JSON):
 | `PATCH /api/projects/<project>` | edit a project's `name`, `purpose` (directive) or `root_path`; posts a notice in its rooms |
 | `POST /api/projects/<project>/open-folder` | open the project's `root_path` (or the board folder when unset) in the system file manager |
 | `DELETE /api/projects/<project>` | delete a project with all of its rooms, messages, members, notes and project claims |
-| `GET /api/projects/<project>/git/status` | git repo status: branch, upstream, ahead/behind, detached, configured user and changed files |
+| `GET /api/projects/<project>/git/status` | git repo status: branch, upstream, remote web link (credentials removed), ahead/behind, detached, configured user and changed files |
 | `GET /api/projects/<project>/git/branches` | local branches with current marker, upstream, ahead/behind, hash and subject |
 | `GET /api/projects/<project>/git/diff?path=<path>&staged=1` | unified diff for one file (staged or working tree) |
 | `POST /api/projects/<project>/git/stage` / `git/unstage` | stage or unstage `paths` |

@@ -10655,6 +10655,39 @@ function gitHelpNode(auth) {
   return box;
 }
 
+function gitRemoteLink(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href.replace(/\/+$/, '');
+  } catch (err) {
+    return '';
+  }
+}
+
+function renderGitMeta(meta, status, fallback) {
+  const remote = status && status.remote && typeof status.remote === 'object' ? status.remote : null;
+  const link = remote ? gitRemoteLink(remote.url) : '';
+  let text = fallback;
+  if (status && 'remote' in status) {
+    if (!remote) text = 'No remote repository';
+    else if (link) text = 'Repository at: ';
+    else text = `Remote ${remote.name || 'repository'} has no web link`;
+  }
+  const key = `${text}|${link}`;
+  if (meta.dataset.gitMeta === key) return;
+  meta.dataset.gitMeta = key;
+  meta.textContent = text;
+  if (link) {
+    meta.appendChild(el('a', { class: 'message-link git-remote-link', href: link, target: '_blank', rel: 'noopener noreferrer', title: `Open ${link}` }, link));
+  }
+}
+
 function renderGitPanelLegacy() {
   if (!state.controlOpen) return;
   const pid = state.controlProject;
@@ -10670,7 +10703,7 @@ function renderGitPanelLegacy() {
   }
   const status = git.status;
   const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
-  if (meta) meta.textContent = status && status.root ? `Repository at ${status.root}` : 'Branches, changes, commits and push/pull for this project.';
+  if (meta) renderGitMeta(meta, repo ? status : null, 'Branches, changes, commits and push/pull for this project.');
   const files = status && Array.isArray(status.files) ? status.files : [];
   if (chip) {
     if (repo && status) {
@@ -11113,7 +11146,7 @@ function renderGitPanel() {
   }
   const status = git.status;
   const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
-  if (meta) meta.textContent = status && status.root ? `Repository at ${status.root}` : 'Commit graph, changes and commits for this project.';
+  if (meta) renderGitMeta(meta, repo ? status : null, 'Commit graph, changes and commits for this project.');
   const files = status && Array.isArray(status.files) ? status.files : [];
   if (chip) {
     if (repo && status) {

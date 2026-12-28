@@ -14,6 +14,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 MAX_TERMINAL_OUTPUT = 64 * 1024
@@ -250,6 +251,84 @@ def _file_stats(cwd: Path, files: list[dict]) -> None:
         entry["staged_binary"] = stage["binary"]
 
 
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@/]+@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(?!//)(.+)$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$|^[0-9A-Fa-f:.]+$")
+
+
+def remote_web_url(raw: str) -> str:
+    """Turn a git remote URL into a browser link without credentials.
+
+    Returns "" when the remote has no web address, such as a local path.
+    """
+    url = (raw or "").strip()
+    if not url or any(ch.isspace() for ch in url):
+        return ""
+    scheme = "https"
+    port: int | None = None
+    if "://" in url:
+        try:
+            parts = urlsplit(url)
+            kind = parts.scheme.lower()
+            host = parts.hostname or ""
+            given_port = parts.port
+        except ValueError:
+            return ""
+        path = parts.path
+        if kind in ("http", "https"):
+            scheme = kind
+            port = given_port
+        elif kind not in ("ssh", "git", "git+ssh", "ssh+git"):
+            return ""
+    else:
+        match = _SCP_REMOTE_RE.match(url)
+        if not match:
+            return ""
+        host, path = match.group(1), match.group(2)
+        host = host.strip("[]")
+        # A single letter before the colon is a Windows drive.
+        if len(host) < 2:
+            return ""
+        path = path.split("?", 1)[0].split("#", 1)[0]
+    host = host.lower()
+    if not host or not _HOST_RE.match(host):
+        return ""
+    segments = [unquote(seg) for seg in path.split("/") if seg]
+    if not segments or any(seg in (".", "..") for seg in segments):
+        return ""
+    if segments[-1].lower().endswith(".git"):
+        segments[-1] = segments[-1][:-4]
+    if not segments[-1]:
+        return ""
+    if host == "ssh.dev.azure.com" and len(segments) == 4 and segments[0] == "v3":
+        host = "dev.azure.com"
+        segments = [segments[1], segments[2], "_git", segments[3]]
+    elif host == "ssh.github.com":
+        host = "github.com"
+    elif host == "altssh.gitlab.com":
+        host = "gitlab.com"
+    elif host == "altssh.bitbucket.org":
+        host = "bitbucket.org"
+    netloc = f"[{host}]" if ":" in host else host
+    if port and port != (443 if scheme == "https" else 80):
+        netloc += f":{port}"
+    return f"{scheme}://{netloc}/" + "/".join(quote(seg, safe="~") for seg in segments)
+
+
+def _remote_info(cwd: Path, upstream: str | None) -> dict | None:
+    proc = _git(cwd, "remote", timeout=20.0)
+    names = (proc.stdout or "").split() if proc.returncode == 0 else []
+    if not names:
+        return None
+    name = "origin" if "origin" in names else names[0]
+    if upstream:
+        tracked = [item for item in names if upstream.startswith(item + "/")]
+        if tracked:
+            name = max(tracked, key=len)
+    got = _git(cwd, "remote", "get-url", name, timeout=20.0)
+    raw = (got.stdout or "").strip() if got.returncode == 0 else ""
+    return {"name": name, "url": remote_web_url(raw)}
+
+
 def status(cwd: Path) -> dict:
     user = _user_identity(cwd)
     repo = is_repo(cwd)
@@ -267,6 +346,7 @@ def status(cwd: Path) -> dict:
         "root": str(cwd),
         "branch": branch,
         "upstream": upstream,
+        "remote": _remote_info(cwd, upstream),
         "ahead": ahead,
         "behind": behind,
         "detached": detached,
