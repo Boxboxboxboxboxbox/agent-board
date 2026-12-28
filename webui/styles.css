@@ -9425,6 +9425,7 @@ html[data-blur="off"] .brand-badge {
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   padding: 10px 12px 12px;
   background: transparent;
@@ -9480,6 +9481,12 @@ html[data-blur="off"] .brand-badge {
   text-overflow: ellipsis;
 }
 
+.terminal-bar-title #terminal-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .terminal-led {
   flex: none;
   width: 8px;
@@ -9515,7 +9522,6 @@ html[data-blur="off"] .brand-badge {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: 8px 6px 8px 10px;
   overflow: hidden;
   background: transparent;
   outline: none;
@@ -9526,8 +9532,11 @@ html[data-blur="off"] .brand-badge {
 }
 
 .terminal-stage .xterm {
+  box-sizing: border-box;
   width: 100%;
   height: 100%;
+  /* Padding lives here so the fit addon subtracts it. */
+  padding: 8px 6px 8px 10px;
   background: transparent !important;
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
@@ -10598,11 +10607,12 @@ button.git-ref-pill:hover:not(:disabled) {
     grid-template-rows: none;
   }
 
-  .control-master {
+  .control-master,
+  .git-panel.is-terminal {
     height: max(440px, calc(100dvh - var(--ab-titlebar-h, 0px) - 180px));
   }
 
-  .main:has(> .stale-banner:not([hidden]), > .offline-banner:not([hidden])) .control-master {
+  .main:has(> .stale-banner:not([hidden]), > .offline-banner:not([hidden])) :is(.control-master, .git-panel.is-terminal) {
     height: max(440px, calc(100dvh - var(--ab-titlebar-h, 0px) - 240px));
   }
 
@@ -10619,6 +10629,10 @@ button.git-ref-pill:hover:not(:disabled) {
 }
 
 @media (max-width: 640px) {
+  .control-terminal {
+    padding: 8px;
+  }
+
   .owned-room-access {
     flex-wrap: wrap;
   }

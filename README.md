@@ -668,16 +668,16 @@ sidebar (hash `#control=<project>`). It is the project-level command view:
   notes for the master agent's room.
 - **Terminal toggle:** the **Terminal** button in the Git manager header opens
   a real interactive terminal (a PTY shell started in the project folder, with
-  xterm.js for ANSI colors, cursor keys, resize and copy/paste) in place of the
-  master chat. The same button, or **Back to chat** in the terminal bar,
-  switches back to the master chat. Type commands directly, run interactive tools like
+  xterm.js for ANSI colors, cursor keys, resize and copy/paste) inside the Git
+  manager panel, while the master chat stays open beside it. The same button
+  then reads **Back to git** and returns to the git view. Type commands directly, run interactive tools like
   `vim`, `htop` or `ssh`, and use **Clear** or **Restart shell** in the
   terminal bar. The terminal sits on a semi-transparent black glass panel with
   backdrop blur and crisp white text. On Linux with GNOME Terminal, the
   server reads the default profile's foreground/background/cursor colors and
   its 16-color palette order from `gsettings` so the board terminal matches
   your GNOME terminal; elsewhere it falls back to a bright white-on-black
-  palette. The session stays alive while you switch chat/terminal and closes
+  palette. The session stays alive while you switch between git and the terminal and closes
   when you leave the control room; the legacy
   `POST /api/projects/<project>/terminal/run` route remains for scripts.
 - **Git manager:** the right panel is a VS Code-like git view for the project

@@ -28,6 +28,7 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.7-3.8L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.7 3.8L20 15"/><path d="M20 20v-5h-5"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="7" r="2.5"/><path d="M6 7.5v9M18 9.5c0 4-6 3.5-10.5 7.5"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2A5 5 0 0 0 12 4l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20l1.2-1.2"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
@@ -587,20 +588,6 @@
               <p class="hint master-git-hint">Type <code>push</code> or <code>pull</code> to sync git in the project folder.</p>
               <p class="form-error master-error" id="master-error" role="alert" hidden></p>
             </div>
-            <div class="control-terminal" id="control-terminal" hidden>
-              <div class="terminal-shell" id="terminal-shell">
-                <div class="terminal-bar">
-                  <span class="terminal-bar-title"><span class="terminal-led" id="terminal-led" aria-hidden="true"></span><span id="terminal-status">Shell</span></span>
-                  <div class="terminal-bar-actions">
-                    <button class="btn btn-ghost btn-small" id="terminal-clear" type="button" title="Clear the terminal screen">Clear</button>
-                    <button class="btn btn-ghost btn-small" id="terminal-restart" type="button" title="Start a new shell in this project folder">Restart shell</button>
-                    <button class="btn btn-ghost btn-small" id="terminal-back" type="button" title="Back to master chat">Back to chat</button>
-                  </div>
-                </div>
-                <div class="terminal-stage" id="terminal-stage" role="application" aria-label="Interactive terminal" tabindex="0"></div>
-                <p class="form-error control-terminal-error" id="terminal-error" role="alert" hidden></p>
-              </div>
-            </div>
           </section>
           <section class="panel git-panel" id="git-panel" aria-labelledby="git-title">
             <div class="panel-head compact control-git-head">
@@ -613,13 +600,26 @@
                 <p class="master-dock-meta" id="git-meta">Branches, changes, commits and push/pull for this project.</p>
               </div>
               <div class="git-head-actions">
-                <button class="btn btn-secondary btn-small" id="control-terminal-toggle" type="button" aria-pressed="false" aria-controls="control-terminal" title="Switch between master chat and terminal">
+                <button class="btn btn-secondary btn-small" id="control-terminal-toggle" type="button" aria-pressed="false" aria-controls="control-terminal" title="Switch between git and terminal">
                   <svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"></use></svg>
                   <span id="control-terminal-toggle-label">Terminal</span>
                 </button>
               </div>
             </div>
             <div class="git-body" id="git-body"></div>
+            <div class="control-terminal" id="control-terminal" hidden>
+              <div class="terminal-shell" id="terminal-shell">
+                <div class="terminal-bar">
+                  <span class="terminal-bar-title"><span class="terminal-led" id="terminal-led" aria-hidden="true"></span><span id="terminal-status">Shell</span></span>
+                  <div class="terminal-bar-actions">
+                    <button class="btn btn-ghost btn-small" id="terminal-clear" type="button" title="Clear the terminal screen">Clear</button>
+                    <button class="btn btn-ghost btn-small" id="terminal-restart" type="button" title="Start a new shell in this project folder">Restart shell</button>
+                  </div>
+                </div>
+                <div class="terminal-stage" id="terminal-stage" role="application" aria-label="Interactive terminal" tabindex="0"></div>
+                <p class="form-error control-terminal-error" id="terminal-error" role="alert" hidden></p>
+              </div>
+            </div>
           </section>
         </div>
       </section>

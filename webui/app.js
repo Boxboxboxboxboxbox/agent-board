@@ -196,7 +196,7 @@ const state = {
   controlOpen: false,
   controlProject: '',
   controlSig: '',
-  controlMode: 'chat',
+  controlMode: 'git',
   externalProject: '',
   externalAgents: null,
   externalDisconnected: null,
@@ -9244,7 +9244,7 @@ function openSwarm(projectId, { focus = true } = {}) {
     state.controlSig = '';
     stopMasterPoll();
     closeTerminalSession();
-    state.controlMode = 'chat';
+    state.controlMode = 'git';
     applyControlPanelMode();
     applyControlView();
   }
@@ -9294,12 +9294,25 @@ function applyControlPanelMode() {
   const toggle = $('#control-terminal-toggle');
   if (toggle) {
     toggle.setAttribute('aria-pressed', terminal ? 'true' : 'false');
-    toggle.title = terminal ? 'Back to master chat' : 'Switch to terminal';
+    toggle.title = terminal ? 'Back to git' : 'Switch to terminal';
   }
   const label = $('#control-terminal-toggle-label');
-  if (label) label.textContent = terminal ? 'Back to chat' : 'Terminal';
+  if (label) label.textContent = terminal ? 'Back to git' : 'Terminal';
   const toggleIcon = toggle ? toggle.querySelector('use') : null;
-  if (toggleIcon) toggleIcon.setAttribute('href', terminal ? '#i-chat' : '#i-terminal');
+  if (toggleIcon) toggleIcon.setAttribute('href', terminal ? '#i-branch' : '#i-terminal');
+  const panel = $('#git-panel');
+  if (panel) panel.classList.toggle('is-terminal', terminal);
+  const body = $('#git-body');
+  if (body) {
+    if (terminal && !body.hidden) {
+      const viewport = $('#git-graph-viewport');
+      if (viewport) {
+        state.git.graphScrollTop = viewport.scrollTop;
+        state.git.graphScrollLeft = viewport.scrollLeft;
+      }
+    }
+    body.hidden = terminal;
+  }
   const term = $('#control-terminal');
   if (term) term.hidden = !terminal;
 }
@@ -9341,7 +9354,7 @@ function openControl(projectId, { focus = true } = {}) {
   setHashLocation(`#control=${encodeURIComponent(pid)}`, { push: true });
   if (changed) {
     state.controlSig = '';
-    state.controlMode = 'chat';
+    state.controlMode = 'git';
     state.masterNoteRoom = '';
     closeTerminalSession();
     if (state.masterExtras) state.masterExtras.reset();
@@ -9370,7 +9383,7 @@ function closeControl() {
   stopGitPoll();
   stopMasterPoll();
   closeTerminalSession();
-  state.controlMode = 'chat';
+  state.controlMode = 'git';
   applyControlPanelMode();
   applyControlView();
   const room = state.selectedRoom || readHashRoom();
@@ -10136,7 +10149,9 @@ async function ensureTerminalSession() {
     const shellName = String(data.shell || 'shell').split('/').pop();
     const cwd = data.cwd ? ` · ${data.cwd}` : '';
     setTerminalStatus(`${shellName}${cwd}`, 'live');
-    focusTerminal();
+    fitTerminal();
+    const active = document.activeElement;
+    if (!active || active === document.body || (active.closest && active.closest('#git-panel'))) focusTerminal();
     if (state.controlMode === 'terminal' && state.controlOpen) resumeTerminalPoll();
   } catch (err) {
     ui.starting = false;
@@ -10166,28 +10181,30 @@ function renderTerminal() {
 }
 
 function showTerminalPanel(terminal) {
-  state.controlMode = terminal ? 'terminal' : 'chat';
+  state.controlMode = terminal ? 'terminal' : 'git';
+  if (!terminal) {
+    pauseTerminalPoll();
+    renderGitPanel();
+  }
   applyControlPanelMode();
-  const pid = state.controlProject;
-  if (pid) renderMasterDock(pid);
   if (terminal) {
     ensureTerminalSession();
     fitTerminal();
-    const dock = $('.control-master');
-    if (dock) {
+    const panel = $('#git-panel');
+    if (panel && panel.getBoundingClientRect().bottom > window.innerHeight) {
       const topbar = $('.topbar');
       const sticky = topbar && getComputedStyle(topbar).position === 'sticky' ? topbar.getBoundingClientRect().bottom : 0;
-      dock.style.scrollMarginTop = `${Math.max(0, sticky) + 12}px`;
-      if (dock.getBoundingClientRect().top < sticky) dock.scrollIntoView({ block: 'start' });
+      panel.style.scrollMarginTop = `${Math.max(0, sticky) + 12}px`;
+      panel.scrollIntoView({ block: 'start' });
     }
     focusTerminal();
   } else {
-    pauseTerminalPoll();
+    const viewport = $('#git-graph-viewport');
+    if (viewport) {
+      viewport.scrollTop = state.git.graphScrollTop || 0;
+      viewport.scrollLeft = state.git.graphScrollLeft || 0;
+    }
     pollGit();
-    window.setTimeout(() => {
-      const input = $('#master-input');
-      if (input) input.focus();
-    }, 0);
   }
 }
 
@@ -10967,7 +10984,7 @@ function renderGitPanel() {
   if (!body) return;
   const git = state.git;
   const previousViewport = $('#git-graph-viewport');
-  if (previousViewport) {
+  if (previousViewport && previousViewport.clientHeight) {
     git.graphScrollTop = previousViewport.scrollTop;
     git.graphScrollLeft = previousViewport.scrollLeft;
   }
@@ -12491,14 +12508,13 @@ function syncMasterStop(master) {
 
 function renderMasterDock(projectId) {
   const master = projectMaster(projectId);
-  const terminalMode = state.controlMode === 'terminal';
   const empty = $('#master-empty');
   const chat = $('#master-chat');
   const meta = $('#master-dock-meta');
   const stateSlot = $('#master-dock-state');
   renderMasterNotes(projectId);
-  if (empty) empty.hidden = Boolean(master) || terminalMode;
-  if (chat) chat.hidden = !master || terminalMode;
+  if (empty) empty.hidden = Boolean(master);
+  if (chat) chat.hidden = !master;
   if (stateSlot) clear(stateSlot);
   if (!master) {
     const stop = $('#master-stop');
@@ -14783,8 +14799,6 @@ function bindSwarmEvents() {
   if (controlToggle) {
     controlToggle.addEventListener('click', () => showTerminalPanel(state.controlMode !== 'terminal'));
   }
-  const terminalBack = $('#terminal-back');
-  if (terminalBack) terminalBack.addEventListener('click', () => showTerminalPanel(false));
   const masterNotes = $('#master-notes-btn');
   if (masterNotes) {
     masterNotes.addEventListener('click', (event) => {
