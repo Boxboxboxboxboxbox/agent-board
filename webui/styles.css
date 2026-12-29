@@ -6060,6 +6060,10 @@ html[data-blur="off"] .image-focus-tool {
   cursor: not-allowed;
 }
 
+.owned-restart-btn {
+  color: var(--accent);
+}
+
 /* Provider manager + provider settings */
 
 .providers-top-grid {

@@ -443,16 +443,10 @@ class HandoffManager:
         if not allowed:
             raise self._error(f"provider {provider} has no allowed models")
         skip = replacing or ""
-        active_provider = con.execute(
-            "SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND state != 'retired' AND handle != ?",
-            (provider, skip),
-        ).fetchone()[0]
         active_project = con.execute(
             "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired' AND handle != ?",
             (project, skip),
         ).fetchone()[0]
-        if active_provider >= cfg["max_agents"]:
-            raise self._error(f"provider {provider} is at its limit ({active_provider}/{cfg['max_agents']} owned agents)")
         if active_project >= limits["per_project_max_agents"]:
             raise self._error(
                 f"project {project} is at its limit ({active_project}/{limits['per_project_max_agents']} owned agents)"

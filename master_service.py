@@ -979,7 +979,7 @@ def snapshot(
             row["provider"]: int(row["count"] or 0)
             for row in con.execute(
                 "SELECT provider, COUNT(*) AS count FROM owned_agents "
-                "WHERE state != 'retired' GROUP BY provider"
+                "WHERE state = 'running' GROUP BY provider"
             )
         }
         return rows, active
@@ -1787,6 +1787,51 @@ class MasterService:
 
         return self.board._read(work)
 
+    def _provider_busy_count(self, provider_id: str, exclude: str = "") -> int:
+        """How many owned agents of this provider currently hold a busy slot."""
+        exclude = str(exclude or "")
+
+        def work(con):
+            handles = {
+                row["handle"]
+                for row in con.execute(
+                    "SELECT handle FROM owned_agents WHERE provider = ? AND state = 'running'",
+                    (provider_id,),
+                )
+            }
+            for handle, active in self._active.items():
+                if active is not None and not active["done"].is_set():
+                    handles.add(handle)
+            handles.update(self._waking)
+            if exclude:
+                handles.discard(exclude)
+            if not handles:
+                return 0
+            placeholders = ",".join("?" for _ in handles)
+            return con.execute(
+                f"SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND handle IN ({placeholders})",
+                (provider_id, *handles),
+            ).fetchone()[0]
+
+        return int(self.board._read(work) or 0)
+
+    def _require_concurrent_slot(self, row: dict[str, Any]) -> None:
+        """Refuse a new busy turn when this provider is already at max_agents."""
+        provider_id = str(row.get("provider") or "")
+        limits = self.board._read(load_limits)
+        cfg = limits["providers"].get(provider_id) or {"max_agents": 0}
+        limit = int(cfg.get("max_agents") or 0)
+        if limit <= 0:
+            raise MasterServiceError(
+                f"provider {provider_id} allows no owned agents (max_agents is 0)"
+            )
+        busy = self._provider_busy_count(provider_id, exclude=str(row.get("handle") or ""))
+        if busy >= limit:
+            raise MasterServiceError(
+                f"Reached max concurrent agents for {provider_id} ({busy}/{limit})",
+                409,
+            )
+
     def _make_backend(self, provider: str, settings: dict[str, Any]):
         try:
             return self._backend_factory(provider, settings)
@@ -1907,30 +1952,21 @@ class MasterService:
                 raise MasterServiceError(f"provider {provider_id} is disabled")
             if provider_cfg["max_agents"] <= 0:
                 raise MasterServiceError(f"provider {provider_id} allows no owned agents (max_agents is 0)")
-            active_provider, active_project = self.board._read(
-                lambda con: (
-                    con.execute(
-                        "SELECT COUNT(*) FROM owned_agents WHERE provider = ? AND state != 'retired' "
-                        "AND handle != ?",
-                        (provider_id, _replacing or ""),
-                    ).fetchone()[0],
-                    con.execute(
-                        "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired' "
-                        "AND handle != ?",
-                        (project, _replacing or ""),
-                    ).fetchone()[0],
-                )
+            active_project = self.board._read(
+                lambda con: con.execute(
+                    "SELECT COUNT(*) FROM owned_agents WHERE project = ? AND state != 'retired' "
+                    "AND handle != ?",
+                    (project, _replacing or ""),
+                ).fetchone()[0]
             )
-            if active_provider >= provider_cfg["max_agents"]:
-                raise MasterServiceError(
-                    f"provider {provider_id} is at its limit "
-                    f"({active_provider}/{provider_cfg['max_agents']} owned agents)"
-                )
             if active_project >= limits["per_project_max_agents"]:
                 raise MasterServiceError(
                     f"project {project} is at its limit "
                     f"({active_project}/{limits['per_project_max_agents']} owned agents)"
                 )
+            if brief_text.strip():
+                # A brief starts a busy turn immediately, so it needs a slot.
+                self._require_concurrent_slot({"provider": provider_id, "handle": _replacing or ""})
 
             # Refuses insecure providers.toml / legacy secrets without keyring before work.
             providers_map = load_providers(self.providers_file)
@@ -2264,12 +2300,14 @@ class MasterService:
             ):
                 reason = row.get("stop_reason") or "stopped"
                 raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+            self._require_concurrent_slot(row)
 
             # Reserve the turn synchronously so /api/owned reports running for
             # the whole turn, including before the prompt thread starts.
             def reserve(con):
                 con.execute(
-                    "UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,)
+                    "UPDATE owned_agents SET state = 'running', last_error = NULL WHERE handle = ?",
+                    (handle,),
                 )
                 reserved = con.execute(
                     "SELECT * FROM owned_agents WHERE handle = ?", (handle,)
@@ -2658,6 +2696,7 @@ class MasterService:
                 if row["state"] == "stopped" and not _human_can_retry(row, source):
                     reason = row.get("stop_reason") or "stopped"
                     raise MasterServiceError(f"owned agent {handle} is stopped ({reason}); resume it first")
+                self._require_concurrent_slot(row)
 
             proj = self._project_and_room(row["project"], row["room"])
             cwd = proj.get("root_path") or str(HERE)
@@ -2699,7 +2738,10 @@ class MasterService:
                 first = con.execute(
                     "SELECT 1 FROM owned_turns WHERE handle = ? LIMIT 1", (handle,)
                 ).fetchone() is None
-                con.execute("UPDATE owned_agents SET state = 'running' WHERE handle = ?", (handle,))
+                con.execute(
+                    "UPDATE owned_agents SET state = 'running', last_error = NULL WHERE handle = ?",
+                    (handle,),
+                )
                 if _on_start is not None:
                     _on_start(con)
                 if not first:
@@ -2882,6 +2924,45 @@ class MasterService:
                     self._active.pop(handle, None)
                 active["done"].set()
 
+    def restart(self, handle: Any) -> dict[str, Any]:
+        """Revive a stopped owned agent so the wake loop can pick up mail.
+
+        Clears ``stop_reason`` and ``last_error`` and sets ``state='idle'``.
+        Does not interrupt a running turn. Retired agents stay gone.
+        """
+        handle = self._norm(self.board._normalise_author, handle)
+        with self._lock:
+            row = self._get_agent(handle)
+            if row["state"] == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            active = self._active.get(handle)
+            active_busy = active is not None and not active["done"].is_set()
+            if active_busy or row["state"] == "running" or handle in self._waking:
+                raise MasterServiceError(
+                    f"owned agent {handle} is already running", 409
+                )
+            if row["state"] != "idle":
+
+                def revive(con):
+                    con.execute(
+                        "UPDATE owned_agents SET state = 'idle', stop_reason = NULL, "
+                        "last_error = NULL WHERE handle = ? AND state = 'stopped'",
+                        (handle,),
+                    )
+                    updated = con.execute(
+                        "SELECT * FROM owned_agents WHERE handle = ?", (handle,)
+                    ).fetchone()
+                    return dict(updated)
+
+                row = self.board._write(revive)
+                if row["state"] != "idle":
+                    raise MasterServiceError(
+                        f"owned agent {handle} could not be restarted", 409
+                    )
+        # Pick up unread mail now instead of waiting for the next poll.
+        self.wake_tick(background=True)
+        return self.agent_view(self._get_agent(handle))
+
     def retire(self, handle: Any, by: str = "human") -> dict[str, Any]:
         handle = self._norm(self.board._normalise_author, handle)
         stop_reason = "human" if str(by or "human") == "human" else "master"
@@ -2981,8 +3062,27 @@ class MasterService:
             self._budget_blocked = False
             woken = []
             handles = []
+            limits = self.board._read(load_limits)
             for agent, due in due_agents:
                 handle = agent["handle"]
+                provider_id = str(agent.get("provider") or "")
+                cfg = limits["providers"].get(provider_id) or {"max_agents": 0}
+                limit = int(cfg.get("max_agents") or 0)
+                busy = self._provider_busy_count(provider_id)
+                if limit <= 0 or busy >= limit:
+                    message = (
+                        f"Reached max concurrent agents for {provider_id} ({busy}/{limit})"
+                        if limit > 0
+                        else f"provider {provider_id} allows no owned agents (max_agents is 0)"
+                    )
+                    if (agent.get("last_error") or "") != message:
+                        self.board._write(
+                            lambda con, wake_handle=handle, error=message: con.execute(
+                                "UPDATE owned_agents SET last_error = ? WHERE handle = ? AND state = 'idle'",
+                                (error, wake_handle),
+                            )
+                        )
+                    continue
                 self._wake_seen[handle] = max(row["seq"] for row in due)
                 self._waking.add(handle)
                 self._waking_cancel.discard(handle)
@@ -2999,7 +3099,7 @@ class MasterService:
                 def reserve_wakes(con):
                     for wake_handle in handles:
                         con.execute(
-                            "UPDATE owned_agents SET state = 'running' "
+                            "UPDATE owned_agents SET state = 'running', last_error = NULL "
                             "WHERE handle = ? AND state = 'idle'",
                             (wake_handle,),
                         )

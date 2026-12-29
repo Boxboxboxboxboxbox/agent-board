@@ -1562,15 +1562,37 @@ class SpawnTest(MasterServiceTestCase):
     def test_provider_max_agents_limit(self):
         self.enable_fake(max_agents=1, per_project=5)
         service = self.make_service()
-        service.spawn("proj", "room1", "fake", "fake-model")
+        first = service.spawn("proj", "room1", "fake", "fake-model")
+        second = service.spawn("proj", "room1", "fake", "fake-model")
+        self.assertEqual(first["state"], "idle")
+        self.assertEqual(second["handle"], "fake-2")
+        self.assertEqual(service.snapshot()["providers"]["fake"]["live_agents"], 0)
+
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'running' WHERE handle = ?",
+                (first["handle"],),
+            )
+        )
+        self.assertEqual(service.snapshot()["providers"]["fake"]["live_agents"], 1)
         with self.assertRaises(ms.MasterServiceError) as caught:
-            service.spawn("proj", "room1", "fake", "fake-model")
+            service.prompt(second["handle"], "start work")
         message = str(caught.exception)
-        self.assertIn("limit", message)
+        self.assertIn("Reached max concurrent agents", message)
         self.assertIn("1/1", message)
-        # Retiring frees the provider slot.
-        service.retire("fake-1")
-        self.assertEqual(service.spawn("proj", "room1", "fake", "fake-model")["handle"], "fake-2")
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(ms.MasterServiceError) as brief_caught:
+            service.spawn("proj", "room1", "fake", "fake-model", brief="start now")
+        self.assertIn("Reached max concurrent agents", str(brief_caught.exception))
+
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'idle' WHERE handle = ?",
+                (first["handle"],),
+            )
+        )
+        reply = service.prompt(second["handle"], "start work")
+        self.assertEqual(reply["agent"]["state"], "idle")
 
     def test_per_project_max_agents_limit(self):
         self.enable_fake(max_agents=5, per_project=1)
@@ -1764,6 +1786,39 @@ class WakeLoopTest(MasterServiceTestCase):
         self.post("human", "one more thing", to=self.handle)
         self.assertEqual(self.tick(), [self.handle])
         self.assertEqual(len(self.prompts), 2)
+
+    def test_wake_waits_for_a_free_concurrent_slot(self):
+        self.enable_fake(max_agents=1, per_project=5)
+        other = self.service.spawn("proj", "room1", "fake", "fake-model")
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'running' WHERE handle = ?",
+                (self.handle,),
+            )
+        )
+        self.post("human", "please start", to=other["handle"])
+        self.assertEqual(self.tick(), [])
+        waiting = self.query(
+            "SELECT state, last_error FROM owned_agents WHERE handle = ?",
+            (other["handle"],),
+        )[0]
+        self.assertEqual(waiting["state"], "idle")
+        self.assertIn("Reached max concurrent agents", waiting["last_error"] or "")
+        self.assertEqual(self.prompts, [])
+
+        board._write(
+            lambda con: con.execute(
+                "UPDATE owned_agents SET state = 'idle' WHERE handle = ?",
+                (self.handle,),
+            )
+        )
+        self.assertEqual(self.tick(), [other["handle"]])
+        self.assertEqual(len(self.prompts), 1)
+        cleared = self.query(
+            "SELECT last_error FROM owned_agents WHERE handle = ?",
+            (other["handle"],),
+        )[0]
+        self.assertFalse(cleared["last_error"])
 
     def test_quiet_and_unaddressed_agent_notes_do_not_wake(self):
         self.post("worker-2", "busy", kind="status")
@@ -2533,7 +2588,7 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(status, 200, data)
             self.assertEqual([a["handle"] for a in data["owned"]], ["fake-1"])
             self.assertTrue(data["providers"]["fake"]["enabled"])
-            self.assertEqual(data["providers"]["fake"]["live_agents"], 1)
+            self.assertEqual(data["providers"]["fake"]["live_agents"], 0)
             self.assertIsNone(data["config_error"])
 
             status, data = self.http_request(base, "POST", f"/api/owned/{handle}/prompt", {"text": "ping"})
@@ -2558,6 +2613,66 @@ class WebApiTest(MasterServiceTestCase):
             self.assertEqual(data["providers"]["fake"]["live_agents"], 0)
             status, data = self.http_request(base, "GET", "/api/owned?include_retired=1")
             self.assertEqual([a["handle"] for a in data["owned"]], [handle])
+
+    def test_owned_restart_revives_stopped_agents(self):
+        self.enable_fake(max_agents=3, per_project=3)
+        with self.running_server(with_master=True) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", "/api/owned",
+                {"project": "proj", "room": "room1", "provider": "fake", "model": "fake-model"},
+            )
+            self.assertEqual(status, 201, data)
+            handle = data["agent"]["handle"]
+
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE owned_agents SET state = 'stopped', stop_reason = 'service-down', "
+                    "last_error = 'master service restarted' WHERE handle = ?",
+                    (handle,),
+                )
+            )
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/restart", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["restarted"])
+            self.assertEqual(data["agent"]["state"], "idle")
+            self.assertIsNone(data["agent"]["stop_reason"])
+            self.assertFalse(data["agent"].get("last_error"))
+
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE owned_agents SET state = 'stopped', stop_reason = 'error', "
+                    "last_error = 'provider exploded' WHERE handle = ?",
+                    (handle,),
+                )
+            )
+            board.board_post({"room": "room1", "author": "human", "kind": "note", "body": "please wake", "to": handle})
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/resume", {})
+            self.assertEqual(status, 200, data)
+            deadline = time.time() + 3
+            row = None
+            while time.time() < deadline:
+                row = self.query("SELECT state, stop_reason, last_error FROM owned_agents WHERE handle = ?", (handle,))[0]
+                if row["state"] in ("idle", "running") and not row["last_error"]:
+                    break
+                time.sleep(0.02)
+            self.assertIn(row["state"], ("idle", "running"))
+            self.assertIsNone(row["stop_reason"])
+            self.assertFalse(row["last_error"])
+
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE owned_agents SET state = 'running', stop_reason = NULL WHERE handle = ?",
+                    (handle,),
+                )
+            )
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/restart", {})
+            self.assertEqual(status, 409, data)
+            self.assertIn("already running", data["error"])
+
+            httpd.master.retire(handle)
+            status, data = self.http_request(base, "POST", f"/api/owned/{handle}/restart", {})
+            self.assertEqual(status, 404, data)
+            self.assertIn("retired", data["error"])
 
     def test_owned_prompt_attachments_become_file_paths(self):
         self.enable_fake(max_agents=3, per_project=2)
@@ -2828,7 +2943,7 @@ class WebApiTest(MasterServiceTestCase):
         snap = ms.snapshot(board, None, project="proj")
         self.assertEqual(snap["service"], {"running": False})
         self.assertEqual([a["handle"] for a in snap["owned"]], ["fake-2"])
-        self.assertEqual(snap["providers"]["fake"]["live_agents"], 1)
+        self.assertEqual(snap["providers"]["fake"]["live_agents"], 0)
         self.assertEqual(snap["providers"]["fake"]["configured"], True)
 
 

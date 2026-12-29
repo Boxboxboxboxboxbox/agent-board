@@ -209,6 +209,8 @@ const state = {
   externalConnectHandle: '',
   externalConfirmDelete: '',
   ownedRoomBusy: '',
+  ownedRestartBusy: '',
+  ownedRestartError: null,
   git: {
     project: '',
     status: null,
@@ -3265,6 +3267,9 @@ function renderAgents(room) {
         { class: 'agent-status', title: owned ? owned.status || '' : agent.status || '' },
         ownedInfo
           ? `Owned agent via ${owned.provider || 'provider'}. ${ownedInfo.status}`
+            + (state.ownedRestartError && state.ownedRestartError.handle === agent.author
+              ? ` Restart failed: ${state.ownedRestartError.message}`
+              : '')
           : retiring && (online || busy)
             ? 'Retiring — told to go offline and stay offline until you message it.'
             : busy
@@ -3288,6 +3293,21 @@ function renderAgents(room) {
           icon('chat'),
           el('span', {}, 'Message')
         ),
+        owned && ownedEffective(owned).state === 'stopped'
+          ? el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-secondary owned-restart-btn',
+                'aria-label': `Restart @${agent.author}`,
+                title: `Restart @${agent.author} so it can take new mail`,
+                disabled: state.ownedRestartBusy === agent.author || !ownedServiceRunning() ? true : null,
+                onclick: (event) => restartOwnedAgent(agent.author, event.currentTarget),
+              },
+              icon('refresh'),
+              el('span', {}, state.ownedRestartBusy === agent.author ? 'Restarting…' : 'Restart')
+            )
+          : null,
         owned
           ? el(
               'button',
@@ -9620,7 +9640,6 @@ function providerSpawnBlock(info) {
   if (info.installed === false) return 'not installed';
   if (typeof info.ready === 'boolean' ? !info.ready : !info.configured) return 'no credentials';
   if (info.max_agents <= 0) return 'max_agents is 0';
-  if (info.live_agents >= info.max_agents) return `at max agents (${info.live_agents}/${info.max_agents})`;
   if (!info.allowed_models.length) return 'no allowed models';
   return '';
 }
@@ -9635,9 +9654,6 @@ function spawnBlockReason(projectId, options = {}) {
   if (!entries.length) return 'No providers configured — set them up in the Provider manager.';
   const usable = entries.some(([, info]) => !providerSpawnBlock(info));
   if (usable) return '';
-  if (entries.some(([, info]) => info.enabled && providerReady(info) && info.live_agents >= info.max_agents)) {
-    return 'Every configured provider is at its max_agents limit — raise it in the Provider manager or retire an agent.';
-  }
   if (entries.some(([, info]) => info.enabled && !providerReady(info))) {
     return 'No enabled provider is ready — install its SDK or add credentials in the Provider manager.';
   }
@@ -9727,7 +9743,7 @@ function renderSwarm() {
         const bits = [
           info.enabled ? 'enabled' : 'disabled',
           stateText,
-          `${info.live_agents}/${info.max_agents} agents`,
+          `${info.live_agents}/${info.max_agents} busy`,
         ];
         chips.appendChild(
           el(
@@ -9872,6 +9888,13 @@ function renderSwarmAgents(agents, running, projectId) {
         agent.last_error
           ? el('p', { class: 'owned-error', title: 'Last provider error' }, `Last error: ${String(agent.last_error).slice(0, 400)}`)
           : null,
+        state.ownedRestartError && state.ownedRestartError.handle === agent.handle
+          ? el(
+              'p',
+              { class: 'owned-error', role: 'alert' },
+              `Restart failed: ${state.ownedRestartError.message}`
+            )
+          : null,
         isMaster
           ? null
           : el(
@@ -9911,6 +9934,21 @@ function renderSwarmAgents(agents, running, projectId) {
             icon('clock'),
             el('span', {}, 'History')
           ),
+          eff.state === 'stopped'
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-secondary owned-restart-btn',
+                  'aria-label': `Restart @${agent.handle}`,
+                  title: `Restart @${agent.handle} so it can take new mail`,
+                  disabled: state.ownedRestartBusy === agent.handle || !running ? true : null,
+                  onclick: (event) => restartOwnedAgent(agent.handle, event.currentTarget),
+                },
+                icon('refresh'),
+                el('span', {}, state.ownedRestartBusy === agent.handle ? 'Restarting…' : 'Restart')
+              )
+            : null,
           el(
             'button',
             {
@@ -12736,6 +12774,49 @@ function masterTurnBusy(master) {
   );
 }
 
+function syncMasterRestart(master) {
+  const button = $('#master-restart');
+  if (!button) return;
+  const stopped = Boolean(master && ownedEffective(master).state === 'stopped');
+  button.hidden = !stopped;
+  button.disabled = !stopped || !ownedServiceRunning() || state.ownedRestartBusy === (master && master.handle);
+  const span = button.querySelector('span');
+  if (span) span.textContent = state.ownedRestartBusy === (master && master.handle) ? 'Restarting…' : 'Restart';
+}
+
+async function restartOwnedAgent(handle, button) {
+  if (!handle || state.ownedRestartBusy) return;
+  state.ownedRestartBusy = handle;
+  if (button) setButtonBusy(button, true, 'Restarting…');
+  try {
+    const data = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/restart`, { method: 'POST', body: {} });
+    if (data && data.agent) {
+      if (!state.ownedMap) state.ownedMap = {};
+      state.ownedMap[handle] = data.agent;
+      if (state.owned && Array.isArray(state.owned.owned)) {
+        state.owned.owned = state.owned.owned.map((agent) => (agent.handle === handle ? { ...agent, ...data.agent } : agent));
+      }
+    }
+    state.ownedRestartError = null;
+    showToast(`Restarted @${handle}`, 'success');
+    announce(`Restarted @${handle}`);
+    await refreshOwned();
+    await refreshState({ silent: true });
+    if (state.controlOpen) renderMasterDock(state.controlProject);
+  } catch (err) {
+    const message = (err && err.message) || `Could not restart @${handle}`;
+    state.ownedRestartError = { handle, message };
+    showToast(message, 'error');
+    announce(message);
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } finally {
+    state.ownedRestartBusy = '';
+    if (button) setButtonBusy(button, false);
+    if (state.controlOpen) renderMasterDock(state.controlProject);
+  }
+}
+
 function syncMasterStop(master) {
   const stop = $('#master-stop');
   if (!stop) return;
@@ -12759,6 +12840,8 @@ function renderMasterDock(projectId) {
   if (!master) {
     const stop = $('#master-stop');
     if (stop) stop.hidden = true;
+    const restart = $('#master-restart');
+    if (restart) restart.hidden = true;
     const reason = spawnBlockReason(projectId, { role: 'master' });
     const button = $('#master-configure-btn');
     if (button) {
@@ -12792,6 +12875,7 @@ function renderMasterDock(projectId) {
   }
   if (send && !state.masterSending) send.disabled = Boolean(block);
   syncMasterStop(master);
+  syncMasterRestart(master);
   for (const id of ['#master-attach', '#master-voice']) {
     const tool = $(id);
     if (tool) tool.disabled = Boolean(block);
@@ -12811,6 +12895,7 @@ function renderMasterLog(options = {}) {
   const log = $('#master-log');
   if (!master || !log) return;
   syncMasterStop(master);
+  syncMasterRestart(master);
   const store = chatStore(master.handle);
   const thinking = chatThinking(store, master) || Boolean(store.gitBusy);
   const sig = `${master.handle}:${store.lastId}:${thinking}:${store.loaded}:${liveToolsSig(store)}`;
@@ -13159,8 +13244,8 @@ function spawnDialogBlock() {
   if (block === 'no credentials') {
     return `Provider ${providerId} is not ready — check its install and credentials in the Provider manager.`;
   }
-  if (block.startsWith('at max agents')) {
-    return `Provider ${providerId} is ${block}. Raise max_agents in the Provider manager or retire an agent.`;
+  if (block.startsWith('at max agents') || block.startsWith('Reached max concurrent')) {
+    return `Provider ${providerId} is ${block}. Wait for a busy agent to finish, or raise the busy limit in the Provider manager.`;
   }
   return `Provider ${providerId} cannot spawn: ${block}.`;
 }
@@ -14551,7 +14636,7 @@ function renderProvidersSettings({ force = false } = {}) {
             { class: 'provider-title' },
             el('span', { class: 'provider-name' }, id),
             el('span', { class: `provider-config ${configClass}` }, configLabel),
-            el('span', { class: 'provider-live' }, `${live} / ${maxAgents} agents`)
+            el('span', { class: 'provider-live' }, `${live} / ${maxAgents} busy`)
           ),
           toggle
         ),
@@ -14563,7 +14648,7 @@ function renderProvidersSettings({ force = false } = {}) {
           el(
             'div',
             { class: 'field field-compact provider-max-field' },
-            el('label', { for: `provider-${id}-max` }, 'Max agents'),
+            el('label', { for: `provider-${id}-max` }, 'Max busy'),
             el('input', {
               id: `provider-${id}-max`, type: 'text', inputmode: 'numeric', autocomplete: 'off',
               value: maxValue, dataset: { field: 'max_agents' },
@@ -14699,7 +14784,7 @@ async function handleSaveProviders() {
       const maxInput = row.querySelector('[data-field="max_agents"]');
       let maxAgents;
       try {
-        maxAgents = parseWhole(maxInput ? maxInput.value : '0', `Max agents for ${id}`);
+        maxAgents = parseWhole(maxInput ? maxInput.value : '0', `Max busy for ${id}`);
       } catch (err) {
         if (maxInput) maxInput.classList.add('is-invalid');
         throw err;
@@ -15078,6 +15163,13 @@ function bindSwarmEvents() {
   if (masterForm) masterForm.addEventListener('submit', handleMasterSend);
   const masterStop = $('#master-stop');
   if (masterStop) masterStop.addEventListener('click', stopMaster);
+  const masterRestart = $('#master-restart');
+  if (masterRestart) {
+    masterRestart.addEventListener('click', () => {
+      const master = controlMaster();
+      if (master) restartOwnedAgent(master.handle, masterRestart);
+    });
+  }
   const masterInput = $('#master-input');
   if (masterInput) {
     state.masterExtras = createChatExtras({

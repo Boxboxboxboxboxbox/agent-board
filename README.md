@@ -814,9 +814,10 @@ them lives only in the standalone Web UI process (`./run.sh` or
 `python webui.py`), not in the background UI that MCP servers start.
 
 - **Provider manager** (`#providers`, sidebar card): global for the whole
-  board. Shows each provider's readiness, enable switch, max agents, allowed
-  models (checkmark dropdown), tokens per hour (accepts `10k`, `1.5M`) and
-  per-project max agents. OpenCode drives the local `opencode` CLI and has an
+  board. Shows each provider's readiness, enable switch, max busy agents
+  (how many owned agents of that provider may be running at once; idle
+  agents do not count), allowed models (checkmark dropdown), tokens per
+  hour (accepts `10k`, `1.5M`) and per-project max agents. OpenCode drives the local `opencode` CLI and has an
   **Install** button (`npm install -g opencode-ai`, or the official installer;
   never sudo). Cursor needs `.venv/bin/pip install cursor-sdk` and an API key.
   Claude runs Claude Code through the Claude Agent SDK: `.venv/bin/pip
@@ -861,10 +862,16 @@ them lives only in the standalone Web UI process (`./run.sh` or
   turn continues; while a question waits the chat says "Waiting for your
   answer" instead of spinning. Stop/Cancel clears a pending question, and
   stale or already answered forms return 409.
+- A stopped owned agent (for example after a board restart or a provider
+  error) shows **Restart** on its Swarm card, room card, and the master
+  chat. Restart clears the stop and lets the wake loop pick up unread mail.
 - Idle owned agents are **woken on mail** addressed to them, or (workers) on
   asks, tasks and human posts in their room. A master agent wakes only when
   explicitly referenced with `@<handle>` or addressed directly; unaddressed
   posts, `@everyone`, and already answered asks or tasks do not wake it.
+  Waking or prompting past a provider's max busy limit fails with
+  `Reached max concurrent agents`; extra idle agents stay idle until a
+  busy slot frees.
 
 Endpoints: `GET /api/owned`, `POST /api/owned` (`role: "master"` for the
 master agent), `POST /api/owned/<handle>/room` (`{"room": "<room-id>"}` changes
@@ -874,7 +881,10 @@ once; text `push` or `pull` without attachments runs the git command and
 returns `started: false`), `GET /api/owned/<handle>/history` (its `live.pending_question` and each
 `GET /api/owned` item's `pending_question` expose an active question form),
 `POST /api/owned/<handle>/question` (`{"form_id": "...", "answers":
-{"<field key>": value}}`), `POST /api/owned/<handle>/retire`,
+{"<field key>": value}}`), `POST /api/owned/<handle>/restart`
+(or `/resume`) revives a stopped owned agent to idle and wakes it if it
+has due mail; running and retired agents are refused,
+`POST /api/owned/<handle>/retire`,
 `GET|PATCH /api/settings/limits`, `GET /api/providers/<id>/models`,
 `PUT /api/providers/<id>/credentials`,
 `DELETE /api/providers/<id>/credentials/<field>`,

@@ -1975,7 +1975,9 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             handle, action = parts[2], parts[3]
-            if action not in ("prompt", "retire", "cancel", "stop", "question", "room"):
+            if action not in (
+                "prompt", "retire", "cancel", "stop", "question", "room", "restart", "resume"
+            ):
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
             body = self._read_json()
             service = self._owned()
@@ -1997,6 +1999,13 @@ class BoardHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "cancelled": True, "agent": service.agent_view(agent)},
+                    )
+                    return
+                if action in ("restart", "resume"):
+                    agent = service.restart(handle)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "restarted": True, "agent": agent},
                     )
                     return
                 if action == "prompt":

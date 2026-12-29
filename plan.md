@@ -153,9 +153,10 @@ settings (human only):
 }
 ```
 
-- `max_agents` counts owned agents of that provider that are not retired,
-  across all projects. Spawning past it fails with a clear error the master
-  agent can read.
+- `max_agents` counts owned agents of that provider that are busy
+  (`running`), across all projects. Idle and stopped agents do not count,
+  so more agents may be spawned than this number. Starting a turn past it
+  fails with `Reached max concurrent agents`.
 - `allowed_models` is checked at spawn and at model change. `"*"` allows any
   model the provider lists.
 - The master agent itself counts toward its provider's `max_agents`.
@@ -252,8 +253,8 @@ key store in step 4.
 - **Hard rules, enforced by the master service and not by prompts:**
   workers and connected agents can never spawn; a master agent cannot spawn
   or retire a master agent; a master agent can only touch its own project;
-  every spawn checks provider `max_agents`, `per_project_max_agents`,
-  `allowed_models` and the token budget.
+  every spawn checks `per_project_max_agents`, `allowed_models` and the
+  token budget; every new busy turn checks provider `max_agents`.
 - **The human** acts through the Web UI with full rights. Because the Web UI
   can now start agents that run code, the Web UI access token deferred
   earlier becomes required before binding to anything other than 127.0.0.1.

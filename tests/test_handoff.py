@@ -305,7 +305,7 @@ class HandoffTest(MasterServiceTestCase):
                                spawns=[{"room": "room1", "provider": "fake", "handle": "extra"}])
         self.service.handoffs.tick()
         self.service.close()
-        self.enable_fake(max_agents=2)
+        self.enable_fake(max_agents=2, per_project=2)
         again = self.new_service()
         again.handoffs.tick()
         self.settle(again)
