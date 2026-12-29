@@ -144,7 +144,7 @@
       </div>
       <div class="stale-banner" id="stale-server-banner" role="status" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-        <span id="stale-server-text">Server code changed since this server started. Run ./restart.sh to load it.</span>
+        <span id="stale-server-text">Server code changed since this server started. Restart the board to load it.</span>
       </div>
 
       <header class="topbar">
@@ -1461,11 +1461,19 @@
             </button>
             <div class="field">
               <label>Board server</label>
-              <button class="btn btn-danger" id="shutdown-btn" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg>
-                <span>Shut down board</span>
-              </button>
+              <div class="server-actions">
+                <button class="btn btn-secondary" id="restart-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                  <span>Restart board</span>
+                </button>
+                <button class="btn btn-danger" id="shutdown-btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg>
+                  <span>Shut down board</span>
+                </button>
+              </div>
+              <p class="hint" id="restart-hint">Restarts the web UI server so code changes load. This page reconnects when the board is back.</p>
               <p class="hint" id="shutdown-hint">Stops the web UI server. Agents keep their MCP connection and messages stay saved. Start it again with <code>./run.sh</code>.</p>
+              <p class="form-error" id="restart-error" role="alert" hidden></p>
               <p class="form-error" id="shutdown-error" role="alert" hidden></p>
             </div>
           </section>

@@ -89,7 +89,9 @@ const state = {
   loadToken: 0,
   offline: false,
   shutDown: false,
+  restarting: false,
   shutdownArmTimer: null,
+  restartArmTimer: null,
   brandOpen: false,
   navFromHistory: false,
   brandVisitChecked: false,
@@ -1044,7 +1046,7 @@ function setRestartNeeded(needed, files) {
   const text = $('#stale-server-text');
   if (text) {
     const names = Array.isArray(files) && files.length ? `: ${files.join(', ')}` : '';
-    text.textContent = `Server code changed since this server started${names}. Run ./restart.sh to load it.`;
+    text.textContent = `Server code changed since this server started${names}. Restart the board to load it.`;
   }
 }
 
@@ -1053,12 +1055,17 @@ function setOffline(offline) {
   $('#board-status').classList.toggle('is-offline', offline);
   $('#live-label').textContent = offline ? 'Board offline' : 'Board live';
   $('#offline-banner').hidden = !offline;
-  if (!offline) state.shutDown = false;
+  if (!offline) {
+    state.shutDown = false;
+    state.restarting = false;
+  }
   const offlineText = $('#offline-text');
   if (offlineText) {
     offlineText.textContent = state.shutDown
       ? 'Board shut down. Start it again with ./run.sh; this page reconnects on its own.'
-      : 'Cannot reach the local board server. Retrying…';
+      : state.restarting
+        ? 'Board is restarting. This page reconnects on its own.'
+        : 'Cannot reach the local board server. Retrying…';
   }
   if (state.brandOpen) {
     const brandLive = $('#brand-live');
@@ -8874,6 +8881,66 @@ async function shutdownBoard() {
   }
 }
 
+function disarmRestart() {
+  window.clearTimeout(state.restartArmTimer);
+  state.restartArmTimer = null;
+  const button = $('#restart-btn');
+  if (!button || button.disabled) return;
+  delete button.dataset.armed;
+  button.querySelector('span').textContent = 'Restart board';
+}
+
+async function waitForBoard(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const health = await api('/api/health');
+      if (health && health.ok) return true;
+    } catch (err) {
+      // The old server is stopping or the new one is still starting.
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+  }
+  return false;
+}
+
+async function restartBoard() {
+  const button = $('#restart-btn');
+  const errorEl = $('#restart-error');
+  if (!button || button.disabled) return;
+  if (!button.dataset.armed) {
+    button.dataset.armed = 'true';
+    button.querySelector('span').textContent = 'Click again to restart';
+    state.restartArmTimer = window.setTimeout(disarmRestart, 5000);
+    return;
+  }
+  window.clearTimeout(state.restartArmTimer);
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  setButtonBusy(button, true, 'Restarting…');
+  try {
+    await api('/api/restart', { method: 'POST', body: { confirm: true } });
+    state.restarting = true;
+    closeSettingsDialog();
+    setOffline(true);
+    showToast('Restarting the board…', 'success');
+    const back = await waitForBoard(20000);
+    if (!back) throw new Error('The board did not come back. Start it again with ./run.sh.');
+    window.location.reload();
+  } catch (err) {
+    state.restarting = false;
+    setButtonBusy(button, false);
+    disarmRestart();
+    if (errorEl) {
+      errorEl.textContent = err.message || 'Could not restart the board.';
+      errorEl.hidden = false;
+    }
+    showToast(err.message || 'Could not restart the board.', 'error');
+  }
+}
+
 function setLanError(message) {
   const errorEl = $('#lan-error');
   if (!errorEl) return;
@@ -15537,6 +15604,7 @@ function bindEvents() {
       openProvidersView();
     });
   }
+  $('#restart-btn').addEventListener('click', restartBoard);
   $('#shutdown-btn').addEventListener('click', shutdownBoard);
   const lanToggle = $('#lan-toggle');
   if (lanToggle) {

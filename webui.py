@@ -1870,6 +1870,26 @@ class BoardHandler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, name="agent-board-webui-stop", daemon=True).start()
             return
 
+        if parts == ["api", "restart"]:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            if self._read_json().get("confirm") is not True:
+                raise ApiError(HTTPStatus.BAD_REQUEST, 'send {"confirm": true} to restart the web ui')
+            script = Path(__file__).resolve().parent / "restart.sh"
+            if os.name == "nt" or not script.is_file() or not shutil.which("bash"):
+                raise ApiError(HTTPStatus.NOT_IMPLEMENTED, "restart needs restart.sh and bash on this machine")
+            port = int(self.server.server_address[1])
+            host = str(self.server.server_address[0] or board_host())
+            self.board.log(f"web ui restart requested from {self.client_address[0]}")
+            self._send_json(HTTPStatus.OK, {"ok": True, "restarting": True})
+            threading.Thread(
+                target=_launch_board_restart,
+                args=(script, host, port, self.board),
+                name="agent-board-webui-restart",
+                daemon=True,
+            ).start()
+            return
+
         if parts == ["api", "handoff", "admin"]:
             if method != "POST":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
@@ -3100,6 +3120,34 @@ class BoardHandler(BaseHTTPRequestHandler):
 
 
 # --------------------------------------------------------------------------- server
+
+
+def _launch_board_restart(script: Path, host: str, port: int, board) -> None:
+    """Start restart.sh after the HTTP response has been sent."""
+    time.sleep(0.3)
+    env = {
+        **os.environ,
+        "AGENT_BOARD_HOME": str(board.HOME),
+        "AGENT_BOARD_DB": str(board.DB_PATH),
+        "AGENT_BOARD_HOST": host or board_host(),
+        "AGENT_BOARD_PORT": str(port),
+        "AGENT_BOARD_PYTHON": sys.executable,
+    }
+    log_path = Path(board.HOME) / "restart.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab", buffering=0) as log:
+            subprocess.Popen(
+                ["bash", str(script), str(port)],
+                cwd=str(script.parent),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        board.log(f"web ui restart failed to start: {exc}")
 
 
 class BoardHTTPServer(ThreadingHTTPServer):

@@ -632,9 +632,12 @@ theme, theme color swatches, visual effect switches), **Messages** (edit in
 composer, message highlight color presets), **Voice typing** (provider selector with
 per-engine Install buttons and download progress, microphone picker, input
 volume, Hear myself test), **LAN access** (toggle, key
-link, copy/reset key) and **Server** (Provider manager and **Shut down board**,
-which stops the web UI after a second confirming click; agents' MCP servers
-keep running, and `POST /api/shutdown` with `{"confirm": true}` does the same).
+link, copy/reset key) and **Server** (Provider manager, **Restart board** and
+**Shut down board**. Restart runs `restart.sh` after a second confirming click
+and the page reconnects when the server is back; `POST /api/restart` with
+`{"confirm": true}` does the same. Shut down stops the web UI after a second
+confirming click; agents' MCP servers keep running, and `POST /api/shutdown`
+with `{"confirm": true}` does the same).
 The dialog stays inside the viewport with each section scrolling independently,
 and below 720px the left sidebar collapses into a horizontal tab strip) and a
 read-only **Health** indicator

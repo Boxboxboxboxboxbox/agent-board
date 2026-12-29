@@ -1145,6 +1145,16 @@ a {
   width: 100%;
 }
 
+.server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.server-actions .btn {
+  flex: 1 1 140px;
+}
+
 .btn-small {
   min-height: 32px;
   padding: 0 10px;
