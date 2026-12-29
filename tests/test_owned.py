@@ -3110,6 +3110,63 @@ class ProviderWiringTest(MasterServiceTestCase):
         self.assertFalse(cursor["ready"])
         self.assertTrue(cursor["install_command"].endswith("-m pip install cursor-sdk"))
 
+    def test_claude_provider_status_and_keyring(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.fake_keyring() as fake, mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={"installed": False, "path": None, "version": None},
+        ):
+            fake.store[("agent-board", "provider:claude:api_key")] = "sk-ant-x"
+            claude = ms.snapshot(board, service)["providers"]["claude"]
+        self.assertEqual(
+            claude["credential_fields"],
+            [
+                {
+                    "name": "api_key",
+                    "label": "Claude API key",
+                    "required": True,
+                    "set": True,
+                }
+            ],
+        )
+        self.assertIs(claude["installed"], False)
+        self.assertFalse(claude["ready"])
+        self.assertTrue(claude["enabled"])
+        self.assertIn("claude-sonnet-5", claude["allowed_models"])
+        self.assertTrue(
+            claude["install_command"].endswith("-m pip install claude-agent-sdk")
+        )
+        self.assertNotIn("sk-ant-x", json.dumps(claude))
+
+        with self.fake_keyring() as fake, mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={
+                "installed": True,
+                "path": "/venv/bin/python",
+                "version": "0.2.205",
+            },
+        ):
+            before = ms.snapshot(board, service)["providers"]["claude"]
+            self.assertFalse(before["ready"])
+            self.assertFalse(before["configured"])
+            self.assertIs(before["installed"], True)
+            self.assertEqual(before["version"], "0.2.205")
+            self.assertIsNone(before["install_command"])
+            self.assertFalse(before["credential_fields"][0]["set"])
+            ms.set_provider_credentials("claude", {"api_key": "sk-ant-secret"})
+            self.assertEqual(
+                fake.store[("agent-board", "provider:claude:api_key")],
+                "sk-ant-secret",
+            )
+            after = ms.snapshot(board, service)["providers"]["claude"]
+        self.assertTrue(after["credential_fields"][0]["set"])
+        self.assertTrue(after["ready"])
+        self.assertTrue(after["configured"])
+        self.assertNotIn("sk-ant-secret", json.dumps(after))
+
     def test_provider_status_fields_and_keyring_flags(self):
         self.enable_fake()
         service = self.make_service()
@@ -3483,6 +3540,147 @@ class ProviderWiringTest(MasterServiceTestCase):
 
             status, data = self.http_request(base, "POST", "/api/providers/nope/install", {})
             self.assertEqual(status, 404, data)
+
+    def test_claude_install_http_endpoint(self):
+        command = "/venv/bin/python -m pip install claude-agent-sdk"
+        job = {"running": True, "log": "", "exit_code": None, "installed": None, "version": None}
+        with self.running_server(with_master=True) as (base, httpd):
+            with mock.patch.object(
+                ms.claude_backend, "start_install", return_value=dict(job)
+            ) as start, mock.patch.object(
+                ms.claude_backend, "install_command", return_value=command
+            ):
+                status, data = self.http_request(
+                    base, "POST", "/api/providers/claude/install", {}
+                )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["job"]["command"], command)
+            start.assert_called_once_with()
+            with mock.patch.object(
+                ms.claude_backend,
+                "install_status",
+                return_value={
+                    "running": False,
+                    "log": "",
+                    "exit_code": None,
+                    "installed": True,
+                    "version": "0.2.205",
+                },
+            ), mock.patch.object(
+                ms.claude_backend, "install_command", return_value=command
+            ):
+                status, data = self.http_request(
+                    base, "GET", "/api/providers/claude/install"
+                )
+            self.assertEqual(status, 200, data)
+            self.assertIs(data["installed"], True)
+            self.assertEqual(data["command"], command)
+
+
+class ClaudeOwnedAgentTest(MasterServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        try:
+            from tests.test_backends import _make_fake_claude_sdk
+        except ImportError:
+            from test_backends import _make_fake_claude_sdk
+
+        self.sdk = _make_fake_claude_sdk()
+        patcher = mock.patch.dict(sys.modules, {"claude_agent_sdk": self.sdk})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_spawn_prompt_and_resume_claude_owned_agent(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.fake_keyring() as fake, mock.patch.object(
+            ms.claude_backend, "fetch_models", return_value=[]
+        ) as fetch, mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={"installed": True, "path": None, "version": "0.2.205"},
+        ):
+            fake.store[("agent-board", "provider:claude:api_key")] = "sk-ant-test"
+            agent = service.spawn("proj", "room1", "claude", "claude-sonnet-5", brief="")
+            handle = agent["handle"]
+            chat = agent["provider_chat"]
+            self.assertEqual(agent["provider"], "claude")
+            self.assertEqual(agent["model"], "claude-sonnet-5")
+            self.assertRegex(
+                chat,
+                r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            )
+            self.assertEqual(fetch.call_args.kwargs, {"limit": 1})
+
+            self.sdk.ClaudeSDKClient.scripts.append(
+                [
+                    self.sdk.AssistantMessage([self.sdk.TextBlock("hello from claude")]),
+                    self.sdk.ResultMessage(
+                        "success",
+                        False,
+                        chat,
+                        {"input_tokens": 10, "output_tokens": 5},
+                    ),
+                ]
+            )
+            first = service.prompt(handle, "hi claude")
+            self.assertEqual(first["status"], "finished")
+            self.assertEqual(first["reply"], "hello from claude")
+            self.assertEqual(first["tokens"], 15)
+            options = self.sdk.ClaudeSDKClient.created[-1].options
+            self.assertEqual(options.session_id, chat)
+            self.assertFalse(hasattr(options, "resume"))
+            self.assertEqual(options.env["ANTHROPIC_API_KEY"], "sk-ant-test")
+            self.assertEqual(options.cwd, str(self.home))
+            self.assertEqual(json.loads(options.settings), {"disableAllHooks": True})
+            self.assertEqual(options.setting_sources, ["project"])
+            mcp = options.mcp_servers["agent-board"]
+            self.assertEqual(mcp["type"], "stdio")
+            self.assertEqual(mcp["command"], sys.executable)
+            self.assertEqual(mcp["env"]["AGENT_BOARD_HANDLE"], handle)
+            self.assertEqual(mcp["env"]["AGENT_BOARD_ROOM"], "room1")
+
+            self.sdk.ClaudeSDKClient.scripts.append(
+                [
+                    self.sdk.AssistantMessage([self.sdk.TextBlock("second reply")]),
+                    self.sdk.ResultMessage(
+                        "success",
+                        False,
+                        chat,
+                        {"input_tokens": 2, "output_tokens": 3},
+                    ),
+                ]
+            )
+            second = service.prompt(handle, "again")
+            self.assertEqual(second["status"], "finished")
+            self.assertEqual(second["reply"], "second reply")
+            self.assertEqual(second["tokens"], 5)
+            client2 = self.sdk.ClaudeSDKClient.created[-1]
+            self.assertEqual(client2.options.resume, chat)
+            self.assertFalse(hasattr(client2.options, "session_id"))
+            self.assertTrue(client2.queries[0].startswith("again"))
+            self.assertIn("Token budget: 15 / 2000000", client2.queries[0])
+
+        usage = self.query(
+            "SELECT provider, model, tokens FROM token_usage WHERE handle = ? ORDER BY id",
+            (handle,),
+        )
+        self.assertEqual(
+            usage,
+            [
+                {"provider": "claude", "model": "claude-sonnet-5", "tokens": 15},
+                {"provider": "claude", "model": "claude-sonnet-5", "tokens": 5},
+            ],
+        )
+        row = service.list(project="proj")[0]
+        self.assertEqual(row["state"], "idle")
+        turns = self.query(
+            "SELECT role, text, tokens FROM owned_turns WHERE handle = ? ORDER BY id",
+            (handle,),
+        )
+        self.assertIn(
+            {"role": "assistant", "text": "second reply", "tokens": 5}, turns
+        )
 
 
 class PromptInterruptBudgetTest(MasterServiceTestCase):

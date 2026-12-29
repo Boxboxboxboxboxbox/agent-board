@@ -467,6 +467,8 @@ class HandoffManager:
             model = default_model
         if provider == "cursor" and model:
             model = self.ms.cursor_backend.canonical_model(model)
+        elif provider == "claude" and model:
+            model = self.ms.claude_backend.canonical_model(model)
         return provider, model
 
     def _new_handle(self, con, args: dict, provider: str) -> str:

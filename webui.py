@@ -2269,6 +2269,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 installer = {
                     "opencode": master.opencode_backend,
                     "cursor": master.cursor_backend,
+                    "claude": master.claude_backend,
                 }.get(parts[2].strip().lower())
                 if installer is None:
                     raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")

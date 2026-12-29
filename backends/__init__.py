@@ -22,9 +22,11 @@ from .registry import (
 )
 
 # Side-effect imports — register built-in backends.
+from . import claude_backend as _claude_backend  # noqa: F401
 from . import cursor_backend as _cursor_backend  # noqa: F401
 from . import opencode_backend as _opencode_backend  # noqa: F401
 from . import fake as _fake  # noqa: F401
+from .claude_backend import ClaudeBackend
 from .cursor_backend import CursorBackend
 from .fake import FakeBackend
 
@@ -32,6 +34,7 @@ __all__ = [
     "AgentHandle",
     "Backend",
     "ChatSummary",
+    "ClaudeBackend",
     "CursorBackend",
     "FakeBackend",
     "ModelInfo",

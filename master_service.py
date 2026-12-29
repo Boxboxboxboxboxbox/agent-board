@@ -60,6 +60,7 @@ if str(HERE) not in sys.path:
 import credentials as credential_store  # noqa: E402
 import server as board  # noqa: E402
 from backends import (  # noqa: E402
+    claude_backend,
     create_backend,
     cursor_backend,
     get_backend_class,
@@ -74,6 +75,7 @@ MAX_PROMPT_BYTES = 32 * 1024
 MODELS_CACHE_TTL_S = 300.0
 DEFAULT_ALLOWED_MODELS: dict[str, list[str]] = {
     "cursor": [cursor_backend.DEFAULT_MODEL, "composer-2.5"],
+    "claude": list(claude_backend.DEFAULT_MODELS),
     "opencode": ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"],
 }
 
@@ -86,6 +88,11 @@ DEFAULT_LIMITS: dict[str, Any] = {
             "enabled": True,
             "max_agents": 2,
             "allowed_models": list(DEFAULT_ALLOWED_MODELS["cursor"]),
+        },
+        "claude": {
+            "enabled": True,
+            "max_agents": 2,
+            "allowed_models": list(DEFAULT_ALLOWED_MODELS["claude"]),
         },
         "opencode": {
             "enabled": True,
@@ -399,6 +406,8 @@ def _normalise_limits(limits: dict[str, Any]) -> dict[str, Any]:
         )
         if provider == "cursor":
             allowed = list(dict.fromkeys(cursor_backend.canonical_model(item) for item in allowed))
+        elif provider == "claude":
+            allowed = list(dict.fromkeys(claude_backend.canonical_model(item) for item in allowed))
         providers[provider] = {
             "enabled": bool(cfg.get("enabled", False)),
             "max_agents": max_agents,
@@ -744,6 +753,10 @@ def cursor_sdk_installed() -> bool:
     return bool(cursor_backend.detect().get("installed"))
 
 
+def claude_sdk_installed() -> bool:
+    return bool(claude_backend.detect().get("installed"))
+
+
 def opencode_install_command() -> str | None:
     try:
         return opencode_backend.install_command()
@@ -776,6 +789,12 @@ def _provider_public_status(
             version = cursor_backend.detect().get("version")
         else:
             command = cursor_backend.install_command()
+    elif provider_id == "claude":
+        installed = claude_sdk_installed()
+        if installed:
+            version = claude_backend.detect().get("version")
+        else:
+            command = claude_backend.install_command()
     any_cred = any(field["set"] for field in fields) or bool(_extra_credential_values(provider_id))
     has_settings = provider_id in settings_map
     configured = bool(
@@ -1854,6 +1873,8 @@ class MasterService:
         model_id = str(model or "").strip()
         if provider_id == "cursor":
             model_id = cursor_backend.canonical_model(model_id)
+        elif provider_id == "claude":
+            model_id = claude_backend.canonical_model(model_id)
         brief_text = str(brief or "")
         if len(brief_text.encode("utf-8")) > MAX_BRIEF_BYTES:
             raise MasterServiceError("brief is too large (16 KB max)")
@@ -1942,6 +1963,8 @@ class MasterService:
                     model_id = str(backend.default_model() or "").strip()
                     if provider_id == "cursor":
                         model_id = cursor_backend.canonical_model(model_id)
+                    elif provider_id == "claude":
+                        model_id = claude_backend.canonical_model(model_id)
                 if not model_id:
                     raise MasterServiceError(f"model is required for provider {provider_id}")
                 allowed = provider_cfg["allowed_models"]

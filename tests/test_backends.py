@@ -7,6 +7,7 @@ Run with:
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import io
 import json
@@ -29,7 +30,7 @@ if str(ROOT) not in sys.path:
 
 import backends  # noqa: E402
 import credentials as credentials_mod  # noqa: E402
-from backends import opencode_backend  # noqa: E402
+from backends import claude_backend, opencode_backend  # noqa: E402
 from backends import (  # noqa: E402
     FakeBackend,
     RunResult,
@@ -85,7 +86,11 @@ class BaseHelpersTest(unittest.TestCase):
 
     def test_backend_package_uses_stdlib_only(self):
         package = ROOT / "backends"
-        allowed = set(sys.stdlib_module_names) | {"backends", "cursor_sdk"}
+        allowed = set(sys.stdlib_module_names) | {
+            "backends",
+            "cursor_sdk",
+            "claude_agent_sdk",
+        }
 
         class ImportVisitor(ast.NodeVisitor):
             def __init__(self):
@@ -110,6 +115,7 @@ class BaseHelpersTest(unittest.TestCase):
                 self.imports.append((module.split(".")[0], self.depth, module))
 
         saw_lazy_sdk = False
+        saw_lazy_claude = False
         for path in sorted(package.glob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             visitor = ImportVisitor()
@@ -120,7 +126,15 @@ class BaseHelpersTest(unittest.TestCase):
                 if top == "cursor_sdk":
                     self.assertGreater(depth, 0, f"{path.name} must import cursor_sdk lazily")
                     saw_lazy_sdk = True
+                if top == "claude_agent_sdk":
+                    self.assertGreater(
+                        depth, 0, f"{path.name} must import claude_agent_sdk lazily"
+                    )
+                    saw_lazy_claude = True
         self.assertTrue(saw_lazy_sdk, "cursor_backend should import cursor_sdk lazily")
+        self.assertTrue(
+            saw_lazy_claude, "claude_backend should import claude_agent_sdk lazily"
+        )
 
 
 class FakeBackendTest(unittest.TestCase):
@@ -1084,6 +1098,7 @@ class CursorBackendTest(unittest.TestCase):
             self.assertEqual(
                 backend.validate(), "pip install cursor-sdk to use the Cursor provider"
             )
+            backend.close()
 
     def test_validate_with_fake_sdk(self):
         mod = self._install_fake_sdk()
@@ -1177,6 +1192,8 @@ class CursorBackendTest(unittest.TestCase):
         self.assertEqual(models[0].id, "composer-2")
         self.assertEqual(models[0].display_name, "Composer 2")
         self.assertEqual(models[0].context_limit, 200000)
+        bad.close()
+        good.close()
 
     def test_create_resume_mcp_servers_and_usage_contract(self):
         mod = self._install_fake_sdk()
@@ -1307,6 +1324,7 @@ class CursorBackendTest(unittest.TestCase):
         self.assertEqual(result2.total_tokens, 21)
         self.assertEqual(run2.total_tokens, 21)
         self.assertFalse(hasattr(mod.Agent.created[-1], "mcp_servers"))  # no servers given
+        backend.close()
 
     def test_credentials_argument_used_at_create_resume(self):
         mod = self._install_fake_sdk()
@@ -1333,6 +1351,7 @@ class CursorBackendTest(unittest.TestCase):
             backend.configure({"credentials": {"api_key": "nested-key"}})
             backend.create(self.cwd, model="composer-2")
             self.assertEqual(mod.Agent.created[-1].api_key, "nested-key")
+            backend.close()
 
     def test_cursor_mcp_servers_typeerror_is_clear(self):
         mod = self._install_fake_sdk()
@@ -1369,7 +1388,594 @@ class CursorBackendTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             backend.create(self.cwd, model="composer-2")
         mod.AgentOptions = original
+        backend.close()
 
+
+
+def _make_fake_claude_sdk():
+    """Minimal claude_agent_sdk stand-in; no network and no real SDK import."""
+    mod = types.ModuleType("claude_agent_sdk")
+
+    class ClaudeAgentOptions:
+        def __init__(self, **kwargs):
+            self.kwargs = dict(kwargs)
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    class TextBlock:
+        def __init__(self, text=""):
+            self.text = text
+
+    class ThinkingBlock:
+        def __init__(self, thinking="", signature=""):
+            self.thinking = thinking
+            self.signature = signature
+
+    class ToolUseBlock:
+        def __init__(self, id="", name="", input=None):
+            self.id = id
+            self.name = name
+            self.input = dict(input or {})
+
+    class ToolResultBlock:
+        def __init__(self, tool_use_id="", content=None, is_error=None):
+            self.tool_use_id = tool_use_id
+            self.content = content
+            self.is_error = is_error
+
+    class AssistantMessage:
+        def __init__(self, content=None, model="claude-sonnet-5", error=None):
+            self.content = list(content or [])
+            self.model = model
+            self.error = error
+
+    class UserMessage:
+        def __init__(self, content=None):
+            self.content = content
+
+    class SystemMessage:
+        def __init__(self, subtype="init", data=None):
+            self.subtype = subtype
+            self.data = dict(data or {})
+
+    class ResultMessage:
+        def __init__(
+            self,
+            subtype="success",
+            is_error=False,
+            session_id="",
+            usage=None,
+            result=None,
+            errors=None,
+            total_cost_usd=None,
+            num_turns=1,
+        ):
+            self.subtype = subtype
+            self.is_error = is_error
+            self.session_id = session_id
+            self.usage = usage
+            self.result = result
+            self.errors = errors
+            self.total_cost_usd = total_cost_usd
+            self.num_turns = num_turns
+
+    class ClaudeSDKClient:
+        scripts = []
+        created = []
+        slow = False
+
+        def __init__(self, options=None):
+            self.options = options
+            self.connected = False
+            self.queries = []
+            self.interrupted = False
+            self.disconnected = False
+            ClaudeSDKClient.created.append(self)
+
+        async def connect(self):
+            self.connected = True
+
+        async def query(self, prompt):
+            self.queries.append(prompt)
+
+        async def interrupt(self):
+            self.interrupted = True
+
+        async def disconnect(self):
+            self.disconnected = True
+
+        async def receive_response(self):
+            if ClaudeSDKClient.slow:
+                yield AssistantMessage([TextBlock("working")])
+                while not self.interrupted:
+                    await asyncio.sleep(0.01)
+                return
+            script = ClaudeSDKClient.scripts.pop(0) if ClaudeSDKClient.scripts else []
+            if isinstance(script, BaseException):
+                raise script
+            for item in script:
+                yield item
+
+    listed = []
+    deleted = []
+    sessions = []
+
+    def list_sessions(directory=None):
+        listed.append(directory)
+        return list(sessions)
+
+    def delete_session(session_id, directory=None):
+        deleted.append((session_id, directory))
+
+    mod.ClaudeAgentOptions = ClaudeAgentOptions
+    mod.TextBlock = TextBlock
+    mod.ThinkingBlock = ThinkingBlock
+    mod.ToolUseBlock = ToolUseBlock
+    mod.ToolResultBlock = ToolResultBlock
+    mod.AssistantMessage = AssistantMessage
+    mod.UserMessage = UserMessage
+    mod.SystemMessage = SystemMessage
+    mod.ResultMessage = ResultMessage
+    mod.ClaudeSDKClient = ClaudeSDKClient
+    mod.list_sessions = list_sessions
+    mod.delete_session = delete_session
+    mod.sessions = sessions
+    mod.listed_sessions = listed
+    mod.deleted_sessions = deleted
+    return mod
+
+
+class ClaudeBackendTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cwd = self.tmp.name
+        self.addCleanup(self.tmp.cleanup)
+
+    def _install_fake_sdk(self):
+        mod = _make_fake_claude_sdk()
+        patcher = mock.patch.dict(sys.modules, {"claude_agent_sdk": mod})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return mod
+
+    def test_claude_registers_install_helpers_and_missing_sdk_validate(self):
+        self.assertIn("claude", available_backends())
+        self.assertTrue(
+            claude_backend.install_command().endswith("-m pip install claude-agent-sdk")
+        )
+        plan = claude_backend.install_plan()
+        self.assertEqual(plan["kind"], "pip")
+        self.assertEqual(plan["argv"][1:4], ["-m", "pip", "install"])
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": None}):
+            self.assertFalse(claude_backend.detect()["installed"])
+            backend = create_backend("claude", {"api_key": "key"})
+            self.assertEqual(
+                backend.validate(),
+                "pip install claude-agent-sdk to use the Claude provider",
+            )
+            with mock.patch.object(claude_backend, "_INSTALL_JOB", None):
+                status = claude_backend.install_status()
+                self.assertFalse(status["running"])
+                self.assertIs(status["installed"], False)
+        self._install_fake_sdk()
+        self.assertTrue(claude_backend.detect()["installed"])
+        with mock.patch.object(claude_backend, "_INSTALL_JOB", None):
+            self.assertIs(
+                claude_backend.install_status()["installed"],
+                True,
+            )
+
+    def test_validate_models_and_api_key_http(self):
+        self._install_fake_sdk()
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append((self.path, self.headers.get("x-api-key")))
+                if self.path.startswith("/v1/models") and self.headers.get("x-api-key") == "good-key":
+                    self.send_response(200)
+                    body = json.dumps(
+                        {
+                            "data": [
+                                {"id": "claude-sonnet-5", "display_name": "Claude Sonnet 5"},
+                                {"id": "claude-opus-5", "display_name": "Claude Opus 5"},
+                            ]
+                        }
+                    ).encode()
+                else:
+                    self.send_response(401)
+                    body = json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"type": "authentication_error", "message": "invalid x-api-key"},
+                        }
+                    ).encode()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with mock.patch.object(claude_backend, "API_BASE", base), mock.patch.dict(
+            os.environ, {"ANTHROPIC_API_KEY": ""}
+        ):
+            backend = create_backend("claude", {"model": "claude-sonnet-5"})
+            self.assertIn("API key", backend.validate() or "")
+            bad = create_backend("claude", {"api_key": "bad-key"})
+            message = bad.validate()
+            self.assertIn("rejected", (message or "").lower())
+            self.assertIn("providers.toml", message or "")
+            good = create_backend("claude", {"api_key": "good-key"})
+            self.assertIsNone(good.validate())
+            self.assertEqual(good.api_key, "good-key")
+            models = good.list_models()
+            self.assertEqual([m.id for m in models], ["claude-sonnet-5", "claude-opus-5"])
+            self.assertEqual(models[0].display_name, "Claude Sonnet 5")
+            self.assertEqual(models[0].context_limit, 200000)
+            self.assertTrue(any(path.startswith("/v1/models?limit=1") for path, _ in calls))
+            self.assertTrue(all(key in {"good-key", "bad-key"} for _, key in calls))
+        with mock.patch.object(claude_backend, "API_BASE", "http://127.0.0.1:1"):
+            down = create_backend("claude", {"api_key": "good-key"})
+            message = down.validate()
+            self.assertIn("could not verify Claude API key", message or "")
+            self.assertEqual(down.list_models(), [])
+
+    def test_create_resume_mcp_servers_session_and_usage(self):
+        mod = self._install_fake_sdk()
+        backend = create_backend(
+            "claude",
+            {
+                "api_key": "test-key",
+                "model": "claude-sonnet-5",
+                "context_windows": {"claude-sonnet-5": 123456},
+            },
+        )
+        self.assertEqual(backend.default_model(), "claude-sonnet-5")
+        self.assertEqual(backend.context_limit("claude-sonnet-5"), 123456)
+        before = os.getcwd()
+        backend.connect(self.cwd)
+        self.assertEqual(os.getcwd(), before)
+
+        servers = {
+            "agent-board": {
+                "command": sys.executable,
+                "args": [str(ROOT / "server.py")],
+                "env": {
+                    "AGENT_BOARD_ROOM": "agent-board",
+                    "AGENT_BOARD_HANDLE": "builder",
+                },
+            }
+        }
+        agent = backend.create(
+            self.cwd, name="builder", model="claude-sonnet-5", mcp_servers=servers
+        )
+        self.assertRegex(
+            agent.agent_id,
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        )
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.SystemMessage("init", {"session_id": agent.agent_id}),
+                mod.AssistantMessage(
+                    [
+                        mod.ThinkingBlock("plan"),
+                        mod.ToolUseBlock("call-1", "Bash", {"command": "ls"}),
+                        mod.TextBlock("checking files"),
+                    ]
+                ),
+                mod.UserMessage([mod.ToolResultBlock("call-1", "a\nb", False)]),
+                mod.AssistantMessage([mod.TextBlock("all done")]),
+                mod.ResultMessage(
+                    "success",
+                    False,
+                    agent.agent_id,
+                    {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "cache_read_input_tokens": 100,
+                    },
+                    result="all done",
+                ),
+            ]
+        )
+        run = agent.send("hi", model="claude-sonnet-5")
+        deadline = time.time() + 3
+        while time.time() < deadline and not mod.ClaudeSDKClient.created:
+            time.sleep(0.01)
+        self.assertTrue(mod.ClaudeSDKClient.created)
+        options = mod.ClaudeSDKClient.created[-1].options
+        self.assertEqual(options.model, "claude-sonnet-5")
+        self.assertEqual(options.cwd, os.path.abspath(self.cwd))
+        self.assertEqual(options.env["ANTHROPIC_API_KEY"], "test-key")
+        self.assertEqual(options.permission_mode, "bypassPermissions")
+        self.assertEqual(options.setting_sources, ["project"])
+        self.assertEqual(json.loads(options.settings), {"disableAllHooks": True})
+        self.assertEqual(options.session_id, agent.agent_id)
+        self.assertFalse(hasattr(options, "resume"))
+        cfg = options.mcp_servers["agent-board"]
+        self.assertEqual(cfg["type"], "stdio")
+        self.assertEqual(cfg["command"], sys.executable)
+        self.assertEqual(cfg["args"], [str(ROOT / "server.py")])
+        self.assertEqual(
+            cfg["env"],
+            {"AGENT_BOARD_ROOM": "agent-board", "AGENT_BOARD_HANDLE": "builder"},
+        )
+
+        events = list(run.messages())
+        kinds = [event.type for event in events]
+        self.assertEqual(
+            kinds,
+            ["thinking", "tool_call", "assistant", "tool_call", "assistant", "usage", "status"],
+        )
+        self.assertEqual(events[0].text, "plan")
+        self.assertEqual(events[1].name, "Bash")
+        self.assertEqual(events[1].call_id, "call-1")
+        self.assertEqual(events[1].status, "running")
+        self.assertEqual(events[1].args, {"command": "ls"})
+        self.assertEqual(_assistant_texts([events[2]]), "checking files")
+        self.assertEqual(events[2].text, "checking files")
+        self.assertEqual(events[3].status, "completed")
+        self.assertEqual(events[3].result, "a\nb")
+        self.assertEqual(_assistant_texts([events[4]]), "all done")
+        self.assertIsInstance(events[5].usage, Usage)
+        self.assertEqual(events[5].usage.total_tokens, 115)
+        self.assertEqual(events[5].usage.context_tokens, 110)
+        self.assertEqual(events[5].usage.context_limit, 123456)
+        self.assertEqual(events[-1].status, "finished")
+        self.assertEqual(run.status, "finished")
+        self.assertEqual(run.total_tokens, 115)
+        self.assertEqual(run.text(), "checking filesall done")
+        result = run.wait()
+        self.assertEqual(result.status, "finished")
+        self.assertEqual(result.total_tokens, 115)
+        self.assertEqual(result.usage.context_limit, 123456)
+        client = mod.ClaudeSDKClient.created[-1]
+        self.assertEqual(client.queries, ["hi"])
+        self.assertTrue(client.disconnected)
+
+        # Later turns resume the session started by the successful first turn.
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.ResultMessage(
+                    "success",
+                    False,
+                    agent.agent_id,
+                    {"input_tokens": 2, "output_tokens": 3},
+                )
+            ]
+        )
+        resumed = backend.resume(
+            self.cwd,
+            agent.agent_id,
+            model="claude-sonnet-5",
+            mcp_servers=servers,
+        )
+        self.assertEqual(resumed.agent_id, agent.agent_id)
+        run2 = resumed.send("again")
+        events2 = list(run2.messages())
+        self.assertEqual(run2.wait().status, "finished")
+        self.assertEqual(events2[-1].status, "finished")
+        resumed_options = mod.ClaudeSDKClient.created[-1].options
+        self.assertEqual(resumed_options.resume, agent.agent_id)
+        self.assertFalse(hasattr(resumed_options, "session_id"))
+        self.assertEqual(resumed_options.env["ANTHROPIC_API_KEY"], "test-key")
+
+        # A resumed id with no transcript starts a new session with that id.
+        fresh = backend.resume(
+            self.cwd,
+            "00000000-0000-4000-8000-000000000001",
+            model="claude-sonnet-5",
+        )
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.ResultMessage(
+                    "success",
+                    False,
+                    "00000000-0000-4000-8000-000000000001",
+                    {"output_tokens": 1},
+                )
+            ]
+        )
+        fresh.send("start").wait()
+        fresh_options = mod.ClaudeSDKClient.created[-1].options
+        self.assertEqual(
+            fresh_options.session_id, "00000000-0000-4000-8000-000000000001"
+        )
+        self.assertFalse(hasattr(fresh_options, "resume"))
+
+        # A session on disk (from an earlier board process) resumes directly.
+        mod.sessions.append(
+            types.SimpleNamespace(
+                session_id="00000000-0000-4000-8000-000000000002",
+                summary="existing",
+                custom_title=None,
+                last_modified=1700000000000,
+                created_at=1699999999000,
+                tag="",
+            )
+        )
+        disk = backend.resume(
+            self.cwd,
+            "00000000-0000-4000-8000-000000000002",
+            model="claude-sonnet-5",
+        )
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.ResultMessage(
+                    "success",
+                    False,
+                    "00000000-0000-4000-8000-000000000002",
+                    {"output_tokens": 1},
+                )
+            ]
+        )
+        disk.send("resume me").wait()
+        self.assertEqual(
+            mod.ClaudeSDKClient.created[-1].options.resume,
+            "00000000-0000-4000-8000-000000000002",
+        )
+
+    def test_credentials_argument_used_at_create_resume(self):
+        self._install_fake_sdk()
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            backend = create_backend("claude", {"model": "claude-sonnet-5"})
+            self.assertIn("API key", backend.validate() or "")
+            backend.connect(self.cwd)
+            agent = backend.create(
+                self.cwd,
+                model="claude-sonnet-5",
+                credentials={"api_key": "create-key"},
+            )
+            agent.send("hi").wait()
+            self.assertEqual(
+                sys.modules["claude_agent_sdk"].ClaudeSDKClient.created[-1].options.env[
+                    "ANTHROPIC_API_KEY"
+                ],
+                "create-key",
+            )
+            self.assertEqual(backend.api_key, "")
+            backend.configure({"credentials": {"api_key": "nested-key"}})
+            backend.connect(self.cwd, no_settings=True)
+            agent2 = backend.create(self.cwd, model="claude-sonnet-5")
+            agent2.send("hi").wait()
+            options = sys.modules["claude_agent_sdk"].ClaudeSDKClient.created[-1].options
+            self.assertEqual(options.env["ANTHROPIC_API_KEY"], "nested-key")
+            self.assertIsNone(options.setting_sources)
+            self.assertEqual(json.loads(options.settings), {"disableAllHooks": True})
+
+    def test_error_results_exceptions_and_assistant_error(self):
+        mod = self._install_fake_sdk()
+        backend = create_backend(
+            "claude", {"api_key": "test-key", "model": "claude-sonnet-5"}
+        )
+        backend.connect(self.cwd)
+        agent = backend.create(self.cwd, model="claude-sonnet-5")
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.ResultMessage(
+                    "error_during_execution",
+                    True,
+                    agent.agent_id,
+                    result="rate limit reached, try later",
+                )
+            ]
+        )
+        run = agent.send("hi")
+        events = list(run.messages())
+        result = run.wait()
+        self.assertEqual(result.status, "error")
+        self.assertEqual(run.status, "error")
+        self.assertEqual(events[-1].type, "status")
+        self.assertEqual(events[-1].status, "error")
+        self.assertEqual(events[-1].text, "usage limit reached")
+
+        agent2 = backend.create(self.cwd, model="claude-sonnet-5")
+
+        class Boom(Exception):
+            stderr = "Invalid API key"
+
+        mod.ClaudeSDKClient.scripts.append(Boom("CLI exited"))
+        run2 = agent2.send("hi")
+        events2 = list(run2.messages())
+        result2 = run2.wait()
+        self.assertEqual(result2.status, "error")
+        self.assertEqual(events2[-1].type, "status")
+        self.assertIn("CLI exited", events2[-1].text)
+        self.assertIn("Invalid API key", events2[-1].text)
+
+        agent3 = backend.create(self.cwd, model="claude-sonnet-5")
+        mod.ClaudeSDKClient.scripts.append(
+            [
+                mod.AssistantMessage([], error="rate_limit"),
+                mod.ResultMessage("error_max_turns", True, agent3.agent_id),
+            ]
+        )
+        run3 = agent3.send("hi")
+        events3 = list(run3.messages())
+        self.assertEqual(run3.wait().status, "error")
+        statuses = [event for event in events3 if event.type == "status"]
+        self.assertEqual(statuses[0].status, "error")
+        self.assertEqual(statuses[0].text, "usage limit reached")
+        self.assertEqual(statuses[-1].text, "max turns")
+
+    def test_cancel_interrupts_the_active_turn(self):
+        mod = self._install_fake_sdk()
+        backend = create_backend(
+            "claude", {"api_key": "test-key", "model": "claude-sonnet-5"}
+        )
+        backend.connect(self.cwd)
+        agent = backend.create(self.cwd, model="claude-sonnet-5")
+        mod.ClaudeSDKClient.slow = True
+        run = agent.send("hi")
+        deadline = time.time() + 3
+        while time.time() < deadline and not (
+            mod.ClaudeSDKClient.created and mod.ClaudeSDKClient.created[-1].queries
+        ):
+            time.sleep(0.01)
+        self.assertTrue(mod.ClaudeSDKClient.created[-1].queries)
+        run.cancel()
+        events = list(run.messages())
+        result = run.wait()
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(run.status, "cancelled")
+        self.assertEqual(events[-1].type, "status")
+        self.assertEqual(events[-1].status, "cancelled")
+        client = mod.ClaudeSDKClient.created[-1]
+        self.assertTrue(client.interrupted)
+        self.assertTrue(client.disconnected)
+        # An idle-created agent has no live run left to cancel.
+        self.assertEqual(backend.cancel_runs(self.cwd, agent.agent_id), 0)
+
+    def test_mcp_validation_list_chats_and_delete(self):
+        mod = self._install_fake_sdk()
+        backend = create_backend("claude", {"api_key": "k"})
+        backend.connect(self.cwd)
+        with self.assertRaises(ValueError) as ctx:
+            backend.create(
+                self.cwd, model="claude-sonnet-5", mcp_servers={"agent-board": {"args": ["x"]}}
+            )
+        self.assertIn("needs a command", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            backend.resume(self.cwd, "", model="claude-sonnet-5")
+
+        mod.sessions.extend(
+            [
+                types.SimpleNamespace(
+                    session_id="s-1",
+                    summary="Fix bug",
+                    custom_title=None,
+                    last_modified=1700000000000,
+                    created_at=1699999999000,
+                    tag="",
+                ),
+                types.SimpleNamespace(
+                    session_id="s-2",
+                    summary="Hidden",
+                    custom_title="Hidden chat",
+                    last_modified=0,
+                    created_at=None,
+                    tag="__hidden",
+                ),
+            ]
+        )
+        chats = backend.list_chats(self.cwd)
+        self.assertEqual([chat.agent_id for chat in chats], ["s-1"])
+        self.assertEqual(chats[0].name, "Fix bug")
+        self.assertIsNotNone(chats[0].last_modified)
+        self.assertEqual(len(backend.list_chats(self.cwd, include_archived=True)), 2)
+        self.assertFalse(backend.supports_cursor_import())
+        self.assertEqual(backend.cancel_runs(self.cwd, "s-1"), 0)
+        backend.delete(self.cwd, "s-1")
+        self.assertEqual(mod.deleted_sessions, [("s-1", os.path.abspath(self.cwd))])
+        self.assertEqual(mod.listed_sessions[-1], os.path.abspath(self.cwd))
 
 
 def _fake_keyring(

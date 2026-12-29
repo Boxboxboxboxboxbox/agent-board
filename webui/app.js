@@ -9226,7 +9226,7 @@ function projectRooms(projectId) {
 }
 
 function providerEntries(providers) {
-  const order = ['cursor', 'opencode', 'omniroute'];
+  const order = ['cursor', 'claude', 'opencode', 'omniroute'];
   const ids = Object.keys(providers || {});
   ids.sort((a, b) => {
     const ai = order.indexOf(a);
@@ -9535,7 +9535,8 @@ function renderControl() {
   applyControlPanelMode();
   renderMasterDock(pid);
   renderTerminal();
-  renderGitPanel();
+  // Keep the focused input while typing instead of rebuilding the panel.
+  if (!gitFocusedInput()) renderGitPanel();
   if (state.git.project !== pid && !state.git.loading) loadGit(pid);
   startGitPoll();
 }
@@ -9571,7 +9572,7 @@ function spawnBlockReason(projectId, options = {}) {
     return 'Every configured provider is at its max_agents limit — raise it in the Provider manager or retire an agent.';
   }
   if (entries.some(([, info]) => info.enabled && !providerReady(info))) {
-    return 'No enabled provider is ready — install OpenCode or add credentials in the Provider manager.';
+    return 'No enabled provider is ready — install its SDK or add credentials in the Provider manager.';
   }
   return 'No enabled provider can spawn — enable one in the Provider manager.';
 }
@@ -9653,7 +9654,7 @@ function renderSwarm() {
     } else {
       for (const [id, info] of entries) {
         const ready = providerReady(info);
-        const notInstalled = id === 'opencode' && info.installed === false;
+        const notInstalled = info.installed === false;
         const cls = !info.enabled ? ' is-off' : !ready ? ' is-unconfigured' : '';
         const stateText = ready ? 'ready' : notInstalled ? 'not installed' : 'needs API key';
         const bits = [
@@ -10432,11 +10433,11 @@ async function loadGit(projectId, { silent = false, force = false } = {}) {
   if (!silent || force || changed) renderGitPanel();
 }
 
-function gitInputFocused() {
+function gitFocusedInput() {
   const body = $('#git-body');
   const active = document.activeElement;
-  if (!body || !active || !body.contains(active)) return false;
-  return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA';
+  if (!body || !active || !body.contains(active)) return null;
+  return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' ? active : null;
 }
 
 function pollGit() {
@@ -10447,7 +10448,7 @@ function pollGit() {
   if (document.hidden) return;
   const pid = gitProject();
   if (!pid || state.git.busy || state.git.loading) return;
-  if (gitInputFocused()) return;
+  if (gitFocusedInput()) return;
   loadGit(pid, { silent: true });
 }
 
@@ -11133,6 +11134,14 @@ function renderGitPanel() {
   const meta = $('#git-meta');
   if (!body) return;
   const git = state.git;
+  const focusedInput = gitFocusedInput();
+  const keepFocus = focusedInput
+    ? {
+        id: focusedInput.id,
+        start: typeof focusedInput.selectionStart === 'number' ? focusedInput.selectionStart : null,
+        end: typeof focusedInput.selectionEnd === 'number' ? focusedInput.selectionEnd : null,
+      }
+    : null;
   const previousViewport = $('#git-graph-viewport');
   if (previousViewport && previousViewport.clientHeight) {
     git.graphScrollTop = previousViewport.scrollTop;
@@ -11587,6 +11596,20 @@ function renderGitPanel() {
   body.appendChild(shell);
   body.appendChild(changesDock);
   body.appendChild(commitBar);
+  // Other refreshes may still rebuild the panel; keep the caret in the input.
+  if (keepFocus && keepFocus.id) {
+    const target = document.getElementById(keepFocus.id);
+    if (target && body.contains(target)) {
+      target.focus({ preventScroll: true });
+      if (keepFocus.start !== null && keepFocus.end !== null && typeof target.setSelectionRange === 'function') {
+        try {
+          target.setSelectionRange(keepFocus.start, keepFocus.end);
+        } catch (err) {
+          /* some inputs do not support selection ranges */
+        }
+      }
+    }
+  }
   if (git.graphScrollTop) viewport.scrollTop = git.graphScrollTop;
   if (git.graphScrollLeft) viewport.scrollLeft = git.graphScrollLeft;
 }
@@ -13567,6 +13590,7 @@ async function loadProvidersSettings() {
 const PROVIDER_INSTALLERS = {
   opencode: { label: 'OpenCode' },
   cursor: { label: 'Cursor SDK' },
+  claude: { label: 'Claude Agent SDK' },
 };
 
 function extractInstallCommand(...sources) {
@@ -13602,7 +13626,7 @@ function providerStatusInfo(id, info) {
     }
     return { text: 'Install status unavailable', cls: 'is-unknown', install: false };
   }
-  if (id === 'cursor' && info.installed === false) {
+  if ((id === 'cursor' || id === 'claude') && info.installed === false) {
     return { text: 'Not installed', cls: 'is-missing', install: true };
   }
   if (info.ready === true) return { text: 'Ready', cls: 'is-ready', install: false };
@@ -14430,7 +14454,7 @@ function renderProvidersSettings({ force = false } = {}) {
     const credFields = Array.isArray(info.credential_fields) ? info.credential_fields : [];
     const credSection = credFields.length
       ? el('div', { class: 'provider-cred-list' }, ...credFields.map((field) => buildCredentialField(id, field)))
-      : info.has_credential_fields === false && (id === 'cursor' || id === 'opencode')
+      : info.has_credential_fields === false && (id === 'cursor' || id === 'opencode' || id === 'claude')
         ? el('p', { class: 'hint provider-cred-unavailable' }, 'Credential fields are not reported by this server yet.')
         : null;
     const toggle = el(

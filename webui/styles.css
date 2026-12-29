@@ -6237,7 +6237,7 @@ html[data-blur="off"] .image-focus-tool {
 
 .provider-settings-list {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: stretch;
   gap: 11px;
 }
@@ -6250,7 +6250,7 @@ html[data-blur="off"] .image-focus-tool {
   grid-column: 1 / -1;
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1080px) {
   .provider-settings-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
