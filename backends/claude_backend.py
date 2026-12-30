@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -251,12 +252,123 @@ def subscription_login_ready(*, refresh: bool = False) -> bool:
 def login_hint() -> str:
     cli = bundled_claude_cli() or "claude"
     return (
-        "Claude needs a Pro login or a Console API key.\n"
-        "Sign in with Anthropic's own Claude Code flow, then leave "
-        "ANTHROPIC_API_KEY unset so the Pro plan is used:\n"
-        f"  {cli} auth login\n"
-        "Or save a Console API key in the Provider manager."
+        "Claude Pro needs a Claude Code sign-in on this machine.\n"
+        "Use Sign in with Claude Code in the Provider manager, or run:\n"
+        f"  {cli} auth login --claudeai\n"
+        "That login is stored by Claude Code in ~/.claude. The board reads "
+        "only whether you are signed in."
     )
+
+
+def api_key_hint() -> str:
+    return (
+        "Claude is set to bill a Console API key.\n"
+        "Save a Claude Console API key in the Provider manager "
+        "(or set ANTHROPIC_API_KEY)."
+    )
+
+
+AUTH_PLAN = "plan"
+AUTH_API = "api"
+
+
+def normalize_auth_mode(value: Any) -> str:
+    """Return 'plan', 'api', or '' when the caller did not choose a mode."""
+    mode = str(value or "").strip().lower()
+    if mode in (AUTH_API, "console", "key"):
+        return AUTH_API
+    if mode in (AUTH_PLAN, "pro", "subscription"):
+        return AUTH_PLAN
+    return ""
+
+
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_PROC: subprocess.Popen | None = None
+_LOGIN_LOG = ""
+_LOGIN_URL = ""
+_LOGIN_EXIT: int | None = None
+_LOGIN_URL_RE = re.compile(r"https://[^\s]+")
+
+
+def _login_reader(proc: subprocess.Popen) -> None:
+    global _LOGIN_LOG, _LOGIN_URL, _LOGIN_EXIT
+    chunks: list[str] = []
+    try:
+        stream = proc.stdout
+        if stream is not None:
+            for line in stream:
+                chunks.append(line)
+                text = "".join(chunks)[-4000:]
+                match = _LOGIN_URL_RE.search(text)
+                with _LOGIN_LOCK:
+                    _LOGIN_LOG = text
+                    if match and not _LOGIN_URL:
+                        _LOGIN_URL = match.group(0).rstrip(").,]")
+    except Exception:
+        pass
+    code = proc.wait()
+    with _LOGIN_LOCK:
+        _LOGIN_EXIT = int(code)
+        _AUTH_CACHE["at"] = 0.0
+
+
+def start_login() -> dict[str, Any]:
+    """Start Anthropic's own Claude Code subscription login. Does not collect credentials."""
+    global _LOGIN_PROC, _LOGIN_LOG, _LOGIN_URL, _LOGIN_EXIT
+    if subscription_login_ready(refresh=True):
+        return login_status()
+    cli = bundled_claude_cli()
+    if not cli:
+        raise RuntimeError("Claude Code is not installed. Install the Claude Agent SDK first.")
+    with _LOGIN_LOCK:
+        if _LOGIN_PROC is not None and _LOGIN_PROC.poll() is None:
+            raise RuntimeError("a Claude Code sign-in is already running")
+        env = os.environ.copy()
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        try:
+            proc = subprocess.Popen(
+                [cli, "auth", "login", "--claudeai"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"could not start Claude Code sign-in: {exc}") from None
+        _LOGIN_PROC = proc
+        _LOGIN_LOG = ""
+        _LOGIN_URL = ""
+        _LOGIN_EXIT = None
+    threading.Thread(target=_login_reader, args=(proc,), name="claude-login", daemon=True).start()
+    return login_status()
+
+
+def login_status() -> dict[str, Any]:
+    """Public sign-in status. Never includes tokens or the raw login log."""
+    with _LOGIN_LOCK:
+        proc = _LOGIN_PROC
+        running = bool(proc is not None and proc.poll() is None)
+        url = _LOGIN_URL if running else ""
+        exit_code = None if running else _LOGIN_EXIT
+    logged_in = subscription_login_ready(refresh=not running)
+    if logged_in:
+        message = "Signed in to Claude Code. Pro plan usage is ready."
+    elif running:
+        message = "Finish signing in with Anthropic in the browser."
+    elif exit_code not in (None, 0):
+        message = "Claude Code sign-in did not finish. Try Sign in again."
+    else:
+        message = "Not signed in to Claude Code."
+    return {
+        "running": running,
+        "logged_in": logged_in,
+        "url": url,
+        "exit_code": exit_code,
+        "message": message,
+    }
 
 
 # --------------------------------------------------------------------------- API key check / models
@@ -756,6 +868,7 @@ class ClaudeBackend:
 
     def __init__(self) -> None:
         self._api_key = ""
+        self._auth_mode = ""
         self._model = DEFAULT_MODEL
         self._cwd = ""
         self._no_settings = False
@@ -775,6 +888,9 @@ class ClaudeBackend:
             key = os.environ.get("ANTHROPIC_API_KEY")
         if isinstance(key, str) and key.strip():
             self._api_key = key.strip()
+        mode = normalize_auth_mode(settings.get("auth_mode"))
+        if mode:
+            self._auth_mode = mode
         model = settings.get("model")
         if isinstance(model, str) and model.strip():
             self._model = canonical_model(model)
@@ -824,11 +940,13 @@ class ClaudeBackend:
             import claude_agent_sdk  # noqa: F401
         except ImportError:
             return "pip install claude-agent-sdk to use the Claude provider"
-        api_key = self._resolve_api_key(credentials)
-        if not api_key:
+        api_key = "" if self._auth_mode == AUTH_PLAN else self._resolve_api_key(credentials)
+        if self._auth_mode == AUTH_PLAN or (not self._auth_mode and not api_key):
             if subscription_login_ready():
                 return None
             return login_hint()
+        if not api_key:
+            return api_key_hint()
         try:
             fetch_models(api_key, limit=1)
         except ClaudeApiError as exc:
@@ -911,7 +1029,7 @@ class ClaudeBackend:
     ) -> Any:
         from claude_agent_sdk import ClaudeAgentOptions
 
-        api_key = self._resolve_api_key(credentials)
+        api_key = "" if self._auth_mode == AUTH_PLAN else self._resolve_api_key(credentials)
         env: dict[str, str] = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         if api_key:
             env["ANTHROPIC_API_KEY"] = api_key
@@ -972,7 +1090,7 @@ class ClaudeBackend:
         return out
 
     def list_models(self) -> list[ModelInfo]:
-        api_key = self._resolve_api_key()
+        api_key = "" if self._auth_mode == AUTH_PLAN else self._resolve_api_key()
         if not api_key:
             return [
                 ModelInfo(

@@ -98,6 +98,7 @@ DEFAULT_LIMITS: dict[str, Any] = {
             "enabled": True,
             "max_agents": 2,
             "allowed_models": list(DEFAULT_ALLOWED_MODELS["claude"]),
+            "auth_mode": "plan",
         },
         "opencode": {
             "enabled": True,
@@ -413,11 +414,15 @@ def _normalise_limits(limits: dict[str, Any]) -> dict[str, Any]:
             allowed = list(dict.fromkeys(cursor_backend.canonical_model(item) for item in allowed))
         elif provider == "claude":
             allowed = list(dict.fromkeys(claude_backend.canonical_model(item) for item in allowed))
-        providers[provider] = {
+        row = {
             "enabled": bool(cfg.get("enabled", False)),
             "max_agents": max_agents,
             "allowed_models": allowed,
         }
+        if provider == "claude":
+            mode = claude_backend.normalize_auth_mode(cfg.get("auth_mode")) or "plan"
+            row["auth_mode"] = mode
+        providers[provider] = row
     out = dict(limits)
     out["providers"] = providers
     for key in ("tokens_per_hour", "per_project_max_agents"):
@@ -455,6 +460,7 @@ def limits_public_dict(limits: dict[str, Any]) -> dict[str, Any]:
                 "enabled": bool(cfg["enabled"]),
                 "max_agents": int(cfg["max_agents"]),
                 "allowed_models": list(cfg["allowed_models"]),
+                **({"auth_mode": cfg["auth_mode"]} if provider_id == "claude" and cfg.get("auth_mode") else {}),
             }
             for provider_id, cfg in sorted(limits["providers"].items())
         },
@@ -496,7 +502,10 @@ def _apply_limits_patch(current: dict[str, Any], patch: Any) -> dict[str, Any]:
                 raise MasterServiceError(f"invalid provider id {raw_id!r}")
             if not isinstance(raw_cfg, dict):
                 raise MasterServiceError(f"providers.{provider_id} must be an object")
-            unknown_cfg = set(raw_cfg) - {"enabled", "max_agents", "allowed_models"}
+            allowed_cfg = {"enabled", "max_agents", "allowed_models"}
+            if provider_id == "claude":
+                allowed_cfg.add("auth_mode")
+            unknown_cfg = set(raw_cfg) - allowed_cfg
             if unknown_cfg:
                 raise MasterServiceError(
                     f"unknown limits field: providers.{provider_id}.{sorted(unknown_cfg)[0]}"
@@ -531,6 +540,13 @@ def _apply_limits_patch(current: dict[str, Any], patch: Any) -> dict[str, Any]:
                         )
                     cleaned.append(item.strip())
                 cfg["allowed_models"] = cleaned
+            if provider_id == "claude" and "auth_mode" in raw_cfg:
+                mode = claude_backend.normalize_auth_mode(raw_cfg.get("auth_mode"))
+                if not mode:
+                    raise MasterServiceError(
+                        "providers.claude.auth_mode must be plan or api"
+                    )
+                cfg["auth_mode"] = mode
             merged["providers"][provider_id] = cfg
     return _normalise_limits(merged)
 
@@ -692,7 +708,20 @@ def _provider_backend_settings(
         for extra in _EXTRA_CREDENTIAL_FIELDS.get(provider_id, ()):
             if creds.get(extra):
                 settings[extra] = creds[extra]
+    if provider_id == "claude":
+        settings["auth_mode"] = claude_auth_mode()
     return settings, creds
+
+
+def claude_auth_mode() -> str:
+    """Saved Claude billing mode: plan (Pro login) or api (Console key)."""
+    try:
+        limits = board._read(load_limits)
+        cfg = limits.get("providers", {}).get("claude") or {}
+        mode = claude_backend.normalize_auth_mode(cfg.get("auth_mode"))
+    except Exception:
+        mode = ""
+    return mode or "plan"
 
 
 def _validate_credential_field(provider_id: Any, field: Any) -> tuple[str, dict[str, Any]]:
@@ -776,6 +805,9 @@ def _provider_public_status(
     settings_map: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     cfg = cfg or {"enabled": False, "max_agents": 0, "allowed_models": []}
+    auth_mode = "plan"
+    if provider_id == "claude":
+        auth_mode = claude_backend.normalize_auth_mode(cfg.get("auth_mode")) or "plan"
     fields = provider_credential_fields(provider_id)
     required_ok = all(not field["required"] or field["set"] for field in fields)
     installed: bool | None = None
@@ -818,10 +850,13 @@ def _provider_public_status(
         ready = bool(required_ok and installed is True)
     elif provider_id == "claude":
         env_key = bool(str(os.environ.get("ANTHROPIC_API_KEY") or "").strip())
-        ready = bool(installed is True and (any_cred or env_key or claude_login))
+        if auth_mode == "api":
+            ready = bool(installed is True and (any_cred or env_key))
+        else:
+            ready = bool(installed is True and claude_login)
     else:
         ready = bool(required_ok and configured and installed is not False)
-    return {
+    payload = {
         "enabled": bool(cfg["enabled"]),
         "configured": configured,
         "max_agents": int(cfg["max_agents"]),
@@ -834,6 +869,10 @@ def _provider_public_status(
         "credential_fields": fields,
         "install_command": command,
     }
+    if provider_id == "claude":
+        payload["auth_mode"] = auth_mode
+        payload["claude_login"] = claude_login
+    return payload
 
 
 def _provider_fallback_models(
@@ -1167,7 +1206,9 @@ def agent_first_prompt(
             f"dev room (#{room} unless there is a dedicated dev room) with a clear spec and end "
             f"your turn so an agent can pick it up. You are woken only when someone explicitly "
             f"references you as @{handle} or addresses a message to you; unaddressed asks, "
-            f"tasks, human posts and @everyone do not wake you. {board.MASTER_IMAGE_INSTRUCTIONS} "
+            f"tasks, human posts and @everyone do not wake you. "
+            f"Regular room messages will not wake you. You need to be @{handle}. "
+            f"{board.MASTER_IMAGE_INSTRUCTIONS} "
             f"{OWNED_TURN_RULES}"
         )
     else:

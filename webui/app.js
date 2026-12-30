@@ -9276,6 +9276,8 @@ function normalizeOwnedProviders(raw) {
       credential_fields: normalizeCredentialFields(rawCreds),
       has_credential_fields: hasCreds,
       install_command: extractInstallCommand(item),
+      auth_mode: item.auth_mode === 'api' ? 'api' : item.auth_mode === 'plan' ? 'plan' : '',
+      claude_login: Boolean(item.claude_login),
     };
   };
   if (Array.isArray(raw)) {
@@ -13765,6 +13767,7 @@ function providersLimitsUnion() {
       max_agents: Number(cfg.max_agents) || 0,
       allowed_models: Array.isArray(cfg.allowed_models) ? cfg.allowed_models.slice() : [],
       live_agents: Number(base.live_agents) || 0,
+      auth_mode: cfg.auth_mode === 'api' || cfg.auth_mode === 'plan' ? cfg.auth_mode : base.auth_mode || '',
     };
   }
   return union;
@@ -13780,6 +13783,7 @@ function normalizeLimitsResponse(response) {
       enabled: Boolean(cfg.enabled),
       max_agents: Number(cfg.max_agents) || 0,
       allowed_models: Array.isArray(cfg.allowed_models) ? cfg.allowed_models.slice() : [],
+      auth_mode: cfg.auth_mode === 'api' ? 'api' : cfg.auth_mode === 'plan' ? 'plan' : '',
     };
   };
   if (Array.isArray(rawProviders)) {
@@ -13902,7 +13906,9 @@ function providerStatusInfo(id, info) {
   if ((id === 'cursor' || id === 'claude') && info.installed === false) {
     return { text: 'Not installed', cls: 'is-missing', install: true };
   }
-  const missing = id === 'claude' ? 'Needs login or API key' : 'Needs API key';
+  const missing = id === 'claude'
+    ? (info.auth_mode === 'api' ? 'Needs API key' : 'Needs Claude Code sign-in')
+    : 'Needs API key';
   if (info.ready === true) return { text: 'Ready', cls: 'is-ready', install: false };
   if (info.ready === false) return { text: missing, cls: 'is-missing', install: false };
   return info.enabled && info.configured
@@ -13912,6 +13918,144 @@ function providerStatusInfo(id, info) {
 
 function credDomId(providerId, fieldName) {
   return `provider-${String(providerId).replace(/[^a-zA-Z0-9_-]/g, '-')}-cred-${String(fieldName).replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+}
+
+function claudeAuthMode(info, cfg) {
+  const raw = (cfg && cfg.auth_mode) || (info && info.auth_mode) || 'plan';
+  return raw === 'api' ? 'api' : 'plan';
+}
+
+function buildClaudeAuthControls(info, cfg) {
+  const mode = claudeAuthMode(info, cfg);
+  const signedIn = Boolean(info && info.claude_login);
+  const login = state.claudeLogin || {};
+  const statusText = login.message
+    || (signedIn ? 'Signed in to Claude Code. Pro plan usage is ready.' : 'Not signed in to Claude Code.');
+  const modeField = el(
+    'fieldset',
+    { class: 'claude-auth-modes' },
+    el('legend', {}, 'Bill Claude with'),
+    el(
+      'label',
+      { class: 'claude-auth-option' },
+      el('input', {
+        type: 'radio',
+        name: 'claude-auth-mode',
+        value: 'plan',
+        checked: mode === 'plan',
+      }),
+      'Pro plan'
+    ),
+    el(
+      'label',
+      { class: 'claude-auth-option' },
+      el('input', {
+        type: 'radio',
+        name: 'claude-auth-mode',
+        value: 'api',
+        checked: mode === 'api',
+      }),
+      'Console API key'
+    )
+  );
+  const children = [
+    modeField,
+    el(
+      'p',
+      { class: 'claude-auth-status', dataset: { claudeLoginStatus: '1' } },
+      mode === 'plan'
+        ? statusText
+        : 'Console API usage is billed separately from a Claude Pro plan.'
+    ),
+  ];
+  if (mode === 'plan') {
+    const actions = el('div', { class: 'claude-auth-actions' });
+    actions.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-secondary btn-small',
+          dataset: { claudeLogin: '1' },
+          disabled: Boolean(login.running),
+        },
+        login.running ? 'Waiting for sign-in…' : signedIn ? 'Sign in again' : 'Sign in with Claude Code'
+      )
+    );
+    if (login.url) {
+      actions.appendChild(
+        el(
+          'a',
+          {
+            class: 'btn btn-ghost btn-small',
+            href: login.url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          },
+          'Open Anthropic sign-in'
+        )
+      );
+    }
+    children.push(actions);
+    children.push(
+      el(
+        'p',
+        { class: 'hint' },
+        'Sign-in uses Anthropic’s Claude Code login on this machine. The board does not ask for your Claude password.'
+      )
+    );
+  } else {
+    const fields = Array.isArray(info && info.credential_fields) ? info.credential_fields : [];
+    if (fields.length) {
+      children.push(el('div', { class: 'provider-cred-list' }, ...fields.map((field) => buildCredentialField('claude', field))));
+    }
+  }
+  return el('div', { class: 'claude-auth' }, ...children);
+}
+
+async function startClaudeLogin() {
+  state.claudeLogin = { running: true, message: 'Starting Claude Code sign-in…' };
+  renderProvidersSettings({ force: true });
+  try {
+    const result = await ownedApi('/api/providers/claude/login', { method: 'POST', body: {} });
+    state.claudeLogin = {
+      running: Boolean(result && result.running),
+      message: (result && result.message) || '',
+      url: (result && result.url) || '',
+    };
+  } catch (err) {
+    state.claudeLogin = { running: false, message: (err && err.message) || 'Could not start Claude Code sign-in.' };
+    renderProvidersSettings({ force: true });
+    return;
+  }
+  renderProvidersSettings({ force: true });
+  if (state.claudeLogin.running) pollClaudeLogin();
+  else await refreshOwned();
+}
+
+function pollClaudeLogin() {
+  window.setTimeout(async () => {
+    try {
+      const result = await ownedApi('/api/providers/claude/login');
+      state.claudeLogin = {
+        running: Boolean(result && result.running),
+        message: (result && result.message) || '',
+        url: (result && result.url) || '',
+      };
+    } catch (err) {
+      state.claudeLogin = { running: false, message: (err && err.message) || 'Claude Code sign-in status was lost.' };
+      renderProvidersSettings({ force: true });
+      return;
+    }
+    renderProvidersSettings({ force: true });
+    if (state.claudeLogin.running) {
+      pollClaudeLogin();
+      return;
+    }
+    delete state.providerModels.claude;
+    await refreshOwned();
+    renderProvidersSettings({ force: true });
+  }, 1500);
 }
 
 function buildCredentialField(providerId, field) {
@@ -14283,6 +14427,7 @@ function ensureProviderLimit(id) {
       enabled: Boolean(info.enabled),
       max_agents: Number(info.max_agents) || 0,
       allowed_models: Array.isArray(info.allowed_models) ? info.allowed_models.slice() : [],
+      auth_mode: info.auth_mode === 'api' ? 'api' : 'plan',
     };
   }
   const cfg = state.limits.providers[id];
@@ -14731,13 +14876,7 @@ function renderProvidersSettings({ force = false } = {}) {
       : info.has_credential_fields === false && (id === 'cursor' || id === 'opencode' || id === 'claude')
         ? el('p', { class: 'hint provider-cred-unavailable' }, 'Credential fields are not reported by this server yet.')
         : null;
-    const claudeHint = id === 'claude'
-      ? el(
-          'p',
-          { class: 'hint provider-cred-unavailable' },
-          'For a Claude Pro plan, sign in with Claude Code (`claude auth login`) and leave the API key empty. A Console API key is optional and bills the API instead of the plan.'
-        )
-      : null;
+    const claudeAuth = id === 'claude' ? buildClaudeAuthControls(info, cfg) : null;
     const toggle = el(
       'button',
       {
@@ -14770,8 +14909,7 @@ function renderProvidersSettings({ force = false } = {}) {
           toggle
         ),
         statusRow,
-        credSection,
-        claudeHint,
+        id === 'claude' ? claudeAuth : credSection,
         el(
           'div',
           { class: 'provider-row-fields' },
@@ -14933,6 +15071,10 @@ async function handleSaveProviders() {
         max_agents: maxAgents,
         allowed_models: models,
       };
+      if (id === 'claude') {
+        const modeInput = row.querySelector('input[name="claude-auth-mode"]:checked');
+        providersPayload[id].auth_mode = modeInput && modeInput.value === 'api' ? 'api' : 'plan';
+      }
     }
     const body = { providers: providersPayload, tokens_per_hour: tokensPerHour, per_project_max_agents: perProject };
     state.savingLimits = true;
@@ -15517,6 +15659,11 @@ function bindSwarmEvents() {
         startInlineInstall(installBtn.dataset.installProvider || 'opencode');
         return;
       }
+      const claudeLoginBtn = event.target.closest && event.target.closest('[data-claude-login]');
+      if (claudeLoginBtn) {
+        startClaudeLogin();
+        return;
+      }
       const pickerToggle = event.target.closest && event.target.closest('.model-picker-toggle');
       if (pickerToggle) {
         toggleModelPicker(pickerToggle.closest('.model-picker'));
@@ -15542,6 +15689,13 @@ function bindSwarmEvents() {
       }
       const credBtn = event.target.closest && event.target.closest('[data-cred-action]');
       if (credBtn) handleCredentialAction(credBtn);
+    });
+    providerList.addEventListener('change', (event) => {
+      const radio = event.target.closest && event.target.closest('input[name="claude-auth-mode"]');
+      if (!radio) return;
+      ensureProviderLimit('claude').auth_mode = radio.value === 'api' ? 'api' : 'plan';
+      markProvidersDirty(0);
+      renderProvidersSettings({ force: true });
     });
     providerList.addEventListener('input', (event) => {
       const modelInput = event.target.closest && event.target.closest('.model-custom-input');

@@ -825,14 +825,14 @@ them lives only in the standalone Web UI process (`./run.sh` or
   **Install** button (`npm install -g opencode-ai`, or the official installer;
   never sudo). Cursor needs `.venv/bin/pip install cursor-sdk` and an API key.
   Claude runs Claude Code through the Claude Agent SDK: `.venv/bin/pip
-  install claude-agent-sdk` (or the **Install** button). For a Claude Pro
-  plan, sign in with Anthropic's own Claude Code login (`claude auth login`,
-  or the Claude Code binary bundled with the SDK) and leave
-  `ANTHROPIC_API_KEY` unset; that usage draws from the plan limits.
-  A Console API key is optional and bills the API instead. The board never
-  stores a Claude.ai password or session token. With a Console key the model
-  list comes from the Anthropic Models API; with a plan login it uses the
-  built-in Claude model list.
+  install claude-agent-sdk` (or the **Install** button). The Claude row has
+  a **Bill Claude with** choice. **Pro plan** uses the Claude Code login
+  already stored in `~/.claude` and draws from the plan limits. **Sign in
+  with Claude Code** starts Anthropic's own `claude auth login --claudeai`
+  flow; the board never asks for or stores a Claude.ai password. **Console
+  API key** bills the Anthropic API instead, even when a Pro login exists.
+  With a Console key the model list comes from the Anthropic Models API;
+  with a plan login it uses the built-in Claude model list.
   A **Hooks** section below Providers shows Claude Code, Grok Build and Freebuff
   hooks status (installed / partial / config error, with the config path) and
   one button per client: **Install** writes that client's hook file through the

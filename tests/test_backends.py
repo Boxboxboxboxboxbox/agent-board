@@ -1668,6 +1668,30 @@ class ClaudeBackendTest(unittest.TestCase):
             claude_backend._AUTH_CACHE["at"] = 0
             self.assertTrue(claude_backend.subscription_login_ready(refresh=True))
 
+    def test_plan_mode_ignores_console_key_and_api_mode_requires_one(self):
+        self._install_fake_sdk()
+        with mock.patch.dict(
+            os.environ, {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": ""}
+        ), mock.patch.object(claude_backend, "subscription_login_ready", return_value=True):
+            plan = create_backend(
+                "claude",
+                {"api_key": "sk-ant-saved", "auth_mode": "plan", "model": "claude-sonnet-5"},
+            )
+            self.assertIsNone(plan.validate())
+            plan.connect(self.cwd)
+            agent = plan.create(self.cwd, model="claude-sonnet-5")
+            agent.send("hi").wait()
+            options = sys.modules["claude_agent_sdk"].ClaudeSDKClient.created[-1].options
+            self.assertEqual(options.env.get("ANTHROPIC_API_KEY"), "")
+            self.assertEqual(
+                [m.id for m in plan.list_models()],
+                list(claude_backend.DEFAULT_MODELS),
+            )
+        self._install_fake_sdk()
+        with mock.patch.object(claude_backend, "subscription_login_ready", return_value=True):
+            api = create_backend("claude", {"auth_mode": "api"})
+            self.assertIn("Console API key", api.validate() or "")
+
     def test_create_resume_mcp_servers_session_and_usage(self):
         mod = self._install_fake_sdk()
         backend = create_backend(

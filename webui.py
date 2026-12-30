@@ -2294,6 +2294,19 @@ class BoardHandler(BaseHTTPRequestHandler):
 
         if len(parts) >= 3 and parts[0] == "api" and parts[1] == "providers":
             master = load_master_service()
+            if len(parts) == 4 and parts[2].strip().lower() == "claude" and parts[3] == "login":
+                if method == "GET":
+                    self._send_json(HTTPStatus.OK, {"ok": True, **master.claude_backend.login_status()})
+                    return
+                if method == "POST":
+                    try:
+                        status = master.claude_backend.start_login()
+                    except RuntimeError as exc:
+                        raise ApiError(HTTPStatus.CONFLICT, str(exc)) from None
+                    self._send_json(HTTPStatus.OK, {"ok": True, **status})
+                    return
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
             if len(parts) == 4 and parts[3] == "install":
                 installer = {
                     "opencode": master.opencode_backend,

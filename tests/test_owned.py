@@ -3361,10 +3361,26 @@ class ProviderWiringTest(MasterServiceTestCase):
             )
             after = ms.snapshot(board, service)["providers"]["claude"]
         self.assertTrue(after["credential_fields"][0]["set"])
-        self.assertTrue(after["ready"])
+        self.assertEqual(after["auth_mode"], "plan")
+        self.assertFalse(after["ready"])
         self.assertTrue(after["configured"])
         self.assertNotIn("sk-ant-secret", json.dumps(after))
+        ms.update_limits_in_db(board, {"providers": {"claude": {"auth_mode": "api"}}})
+        with self.fake_keyring() as fake, mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={
+                "installed": True,
+                "path": "/venv/bin/python",
+                "version": "0.2.205",
+            },
+        ), mock.patch.object(ms.claude_backend, "subscription_login_ready", return_value=False):
+            fake.store[("agent-board", "provider:claude:api_key")] = "sk-ant-secret"
+            api_mode = ms.snapshot(board, service)["providers"]["claude"]
+        self.assertEqual(api_mode["auth_mode"], "api")
+        self.assertTrue(api_mode["ready"])
 
+        ms.update_limits_in_db(board, {"providers": {"claude": {"auth_mode": "plan"}}})
         with self.fake_keyring(), mock.patch.object(
             ms.claude_backend,
             "detect",
@@ -3376,6 +3392,8 @@ class ProviderWiringTest(MasterServiceTestCase):
         ), mock.patch.object(ms.claude_backend, "subscription_login_ready", return_value=True):
             logged_in = ms.snapshot(board, service)["providers"]["claude"]
         self.assertFalse(logged_in["credential_fields"][0]["set"])
+        self.assertEqual(logged_in["auth_mode"], "plan")
+        self.assertTrue(logged_in["claude_login"])
         self.assertTrue(logged_in["ready"])
         self.assertTrue(logged_in["configured"])
 
@@ -3788,6 +3806,32 @@ class ProviderWiringTest(MasterServiceTestCase):
             self.assertIs(data["installed"], True)
             self.assertEqual(data["command"], command)
 
+    def test_claude_login_http_endpoint(self):
+        status_payload = {
+            "running": True,
+            "logged_in": False,
+            "url": "https://claude.ai/oauth/authorize",
+            "exit_code": None,
+            "message": "Finish signing in with Anthropic in the browser.",
+        }
+        with self.running_server(with_master=True) as (base, httpd):
+            with mock.patch.object(
+                ms.claude_backend, "start_login", return_value=dict(status_payload)
+            ) as start, mock.patch.object(
+                ms.claude_backend, "login_status", return_value=dict(status_payload)
+            ):
+                status, data = self.http_request(
+                    base, "POST", "/api/providers/claude/login", {}
+                )
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["running"])
+                self.assertEqual(data["url"], "https://claude.ai/oauth/authorize")
+                self.assertNotIn("token", json.dumps(data).lower())
+                start.assert_called_once_with()
+                status, data = self.http_request(base, "GET", "/api/providers/claude/login")
+                self.assertEqual(status, 200, data)
+                self.assertFalse(data["logged_in"])
+
 
 class ClaudeOwnedAgentTest(MasterServiceTestCase):
     def setUp(self):
@@ -3813,6 +3857,7 @@ class ClaudeOwnedAgentTest(MasterServiceTestCase):
             return_value={"installed": True, "path": None, "version": "0.2.205"},
         ):
             fake.store[("agent-board", "provider:claude:api_key")] = "sk-ant-test"
+            ms.update_limits_in_db(board, {"providers": {"claude": {"auth_mode": "api"}}})
             agent = service.spawn("proj", "room1", "claude", "claude-sonnet-5", brief="")
             handle = agent["handle"]
             chat = agent["provider_chat"]
@@ -3938,6 +3983,8 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         self.assertIn("dev room", text)
         self.assertIn("end your turn", text)
         self.assertIn("coordinate", text)
+        self.assertIn("regular room messages will not wake you", text)
+        self.assertIn("you need to be @master-agent", text)
 
     def test_every_prompt_and_wake_prompt_includes_budget_and_warnings(self):
         self.write_providers('[providers.fake]\nreplies = ["one", "two", "three"]\ntotal_tokens = 0\n')
