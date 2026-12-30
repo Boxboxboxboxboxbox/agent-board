@@ -548,17 +548,32 @@ def test_two_process_roundtrip(home: Path) -> None:
 
 
 def test_limits_and_full(home: Path) -> None:
-    """8 KB bodies are refused; >2 KB bodies truncate unless full=true; rooms normalise."""
+    """8 KB bodies stay inline; longer bodies are attached as message.txt."""
     room = "limits-room"
     client = Client(home)
     try:
         joined = client.tool("board_join", room=" Limits_Room ", author="a", project="limits-proj")
         assert "room limits-room" in joined, joined
 
-        is_error, text = client.tool_error(
-            "board_post", room=room, author="a", kind="note", body="x" * 9000
+        spilled = "x" * 9000
+        posted_spill = client.tool(
+            "board_post", room=room, author="a", kind="note", body=spilled
         )
-        assert is_error and "limit is 8192" in text, text
+        spill_seq = _seq(posted_spill)
+        con = _connect(home)
+        try:
+            row = con.execute(
+                "SELECT body, refs FROM messages WHERE seq = ?", (spill_seq,)
+            ).fetchone()
+        finally:
+            con.close()
+        assert row is not None, posted_spill
+        assert len(row[0].encode("utf-8")) <= 8192, row[0]
+        refs = json.loads(row[1] or "[]")
+        files = [ref for ref in refs if isinstance(ref, dict) and ref.get("name") == "message.txt"]
+        assert len(files) == 1, refs
+        path = home / "uploads" / files[0]["id"]
+        assert path.read_text(encoding="utf-8") == spilled, path
 
         is_error, text = client.tool_error(
             "board_post", room=room, author="a", kind="gotcha", body="nope"
@@ -609,7 +624,7 @@ def test_limits_and_full(home: Path) -> None:
     assert "row 09" in ten_whole, ten_whole
     assert ("z" * 197) + "..." in trimmed, trimmed
     print(
-        f"     refused 9000 bytes, whitespace/65-char authors, bad kind and bad seq; "
+        f"     spilled 9000 bytes to message.txt, whitespace/65-char authors, bad kind and bad seq; "
         f"[{seq}] keeps lines indented, [{ten_seq}] shows 6 of 10, [{long_seq}] trims at 200"
     )
 

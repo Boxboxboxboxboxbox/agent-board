@@ -797,11 +797,23 @@ def _provider_public_status(
             command = claude_backend.install_command()
     any_cred = any(field["set"] for field in fields) or bool(_extra_credential_values(provider_id))
     has_settings = provider_id in settings_map
+    claude_login = False
+    if provider_id == "claude":
+        try:
+            claude_login = bool(claude_backend.subscription_login_ready())
+        except Exception:
+            claude_login = False
     configured = bool(
-        has_settings or any_cred or (provider_id == "opencode" and installed is True)
+        has_settings
+        or any_cred
+        or claude_login
+        or (provider_id == "opencode" and installed is True)
     )
     if provider_id == "opencode":
         ready = bool(required_ok and installed is True)
+    elif provider_id == "claude":
+        env_key = bool(str(os.environ.get("ANTHROPIC_API_KEY") or "").strip())
+        ready = bool(installed is True and (any_cred or env_key or claude_login))
     else:
         ready = bool(required_ok and configured and installed is not False)
     return {

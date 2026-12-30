@@ -6,6 +6,7 @@ const HUMAN = 'human';
 const POLL_MS = 2000;
 const HUMAN_SESSION = browserSession();
 const MAX_BODY_BYTES = 8192;
+const MAX_SPILL_BYTES = 8 * 1024 * 1024;
 const IDLE_TIMEOUT_DEFAULT = 300;
 const KIND_ORDER = ['all', 'note', 'ask', 'task', 'answer', 'decision', 'status', 'artifact'];
 const KIND_LABELS = {
@@ -4140,6 +4141,46 @@ function clearAttachments() {
   renderAttachments();
 }
 
+function utf8Bytes(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function utf8Prefix(text, maxBytes) {
+  if (utf8Bytes(text) <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8Bytes(text.slice(0, mid)) <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return text.slice(0, lo);
+}
+
+async function spillLongBody(roomId, body) {
+  const size = utf8Bytes(body);
+  if (size > MAX_SPILL_BYTES) {
+    throw new Error('Message is over the 8 MB text-file limit.');
+  }
+  if (size <= MAX_BODY_BYTES) return { body, extraRef: null };
+  const file = new File([body], 'message.txt', { type: 'text/plain' });
+  const data = await uploadToRoom(roomId, file);
+  const header = `This message is ${size} bytes, over the 8 KB board limit. Full text is attached as message.txt.\n\n`;
+  const roomLeft = MAX_BODY_BYTES - utf8Bytes(header);
+  let short = header + utf8Prefix(body, Math.max(0, roomLeft));
+  if (utf8Bytes(short) > MAX_BODY_BYTES) short = utf8Prefix(short, MAX_BODY_BYTES);
+  return {
+    body: short,
+    extraRef: {
+      kind: data.kind || 'file',
+      id: data.id,
+      name: data.name || 'message.txt',
+      url: data.url,
+      size: data.size || size,
+    },
+  };
+}
+
 async function uploadToRoom(roomId, file) {
   const response = await fetch(
     `/api/rooms/${encodeURIComponent(roomId)}/upload?name=${encodeURIComponent(file.name || 'file')}`,
@@ -4224,23 +4265,28 @@ async function handleComposerSubmit(event) {
     showComposerError('Wait for the upload to finish, then send.');
     return;
   }
-  const outgoingBody = body || `Attached: ${state.attachments.map((item) => item.name).join(', ')}`;
-  const byteCount = new TextEncoder().encode(outgoingBody).length;
-  if (byteCount > MAX_BODY_BYTES) {
-    showComposerError('Message is over the 8 KB board limit. Shorten it and try again.');
+  let outgoingBody = body || `Attached: ${state.attachments.map((item) => item.name).join(', ')}`;
+  let extraRef = null;
+  setSending(true);
+  try {
+    const spilled = await spillLongBody(room.id, outgoingBody);
+    outgoingBody = spilled.body;
+    extraRef = spilled.extraRef;
+  } catch (err) {
+    setSending(false);
+    showComposerError(err.message || 'Could not attach the long message as a text file.');
     bodyEl.focus();
     return;
   }
 
-  const mentioned = mentionedAgents(room, outgoingBody);
+  const mentioned = mentionedAgents(room, body || outgoingBody);
   const payload = { author: HUMAN, kind: state.composerKind, body: outgoingBody, session: HUMAN_SESSION };
   if (mentioned.length) payload.to = mentioned[0];
   if (state.replyTo) payload.reply_to = state.replyTo;
-  if (hasAttachments) {
-    payload.refs = state.attachments.map(({ kind, id, name, url, size }) => ({ kind, id, name, url, size }));
-  }
+  const refs = state.attachments.map(({ kind, id, name, url, size }) => ({ kind, id, name, url, size }));
+  if (extraRef) refs.push(extraRef);
+  if (refs.length) payload.refs = refs;
 
-  setSending(true);
   try {
     const result = await api(`/api/rooms/${encodeURIComponent(room.id)}/messages`, {
       method: 'POST',
@@ -4260,7 +4306,7 @@ async function handleComposerSubmit(event) {
     await refreshState({ silent: true });
     bodyEl.focus();
   } catch (err) {
-    if (!bodyEl.value.trim()) bodyEl.value = outgoingBody;
+    if (!bodyEl.value.trim()) bodyEl.value = body;
     saveComposerDraft(composerDraftKey(room.id), bodyEl.value);
     showComposerError(sendFailureMessage(err, 'Could not post the message.'));
     bodyEl.focus();
@@ -6521,8 +6567,8 @@ async function saveComposerEdit(room, bodyEl, body) {
     bodyEl.focus();
     return;
   }
-  if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
-    showComposerError('Message is over the 8 KB board limit. Shorten it and try again.');
+  if (utf8Bytes(body) > MAX_SPILL_BYTES) {
+    showComposerError('Message is over the 8 MB text-file limit.');
     bodyEl.focus();
     return;
   }
@@ -6583,7 +6629,7 @@ function renderInlineEditor(msg) {
     class: 'inline-edit-input',
     id: 'inline-edit-input',
     rows: '2',
-    maxlength: '8192',
+    maxlength: String(MAX_SPILL_BYTES),
     spellcheck: 'true',
     placeholder: 'Edit your message…',
     'aria-label': `Edit message #${msg.seq}`,
@@ -6730,9 +6776,9 @@ async function saveInlineEdit() {
     if (input) input.focus();
     return;
   }
-  if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
+  if (utf8Bytes(body) > MAX_SPILL_BYTES) {
     if (errorEl) {
-      errorEl.textContent = 'Message is over the 8 KB board limit. Shorten it and try again.';
+      errorEl.textContent = 'Message is over the 8 MB text-file limit.';
       errorEl.hidden = false;
     }
     if (input) input.focus();
@@ -13781,11 +13827,12 @@ function providerStatusInfo(id, info) {
   if ((id === 'cursor' || id === 'claude') && info.installed === false) {
     return { text: 'Not installed', cls: 'is-missing', install: true };
   }
+  const missing = id === 'claude' ? 'Needs login or API key' : 'Needs API key';
   if (info.ready === true) return { text: 'Ready', cls: 'is-ready', install: false };
-  if (info.ready === false) return { text: 'Needs API key', cls: 'is-missing', install: false };
+  if (info.ready === false) return { text: missing, cls: 'is-missing', install: false };
   return info.enabled && info.configured
     ? { text: 'Ready', cls: 'is-ready', install: false }
-    : { text: 'Needs API key', cls: 'is-missing', install: false };
+    : { text: missing, cls: 'is-missing', install: false };
 }
 
 function credDomId(providerId, fieldName) {
@@ -14609,6 +14656,13 @@ function renderProvidersSettings({ force = false } = {}) {
       : info.has_credential_fields === false && (id === 'cursor' || id === 'opencode' || id === 'claude')
         ? el('p', { class: 'hint provider-cred-unavailable' }, 'Credential fields are not reported by this server yet.')
         : null;
+    const claudeHint = id === 'claude'
+      ? el(
+          'p',
+          { class: 'hint provider-cred-unavailable' },
+          'For a Claude Pro plan, sign in with Claude Code (`claude auth login`) and leave the API key empty. A Console API key is optional and bills the API instead of the plan.'
+        )
+      : null;
     const toggle = el(
       'button',
       {
@@ -14642,6 +14696,7 @@ function renderProvidersSettings({ force = false } = {}) {
         ),
         statusRow,
         credSection,
+        claudeHint,
         el(
           'div',
           { class: 'provider-row-fields' },

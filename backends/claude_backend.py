@@ -1,11 +1,13 @@
 """Claude Agent SDK backend (optional claude-agent-sdk dependency).
 
-Runs Claude Code as an owned agent in the project folder with the Anthropic
-API key saved in the Provider manager (or ``ANTHROPIC_API_KEY``).  The SDK is
-imported lazily so this module still registers when the package is not
-installed; ``validate()`` then returns an install hint and the Provider
-manager offers an Install button (``pip install claude-agent-sdk``) like the
-Cursor provider.
+Runs Claude Code as an owned agent in the project folder.  Auth is either a
+Console API key saved in the Provider manager (or ``ANTHROPIC_API_KEY``) or
+the local Claude Code login already completed through Anthropic's own flow
+(``claude auth login`` / ``claude setup-token``).  The board never collects
+or stores a Claude.ai password or session token.  The SDK is imported lazily
+so this module still registers when the package is not installed;
+``validate()`` then returns an install hint and the Provider manager offers
+an Install button (``pip install claude-agent-sdk``) like the Cursor provider.
 
 Each session id is a UUID generated at spawn time.  The first turn starts a
 new session with ``--session-id``; later turns resume it with ``--resume``,
@@ -21,13 +23,17 @@ import importlib.util
 import json
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 import weakref
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .base import (
@@ -57,6 +63,8 @@ DEFAULT_MODELS: tuple[str, ...] = (
     "claude-opus-5",
     "claude-haiku-4-5",
 )
+_AUTH_CACHE_TTL_S = 10.0
+_AUTH_CACHE: dict[str, Any] = {"at": 0.0, "ready": False}
 
 
 class ClaudeApiError(Exception):
@@ -181,6 +189,74 @@ def _claude_mcp_servers(mcp_servers: Any) -> dict[str, Any] | None:
             data["env"] = env
         out[name] = data
     return out or None
+
+
+# --------------------------------------------------------------------------- auth / models
+
+
+def bundled_claude_cli() -> str | None:
+    """Path to the Claude Code binary shipped with the SDK, else ``claude`` on PATH."""
+    origin = None
+    loaded = sys.modules.get(SDK_MODULE)
+    if loaded is not None:
+        origin = getattr(loaded, "__file__", None)
+    if not origin:
+        try:
+            spec = importlib.util.find_spec(SDK_MODULE)
+        except (ImportError, ValueError):
+            spec = None
+        origin = getattr(spec, "origin", None) if spec else None
+    if origin:
+        candidate = Path(origin).resolve().parent / "_bundled" / "claude"
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("claude")
+
+
+def subscription_login_ready(*, refresh: bool = False) -> bool:
+    """Whether this machine already has a Claude plan login or setup-token.
+
+    Reads only Anthropic's own auth status (or whether ``CLAUDE_CODE_OAUTH_TOKEN``
+    is set).  Does not read, return, or store token values.
+    """
+    if str(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip():
+        return True
+    now = time.time()
+    if not refresh and now - float(_AUTH_CACHE.get("at") or 0) < _AUTH_CACHE_TTL_S:
+        return bool(_AUTH_CACHE.get("ready"))
+    ready = False
+    cli = bundled_claude_cli()
+    if cli:
+        env = os.environ.copy()
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        try:
+            proc = subprocess.run(
+                [cli, "auth", "status"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                env=env,
+                check=False,
+            )
+            payload = json.loads(proc.stdout or "{}")
+            ready = bool(isinstance(payload, dict) and payload.get("loggedIn"))
+        except Exception:
+            ready = False
+    _AUTH_CACHE["at"] = now
+    _AUTH_CACHE["ready"] = ready
+    return ready
+
+
+def login_hint() -> str:
+    cli = bundled_claude_cli() or "claude"
+    return (
+        "Claude needs a Pro login or a Console API key.\n"
+        "Sign in with Anthropic's own Claude Code flow, then leave "
+        "ANTHROPIC_API_KEY unset so the Pro plan is used:\n"
+        f"  {cli} auth login\n"
+        "Or save a Console API key in the Provider manager."
+    )
 
 
 # --------------------------------------------------------------------------- API key check / models
@@ -675,7 +751,7 @@ class ClaudeBackend:
     id = "claude"
     label = "Claude"
     credential_fields = [
-        {"name": "api_key", "label": "Claude API key", "required": True},
+        {"name": "api_key", "label": "Claude Console API key", "required": False},
     ]
 
     def __init__(self) -> None:
@@ -750,18 +826,16 @@ class ClaudeBackend:
             return "pip install claude-agent-sdk to use the Claude provider"
         api_key = self._resolve_api_key(credentials)
         if not api_key:
-            return (
-                "Claude backend needs an API key.\n"
-                "Set [providers.claude] api_key in providers.toml "
-                "(or ANTHROPIC_API_KEY)."
-            )
+            if subscription_login_ready():
+                return None
+            return login_hint()
         try:
             fetch_models(api_key, limit=1)
         except ClaudeApiError as exc:
             if exc.status in {401, 403}:
                 return (
                     "Claude rejected the API key — it is invalid or expired.\n"
-                    "Update [providers.claude] api_key in providers.toml "
+                    "Update the Claude Console API key in the Provider manager "
                     "(or ANTHROPIC_API_KEY) with a key from "
                     "https://console.anthropic.com/settings/keys"
                 )
@@ -841,6 +915,10 @@ class ClaudeBackend:
         env: dict[str, str] = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         if api_key:
             env["ANTHROPIC_API_KEY"] = api_key
+        else:
+            # An inherited Console key would override the local Claude login
+            # and bill the API instead of the Pro plan.
+            env["ANTHROPIC_API_KEY"] = ""
         options_kwargs: dict[str, Any] = {
             "model": canonical_model(model) or self._model or None,
             "cwd": os.path.abspath(cwd) if cwd else (self._cwd or os.getcwd()),
@@ -896,7 +974,14 @@ class ClaudeBackend:
     def list_models(self) -> list[ModelInfo]:
         api_key = self._resolve_api_key()
         if not api_key:
-            return []
+            return [
+                ModelInfo(
+                    id=mid,
+                    display_name=mid,
+                    context_limit=self.context_limit(mid),
+                )
+                for mid in DEFAULT_MODELS
+            ]
         try:
             rows = fetch_models(api_key)
         except ClaudeApiError:

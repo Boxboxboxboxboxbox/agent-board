@@ -109,8 +109,8 @@ check in test 11; all behavioural assertions go through the tools.
    `reply_to` pointing at that seq.
 6. `board_roster` lists each author with their latest `kind=status` body.
 7. SIGKILL mid-run: acknowledged messages and their bodies survive, seq never reuses.
-8. Body size: 9000 bytes refused with a size-related error and nothing written;
-   exactly 8192 bytes accepted and readable; 8193 bytes refused and not written.
+8. Body size: 9000 bytes and 8193 bytes are stored as a short body plus an
+   attached message.txt with the full text; exactly 8192 bytes stays inline.
 9. `"Foo Bar!"` normalises to `foo-bar` consistently (a post through the raw id is
    readable there); a 74-character id is **rejected** with a message naming the
    64-character limit, never truncated.
@@ -138,7 +138,8 @@ check in test 11; all behavioural assertions go through the tools.
 - `since` is exclusive (`seq > since`) and `next_since` is inclusive: it is the
   last seq delivered, so passing it back resumes without a gap or a repeat. This
   is asserted in test 4 on purpose.
-- The body limit is inclusive: 8192 bytes is legal, 8193 is not. Asserted both ways.
+- The inline body limit is inclusive: 8192 bytes stays in the message; 8193
+  bytes is saved as message.txt and attached. Posts over 8 MB are still refused.
 - Room ids over 64 characters are rejected, not truncated; shorter malformed ids
   are normalised to `[a-z0-9-]`.
 - `reply_to` is sent as the ask's integer `seq`.

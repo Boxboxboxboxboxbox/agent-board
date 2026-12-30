@@ -42,7 +42,8 @@ IDLE_PRESENCE_LEASE_S = 10            # online requires an idle.py listener hear
 PROCESS_SESSION = f"mcp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
-MAX_BODY_BYTES = 8 * 1024          # spec: refuse bodies over 8 KB
+MAX_BODY_BYTES = 8 * 1024          # stored message body; overflow is saved as a text file
+MAX_SPILL_BYTES = 8 * 1024 * 1024  # oversized posts become a .txt attachment up to this size
 MAX_NOTE_BYTES = 64 * 1024         # human private notes can be longer than posts
 AUTHOR_MAX = 64                    # same rule as the CLI front-end
 LIST_LINES = 6                     # list view: first N lines, like the CLI
@@ -58,6 +59,13 @@ KINDS = ("note", "ask", "task", "answer", "artifact", "decision", "status")
 HOME = Path(os.environ.get("AGENT_BOARD_HOME") or (Path.home() / ".agent-board"))
 DB_PATH = Path(os.environ.get("AGENT_BOARD_DB") or (HOME / "board.db"))
 LOG_PATH = HOME / "server.log"
+
+
+def _uploads_dir() -> Path:
+    """Uploads sit next to the board DB so isolated test homes stay isolated."""
+    if os.environ.get("AGENT_BOARD_HOME"):
+        return HOME / "uploads"
+    return DB_PATH.parent / "uploads"
 
 _SEND_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
@@ -1217,12 +1225,76 @@ def _body_arg(args: dict) -> str:
     if not isinstance(body, str) or not body.strip():
         raise BoardError("body is required and must be non-empty text")
     size = len(body.encode("utf-8"))
-    if size > MAX_BODY_BYTES:
+    if size > MAX_SPILL_BYTES:
         raise BoardError(
-            f"body is {size} bytes; the limit is {MAX_BODY_BYTES} (8 KB). "
-            "Post a path or a link, not the artifact."
+            f"body is {size} bytes; the limit for a text-file post is "
+            f"{MAX_SPILL_BYTES} (8 MB)."
         )
     return body
+
+
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def _attach_oversized_body(body: str, refs_json, kind: str):
+    """Keep stored bodies at 8 KB. Longer posts are saved as message.txt."""
+    raw = body.encode("utf-8")
+    size = len(raw)
+    if size <= MAX_BODY_BYTES:
+        return body, refs_json
+    if kind == "status":
+        raise BoardError(
+            f"body is {size} bytes; the limit is {MAX_BODY_BYTES} (8 KB). "
+            "Status bodies stay short."
+        )
+    refs = []
+    if refs_json:
+        try:
+            loaded = json.loads(refs_json) if isinstance(refs_json, str) else refs_json
+        except (TypeError, ValueError):
+            loaded = []
+        if isinstance(loaded, list):
+            refs = list(loaded)
+    if len(refs) >= MAX_REFS:
+        raise BoardError(
+            f"body is {size} bytes and needs a text-file attachment, but refs "
+            f"already has {len(refs)} entries (limit {MAX_REFS})"
+        )
+    stored = f"{uuid.uuid4().hex[:12]}-message.txt"
+    target = _uploads_dir()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / stored).write_bytes(raw)
+    except OSError as exc:
+        raise BoardError(f"could not save the oversized message as a text file: {exc}") from None
+    header = (
+        f"This message is {size} bytes, over the 8 KB board limit. "
+        "Full text is attached as message.txt.\n\n"
+    )
+    room_left = MAX_BODY_BYTES - len(header.encode("utf-8"))
+    short = header + _utf8_prefix(body, max(0, room_left))
+    if len(short.encode("utf-8")) > MAX_BODY_BYTES:
+        short = _utf8_prefix(short, MAX_BODY_BYTES)
+    refs.append(
+        {
+            "kind": "file",
+            "id": stored,
+            "name": "message.txt",
+            "url": f"/uploads/{stored}",
+            "size": size,
+        }
+    )
+    return short, json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
 
 
 STATUS_STATES = ("online", "busy", "offline")
@@ -1923,6 +1995,7 @@ def board_post(args: dict) -> str:
     if kind == "status":
         body = _normalise_status_body(author, body)
     refs = _refs_arg(args)
+    body, refs = _attach_oversized_body(body, refs, kind)
     reply_raw = args.get("reply_to")
     reply_to = None if reply_raw is None or reply_raw == "" else _int_arg(args, "reply_to", minimum=1)
     to = _optional_author(args, "to")
@@ -3414,9 +3487,12 @@ def board_edit_message(args: dict) -> tuple[str, dict]:
         _touch_member(con, room, author, session)
         new_kind = kind if kind is not None else row["kind"]
         new_body = body if body is not None else row["body"]
+        new_refs = row["refs"]
+        if body is not None:
+            new_body, new_refs = _attach_oversized_body(new_body, new_refs, new_kind)
         con.execute(
-            "UPDATE messages SET kind = ?, body = ?, edited_at = ? WHERE seq = ?",
-            (new_kind, new_body, _now_iso(), seq),
+            "UPDATE messages SET kind = ?, body = ?, refs = ?, edited_at = ? WHERE seq = ?",
+            (new_kind, new_body, new_refs, _now_iso(), seq),
         )
         if new_kind != "task":
             con.execute(
@@ -4091,7 +4167,7 @@ TOOLS = [
         "name": "board_post",
         "description": (
             "Append a message (note, ask, task, answer, artifact, decision or status) to a room "
-            "and return its seq. Body max 8 KB: post a path or a link, not the artifact. "
+            "and return its seq. Bodies over 8 KB are saved as an attached message.txt. "
             "Answer a question with kind=answer and reply_to=<its seq> (same room). "
             "Post kind=task for a work item agents claim with board_claim_task; an answer "
             "reply to a task completes it. "
@@ -4105,7 +4181,7 @@ TOOLS = [
                 "room": {"type": "string"},
                 "author": {"type": "string"},
                 "kind": {"type": "string", "enum": list(KINDS)},
-                "body": {"type": "string", "description": "Message text, at most 8 KB."},
+                "body": {"type": "string", "description": "Message text. Over 8 KB it is attached as message.txt."},
                 "refs": {
                     "type": "array",
                     "description": "Optional pointers: [{\"kind\":\"file\",\"id\":\"src/x.py\"}] or \"chat:71177fe9\" strings.",
@@ -4414,7 +4490,7 @@ TOOLS = [
                 "room": {"type": "string"},
                 "seq": {"type": "integer"},
                 "kind": {"type": "string", "enum": list(KINDS)},
-                "body": {"type": "string", "description": "New text, at most 8 KB."},
+                "body": {"type": "string", "description": "New text. Over 8 KB it is attached as message.txt."},
                 "author": {"type": "string", "description": "Must be human."},
                 "session": {"type": "string", "description": "Session id holding the author name."},
             },

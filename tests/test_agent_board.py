@@ -545,27 +545,45 @@ class BoardTest(unittest.TestCase):
         self.join(client, "verbose")
         self.post(client, "verbose", "small message")
 
+        def stored(seq):
+            con = sqlite3.connect(H.db_path)
+            con.row_factory = sqlite3.Row
+            try:
+                row = con.execute(
+                    "SELECT body, refs FROM messages WHERE seq = ?", (seq,)
+                ).fetchone()
+            finally:
+                con.close()
+            self.assertIsNotNone(row, "posted seq %s was not stored" % seq)
+            return row["body"], json.loads(row["refs"] or "[]")
+
+        def spilled_file(refs):
+            files = [ref for ref in refs if isinstance(ref, dict) and ref.get("name") == "message.txt"]
+            self.assertEqual(len(files), 1, "oversized post did not attach message.txt: %r" % refs)
+            uploads = os.path.join(os.path.dirname(H.db_path), "uploads")
+            path = os.path.join(uploads, files[0]["id"])
+            self.assertTrue(os.path.isfile(path), "spilled text file is missing: %s" % path)
+            return path
+
         oversized = "x" * 9000
         result = client.tool(
             "board_post",
             {"room": self.room, "author": "verbose", "kind": "note", "body": oversized},
             timeout=30.0,
         )
-        self.assertTrue(
+        self.assertFalse(
             result.failed,
-            "a %d-byte body was accepted (limit is 8 KB): %r"
-            % (len(oversized), result.describe()),
+            "a %d-byte body was refused instead of being sent as a text file: %s"
+            % (len(oversized), result.error_text()),
         )
-        self.assertTrue(
-            result.error_text().strip(), "the refusal came back with no error message"
-        )
-        self.assertTrue(
-            result.has_size_hint(),
-            "the refusal does not explain the size limit: %r" % result.error_text(),
-        )
-        self.assertEqual(len(self.read_all(client)), 1, "the refused body was written anyway")
+        body, refs = stored(result.seq())
+        self.assertLessEqual(len(body.encode("utf-8")), 8192)
+        self.assertIn("message.txt", body)
+        with open(spilled_file(refs), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), oversized)
+        self.assertEqual(len(self.read_all(client)), 2, "the oversized body was not written")
 
-        # The limit is inclusive: exactly 8192 bytes is legal, 8193 is not.
+        # Exactly 8192 bytes stays a normal stored body.
         exact = "y" * 8192
         accepted = client.tool(
             "board_post",
@@ -577,36 +595,48 @@ class BoardTest(unittest.TestCase):
             "a body of exactly 8192 bytes was refused: %s" % accepted.error_text(),
         )
         exact_seq = accepted.seq()
+        exact_body, exact_refs = stored(exact_seq)
+        self.assertEqual(exact_body, exact)
+        self.assertEqual(exact_refs, [])
         page = self.read_all(client)
-        self.assertEqual(len(page), 2, "the 8192-byte body was not stored")
+        self.assertEqual(len(page), 3, "the 8192-byte body was not stored")
         self.assertIn(
             exact_seq, [bt.seq_of(m) for m in page],
             "the accepted 8192-byte message is not readable",
         )
 
         over = "z" * 8193
-        refused = client.tool(
+        spilled = client.tool(
             "board_post",
             {"room": self.room, "author": "verbose", "kind": "note", "body": over},
             timeout=30.0,
         )
-        self.assertTrue(
-            refused.failed,
-            "an 8193-byte body was accepted (8192 is the inclusive limit): %r"
-            % refused.describe(),
+        self.assertFalse(
+            spilled.failed,
+            "an 8193-byte body was refused instead of being sent as a text file: %s"
+            % spilled.error_text(),
         )
+        over_body, over_refs = stored(spilled.seq())
+        self.assertLessEqual(len(over_body.encode("utf-8")), 8192)
+        with open(spilled_file(over_refs), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), over)
+        self.assertEqual(len(self.read_all(client)), 4, "the 8193-byte body was not written")
+
+        huge = "h" * (8 * 1024 * 1024 + 1)
+        refused = client.tool(
+            "board_post",
+            {"room": self.room, "author": "verbose", "kind": "note", "body": huge},
+            timeout=60.0,
+        )
+        self.assertTrue(refused.failed, "a body over 8 MB was accepted: %r" % refused.describe())
         self.assertTrue(
             refused.has_size_hint(),
-            "the 8193-byte refusal does not explain the size limit: %r"
-            % refused.error_text(),
-        )
-        self.assertEqual(
-            len(self.read_all(client)), 2, "the 8193-byte body was written anyway"
+            "the 8 MB refusal does not explain the size limit: %r" % refused.error_text(),
         )
 
         # The room still accepts a normal post afterwards.
-        self.post(client, "verbose", "after refusals")
-        self.assertEqual(len(self.read_all(client)), 3)
+        self.post(client, "verbose", "after spills")
+        self.assertEqual(len(self.read_all(client)), 5)
 
     # -- 9 ---------------------------------------------------------------
 

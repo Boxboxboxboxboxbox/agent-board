@@ -48,6 +48,7 @@ KINDS = ("note", "ask", "task", "answer", "artifact", "decision", "status")
 ROOM_MAX = 64
 AUTHOR_MAX = 64
 MAX_BODY_BYTES = 8 * 1024
+MAX_SPILL_BYTES = 8 * 1024 * 1024
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_REFS = 20
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
@@ -194,10 +195,70 @@ def parse_refs(values):
 
 
 def uploads_dir():
-    home = os.environ.get("AGENT_BOARD_HOME") or os.path.join(
-        os.path.expanduser("~"), ".agent-board"
+    home = os.environ.get("AGENT_BOARD_HOME")
+    if home:
+        return os.path.join(home, "uploads")
+    db = os.environ.get("AGENT_BOARD_DB")
+    if db:
+        return os.path.join(os.path.dirname(os.path.abspath(db)), "uploads")
+    return os.path.join(os.path.expanduser("~"), ".agent-board", "uploads")
+
+
+def utf8_prefix(text, max_bytes):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def spill_oversized_body(body, refs, kind):
+    """If body is over 8 KB, save it as message.txt and keep a short stored body."""
+    raw = body.encode("utf-8")
+    size = len(raw)
+    if size <= MAX_BODY_BYTES:
+        return body, refs
+    if kind == "status":
+        fail(
+            "--body is %d bytes; the limit is %d (8 KB). Status bodies stay short."
+            % (size, MAX_BODY_BYTES)
+        )
+    if len(refs) >= MAX_REFS:
+        fail(
+            "--body is %d bytes and needs a text-file attachment, but refs "
+            "already has %d entries (limit %d)" % (size, len(refs), MAX_REFS)
+        )
+    stored = "%s-message.txt" % uuid.uuid4().hex[:12]
+    target = uploads_dir()
+    try:
+        os.makedirs(target, exist_ok=True)
+        with open(os.path.join(target, stored), "wb") as handle:
+            handle.write(raw)
+    except OSError as exc:
+        fail("cannot save the oversized message as a text file: %s" % exc)
+    header = (
+        "This message is %d bytes, over the 8 KB board limit. "
+        "Full text is attached as message.txt.\n\n" % size
     )
-    return os.path.join(home, "uploads")
+    room_left = MAX_BODY_BYTES - len(header.encode("utf-8"))
+    short = header + utf8_prefix(body, max(0, room_left))
+    if len(short.encode("utf-8")) > MAX_BODY_BYTES:
+        short = utf8_prefix(short, MAX_BODY_BYTES)
+    refs.append(
+        {
+            "kind": "file",
+            "id": stored,
+            "name": "message.txt",
+            "url": "/uploads/" + stored,
+            "size": size,
+        }
+    )
+    return short, refs
 
 
 def attach_files(refs, paths):
@@ -616,12 +677,13 @@ def cmd_post(args, conn):
     if not body.strip():
         fail("--body is empty; a post needs text")
     size = len(body.encode("utf-8"))
-    if size > MAX_BODY_BYTES:
+    if size > MAX_SPILL_BYTES:
         fail(
-            "--body is %d bytes; the limit is %d (8 KB). Post a path or a link, "
-            "not the artifact." % (size, MAX_BODY_BYTES)
+            "--body is %d bytes; the limit for a text-file post is %d (8 MB)."
+            % (size, MAX_SPILL_BYTES)
         )
     refs = attach_files(parse_refs(args.ref), getattr(args, "attach", []))
+    body, refs = spill_oversized_body(body, refs, kind)
     session = env_session(args)
     takeover = bool(getattr(args, "takeover", False))
     to = None

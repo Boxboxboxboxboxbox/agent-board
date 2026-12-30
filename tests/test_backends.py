@@ -1606,13 +1606,13 @@ class ClaudeBackendTest(unittest.TestCase):
         base = f"http://127.0.0.1:{server.server_address[1]}"
         with mock.patch.object(claude_backend, "API_BASE", base), mock.patch.dict(
             os.environ, {"ANTHROPIC_API_KEY": ""}
-        ):
+        ), mock.patch.object(claude_backend, "subscription_login_ready", return_value=False):
             backend = create_backend("claude", {"model": "claude-sonnet-5"})
-            self.assertIn("API key", backend.validate() or "")
+            self.assertIn("auth login", backend.validate() or "")
             bad = create_backend("claude", {"api_key": "bad-key"})
             message = bad.validate()
             self.assertIn("rejected", (message or "").lower())
-            self.assertIn("providers.toml", message or "")
+            self.assertIn("Provider manager", message or "")
             good = create_backend("claude", {"api_key": "good-key"})
             self.assertIsNone(good.validate())
             self.assertEqual(good.api_key, "good-key")
@@ -1627,6 +1627,46 @@ class ClaudeBackendTest(unittest.TestCase):
             message = down.validate()
             self.assertIn("could not verify Claude API key", message or "")
             self.assertEqual(down.list_models(), [])
+
+    def test_subscription_login_skips_api_key_and_uses_default_models(self):
+        self._install_fake_sdk()
+        with mock.patch.dict(
+            os.environ, {"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": ""}
+        ), mock.patch.object(claude_backend, "subscription_login_ready", return_value=True):
+            backend = create_backend("claude", {"model": "claude-sonnet-5"})
+            self.assertIsNone(backend.validate())
+            self.assertEqual(
+                [m.id for m in backend.list_models()],
+                list(claude_backend.DEFAULT_MODELS),
+            )
+            backend.connect(self.cwd)
+            agent = backend.create(self.cwd, model="claude-sonnet-5")
+            agent.send("hi").wait()
+            options = sys.modules["claude_agent_sdk"].ClaudeSDKClient.created[-1].options
+            self.assertEqual(options.env.get("ANTHROPIC_API_KEY"), "")
+            self.assertNotIn("sk-ant", json.dumps(options.env))
+
+    def test_subscription_login_ready_reads_auth_status_without_tokens(self):
+        with mock.patch.dict(
+            os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_API_KEY": " leftover "}
+        ), mock.patch.object(
+            claude_backend, "bundled_claude_cli", return_value="/fake/claude"
+        ), mock.patch.object(
+            claude_backend.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(
+                stdout='{"loggedIn": true, "authMethod": "claude.ai"}',
+                returncode=0,
+            ),
+        ) as run:
+            claude_backend._AUTH_CACHE["at"] = 0
+            self.assertTrue(claude_backend.subscription_login_ready(refresh=True))
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertEqual(run.call_args.args[0], ["/fake/claude", "auth", "status"])
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-token"}):
+            claude_backend._AUTH_CACHE["at"] = 0
+            self.assertTrue(claude_backend.subscription_login_ready(refresh=True))
 
     def test_create_resume_mcp_servers_session_and_usage(self):
         mod = self._install_fake_sdk()
@@ -1825,9 +1865,11 @@ class ClaudeBackendTest(unittest.TestCase):
 
     def test_credentials_argument_used_at_create_resume(self):
         self._install_fake_sdk()
-        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), mock.patch.object(
+            claude_backend, "subscription_login_ready", return_value=False
+        ):
             backend = create_backend("claude", {"model": "claude-sonnet-5"})
-            self.assertIn("API key", backend.validate() or "")
+            self.assertIn("auth login", backend.validate() or "")
             backend.connect(self.cwd)
             agent = backend.create(
                 self.cwd,

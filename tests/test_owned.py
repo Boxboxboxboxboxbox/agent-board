@@ -3232,7 +3232,7 @@ class ProviderWiringTest(MasterServiceTestCase):
             ms.claude_backend,
             "detect",
             return_value={"installed": False, "path": None, "version": None},
-        ):
+        ), mock.patch.object(ms.claude_backend, "subscription_login_ready", return_value=False):
             fake.store[("agent-board", "provider:claude:api_key")] = "sk-ant-x"
             claude = ms.snapshot(board, service)["providers"]["claude"]
         self.assertEqual(
@@ -3240,8 +3240,8 @@ class ProviderWiringTest(MasterServiceTestCase):
             [
                 {
                     "name": "api_key",
-                    "label": "Claude API key",
-                    "required": True,
+                    "label": "Claude Console API key",
+                    "required": False,
                     "set": True,
                 }
             ],
@@ -3263,7 +3263,7 @@ class ProviderWiringTest(MasterServiceTestCase):
                 "path": "/venv/bin/python",
                 "version": "0.2.205",
             },
-        ):
+        ), mock.patch.object(ms.claude_backend, "subscription_login_ready", return_value=False):
             before = ms.snapshot(board, service)["providers"]["claude"]
             self.assertFalse(before["ready"])
             self.assertFalse(before["configured"])
@@ -3281,6 +3281,20 @@ class ProviderWiringTest(MasterServiceTestCase):
         self.assertTrue(after["ready"])
         self.assertTrue(after["configured"])
         self.assertNotIn("sk-ant-secret", json.dumps(after))
+
+        with self.fake_keyring(), mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={
+                "installed": True,
+                "path": "/venv/bin/python",
+                "version": "0.2.205",
+            },
+        ), mock.patch.object(ms.claude_backend, "subscription_login_ready", return_value=True):
+            logged_in = ms.snapshot(board, service)["providers"]["claude"]
+        self.assertFalse(logged_in["credential_fields"][0]["set"])
+        self.assertTrue(logged_in["ready"])
+        self.assertTrue(logged_in["configured"])
 
     def test_provider_status_fields_and_keyring_flags(self):
         self.enable_fake()
@@ -3796,6 +3810,36 @@ class ClaudeOwnedAgentTest(MasterServiceTestCase):
         self.assertIn(
             {"role": "assistant", "text": "second reply", "tokens": 5}, turns
         )
+
+    def test_spawn_claude_with_subscription_login(self):
+        self.enable_fake()
+        service = self.make_service()
+        with self.fake_keyring(), mock.patch.object(
+            ms.claude_backend, "subscription_login_ready", return_value=True
+        ), mock.patch.object(
+            ms.claude_backend,
+            "detect",
+            return_value={"installed": True, "path": None, "version": "0.2.205"},
+        ), mock.patch.object(
+            ms.claude_backend, "fetch_models", side_effect=AssertionError("models API needs a Console key")
+        ):
+            agent = service.spawn("proj", "room1", "claude", "claude-sonnet-5", brief="")
+            self.assertEqual(agent["provider"], "claude")
+            self.sdk.ClaudeSDKClient.scripts.append(
+                [
+                    self.sdk.AssistantMessage([self.sdk.TextBlock("hello from login")]),
+                    self.sdk.ResultMessage(
+                        "success",
+                        False,
+                        agent["provider_chat"],
+                        {"output_tokens": 3},
+                    ),
+                ]
+            )
+            result = service.prompt(agent["handle"], "hi claude")
+            self.assertEqual(result["reply"], "hello from login")
+            options = self.sdk.ClaudeSDKClient.created[-1].options
+            self.assertEqual(options.env.get("ANTHROPIC_API_KEY"), "")
 
 
 class PromptInterruptBudgetTest(MasterServiceTestCase):
