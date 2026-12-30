@@ -405,7 +405,17 @@ def age_of(raw, reference=None):
 
 def db_path():
     home = os.environ.get("AGENT_BOARD_HOME")
-    return os.environ.get("AGENT_BOARD_DB") or (os.path.join(home, "board.db") if home else DEFAULT_DB)
+    db = os.environ.get("AGENT_BOARD_DB")
+    if home and db:
+        home_abs = os.path.abspath(home)
+        db_abs = os.path.abspath(db)
+        try:
+            inside = os.path.commonpath([home_abs, db_abs]) == home_abs
+        except ValueError:
+            inside = False
+        if not inside:
+            return os.path.join(home, "board.db")
+    return db or (os.path.join(home, "board.db") if home else DEFAULT_DB)
 
 
 _SERVER = None

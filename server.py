@@ -7,7 +7,8 @@ findings here instead — post at the end of a turn, read at the start of the
 next, and let the human/orchestrator poke the other chats when there is mail.
 
 Storage: one SQLite file (WAL), no network, no accounts.
-    ~/.agent-board/board.db     (override: AGENT_BOARD_HOME, AGENT_BOARD_DB)
+    ~/.agent-board/board.db     (override: AGENT_BOARD_HOME, AGENT_BOARD_DB;
+                                a DB path outside AGENT_BOARD_HOME is ignored)
     ~/.agent-board/server.log   (stderr + diagnostics, appended)
 
 Run as a stdio MCP server:   python server.py   (also starts the local web UI)
@@ -56,8 +57,33 @@ IDLE_TIMEOUT_DEFAULT = 300         # seconds an idling agent waits when the room
 IDLE_TIMEOUT_MAX = 24 * 3600       # upper bound for a human-set room idle timeout
 KINDS = ("note", "ask", "task", "answer", "artifact", "decision", "status")
 
-HOME = Path(os.environ.get("AGENT_BOARD_HOME") or (Path.home() / ".agent-board"))
-DB_PATH = Path(os.environ.get("AGENT_BOARD_DB") or (HOME / "board.db"))
+def _path_inside(path: Path, root: Path) -> bool:
+    try:
+        path.expanduser().resolve().relative_to(root.expanduser().resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _resolve_board_paths() -> tuple[Path, Path]:
+    """Resolve the board directory and database.
+
+    ``AGENT_BOARD_HOME`` selects the board directory. ``AGENT_BOARD_DB`` can
+    point the database somewhere else, but an inherited database path outside
+    that home is ignored so a test board cannot open the live database.
+    """
+    home_raw = os.environ.get("AGENT_BOARD_HOME")
+    db_raw = os.environ.get("AGENT_BOARD_DB")
+    home = Path(home_raw) if home_raw else (Path.home() / ".agent-board")
+    if not db_raw:
+        return home, home / "board.db"
+    db = Path(db_raw)
+    if home_raw and not _path_inside(db, home):
+        return home, home / "board.db"
+    return home, db
+
+
+HOME, DB_PATH = _resolve_board_paths()
 LOG_PATH = HOME / "server.log"
 
 

@@ -3240,12 +3240,20 @@ def main(argv: list[str] | None = None) -> int:
 
     bound_port = httpd.server_address[1]
     master = None
+    master_module = load_master_service()
     try:
-        master = load_master_service().MasterService(board)
+        master = master_module.MasterService(board)
         httpd.master = master
         master.handoffs.enable_admin(host, bound_port)
         master.start_wake_loop()
         board.log("master service ready for owned agents")
+    except master_module.MasterServiceError as exc:
+        if "already running" in str(exc):
+            board.log(str(exc))
+            print(f"agent-board: {exc}", file=sys.stderr)
+            httpd.server_close()
+            return 1
+        board.log("master service failed to start:\n" + traceback.format_exc())
     except Exception:
         board.log("master service failed to start:\n" + traceback.format_exc())
     print(f"agent-board {board.VERSION}")

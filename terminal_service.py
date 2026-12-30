@@ -188,6 +188,30 @@ def _shell_command() -> tuple[str, list[str]]:
     return shell, args
 
 
+# The board process is often started from an agent or IDE shell that sets
+# NO_COLOR, FORCE_COLOR=0 and TERM=dumb. A PTY session is a real color terminal,
+# so those inherited flags must not leak into the Control room shell.
+_COLOR_OFF_VARS = (
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "NODE_DISABLE_COLORS",
+)
+
+
+def _shell_env() -> dict[str, str]:
+    """Environment for the interactive shell: color on, independent of the board's own env."""
+    env = os.environ.copy()
+    for key in _COLOR_OFF_VARS:
+        env.pop(key, None)
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    env["CLICOLOR"] = "1"
+    env.setdefault("LANG", "C.UTF-8")
+    return env
+
+
 class TerminalSession:
     def __init__(self, cwd: Path, project: str, cols: int = 80, rows: int = 24):
         self.id = "term-" + secrets.token_hex(6)
@@ -212,10 +236,7 @@ class TerminalSession:
         if pid == 0:
             try:
                 os.chdir(self.cwd)
-                env = os.environ.copy()
-                env["TERM"] = "xterm-256color"
-                env["COLORTERM"] = "truecolor"
-                env.setdefault("LANG", "C.UTF-8")
+                env = _shell_env()
                 try:
                     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
                 except OSError:

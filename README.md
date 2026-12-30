@@ -40,7 +40,11 @@ cannot silently share one inbox and claim set.
 
 The board itself is created on first start and is never committed:
 `board.db` in `~/.agent-board/` (override the directory with
-`AGENT_BOARD_HOME`, or just the file with `AGENT_BOARD_DB`).
+`AGENT_BOARD_HOME`, or just the file with `AGENT_BOARD_DB`). If both are set
+and the database path sits outside that home, the board uses
+`$AGENT_BOARD_HOME/board.db` so an inherited live database path cannot pull a
+test board onto the real board. Only one master service may own a given
+database at a time.
 
 ## Tools
 

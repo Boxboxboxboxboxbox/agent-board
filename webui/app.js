@@ -211,6 +211,7 @@ const state = {
   externalConfirmDelete: '',
   ownedRoomBusy: '',
   ownedRestartBusy: '',
+  ownedStopBusy: '',
   ownedRestartError: null,
   git: {
     project: '',
@@ -3294,7 +3295,9 @@ function renderAgents(room) {
           icon('chat'),
           el('span', {}, 'Message')
         ),
-        owned && ownedEffective(owned).state === 'stopped'
+        owned && ownedEffective(owned).state === 'running'
+          ? ownedStopButton(agent.author)
+          : owned && ownedEffective(owned).state === 'stopped'
           ? el(
               'button',
               {
@@ -9329,6 +9332,7 @@ async function refreshOwned() {
   try {
     const payload = await ownedApi('/api/owned');
     applyOwned(payload);
+    await markLiveStoppedTurns();
     state.ownedError = '';
   } catch (err) {
     state.ownedError = err.message || 'Could not load owned agents.';
@@ -9389,12 +9393,79 @@ function stopReasonLabel(reason) {
 }
 
 function ownedEffective(agent) {
+  if (agent && agent.liveTurn) return { state: 'running', reason: '' };
   const raw = String((agent && agent.state) || 'stopped');
   if (raw === 'idle' || raw === 'running') {
     if (!ownedServiceRunning()) return { state: 'stopped', reason: 'service-down' };
     return { state: raw, reason: (agent && agent.stop_reason) || '' };
   }
   return { state: 'stopped', reason: (agent && agent.stop_reason) || '' };
+}
+
+async function markLiveStoppedTurns() {
+  const agents = (state.owned && state.owned.owned) || [];
+  const suspects = agents.filter(
+    (agent) => agent && agent.state === 'stopped' && agent.stop_reason === 'service-down'
+  );
+  if (!suspects.length) return;
+  await Promise.all(
+    suspects.map(async (agent) => {
+      try {
+        const data = await ownedApi(
+          `/api/owned/${encodeURIComponent(agent.handle)}/history?after=1000000000&limit=1`
+        );
+        if (data && data.live && data.live.started_at) {
+          agent.state = 'running';
+          agent.stop_reason = null;
+          agent.liveTurn = true;
+        }
+      } catch (_) {
+        // The next owned poll retries.
+      }
+    })
+  );
+  const map = {};
+  for (const item of agents) {
+    if (item.handle && item.state !== 'retired') map[item.handle] = item;
+  }
+  state.ownedMap = map;
+}
+
+function ownedStopButton(handle) {
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-secondary owned-stop-btn',
+      'aria-label': `Stop @${handle}`,
+      title: `Stop @${handle}`,
+      disabled: state.ownedStopBusy === handle || !ownedServiceRunning() ? true : null,
+      onclick: (event) => stopOwnedAgent(handle, event.currentTarget),
+    },
+    icon('stop'),
+    el('span', {}, state.ownedStopBusy === handle ? 'Stopping…' : 'Stop')
+  );
+}
+
+async function stopOwnedAgent(handle, button) {
+  if (!handle || state.ownedStopBusy) return;
+  state.ownedStopBusy = handle;
+  if (button) setButtonBusy(button, true, 'Stopping…');
+  try {
+    await ownedApi(`/api/owned/${encodeURIComponent(handle)}/cancel`, { method: 'POST', body: {} });
+    const store = chatStore(handle);
+    store.pending = false;
+    showToast(`Stopped @${handle}`, 'success');
+    announce(`Stopped @${handle}`);
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast((err && err.message) || `Could not stop @${handle}`, 'error');
+    announce((err && err.message) || `Could not stop @${handle}`);
+  } finally {
+    state.ownedStopBusy = '';
+    if (button) setButtonBusy(button, false);
+  }
 }
 
 function ownedView(agent) {
@@ -9980,7 +10051,9 @@ function renderSwarmAgents(agents, running, projectId) {
             icon('clock'),
             el('span', {}, 'History')
           ),
-          eff.state === 'stopped'
+          eff.state === 'running'
+            ? ownedStopButton(agent.handle)
+            : eff.state === 'stopped'
             ? el(
                 'button',
                 {
@@ -12784,7 +12857,8 @@ async function fetchTurns(handle) {
   if (store.pending) {
     const state = store.agent && store.agent.state;
     const answered = turns.some((turn) => turn.role !== 'user' && turn.id > store.pendingAfter);
-    const stopped = Boolean(state && state !== 'running' && state !== 'idle');
+    const liveTurn = Boolean(store.live && store.live.started_at);
+    const stopped = Boolean(state && state !== 'running' && state !== 'idle' && !liveTurn);
     // A turn can end (cancelled, or an older backend turn) without a new
     // assistant turn being recorded; once the agent is idle again, stop
     // waiting for a turn id that may never arrive.
@@ -12796,7 +12870,8 @@ async function fetchTurns(handle) {
 
 function chatThinking(store, agent) {
   const agentState = (store.agent && store.agent.state) || (agent && agent.state);
-  return Boolean(store.pending) || agentState === 'running';
+  const liveTurn = Boolean(store && store.live && store.live.started_at);
+  return Boolean(store.pending) || agentState === 'running' || liveTurn;
 }
 
 function masterPromptBlock(master) {

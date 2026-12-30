@@ -2965,6 +2965,89 @@ class OwnedFixesTest(MasterServiceTestCase):
         self.assertEqual(row["state"], "stopped")
         self.assertEqual(row["stop_reason"], "service-down")
 
+    def test_second_master_process_leaves_running_agents_alone(self):
+        self.enable_fake()
+        service = self.make_service()
+        now = board._now_iso()
+        board._write(
+            lambda con: con.execute(
+                "INSERT INTO owned_agents (handle, project, room, role, provider, model, "
+                "state, stop_reason, spawned_by, created_at) "
+                "VALUES ('fake-1', 'proj', 'room1', 'worker', 'fake', 'fake-model', "
+                "'running', NULL, 'human', ?)",
+                (now,),
+            )
+        )
+        script = (
+            "import master_service as ms, server\n"
+            "try:\n"
+            "    ms.MasterService(server)\n"
+            "except ms.MasterServiceError as exc:\n"
+            "    print(exc)\n"
+            "else:\n"
+            "    print('started')\n"
+        )
+        env = dict(os.environ, AGENT_BOARD_HOME=str(self.home), AGENT_BOARD_DB=str(board.DB_PATH))
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("already running", proc.stdout)
+        row = self.query("SELECT state, stop_reason FROM owned_agents WHERE handle = 'fake-1'")[0]
+        self.assertEqual(row["state"], "running")
+        self.assertIsNone(row["stop_reason"])
+        self.assertEqual(service.list(include_retired=True)[0]["state"], "running")
+
+    def test_live_turn_marked_service_down_can_still_be_stopped(self):
+        self.write_providers('[providers.fake]\nreplies = ["unused"]\n')
+        self.enable_fake()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingBackend(FakeBackend):
+            def resume(self, cwd, agent_id, *, model, mcp_servers=None):
+                class Agent:
+                    agent_id = "fake-chat"
+
+                    def send(self, prompt, *, model=None, on_delta=None):
+                        entered.set()
+                        if not release.wait(5):
+                            raise RuntimeError("test did not release the turn")
+                        return FakeBackend({"replies": ["done"]}).resume(
+                            cwd, agent_id, model=model, mcp_servers=mcp_servers
+                        ).send(prompt, model=model)
+
+                return Agent()
+
+        service = self.make_service(backend_factory=lambda provider, settings: BlockingBackend())
+        agent = service.spawn("proj", "room1", "fake", "fake-model")
+        handle = agent["handle"]
+        thread = threading.Thread(target=lambda: service.prompt(handle, "hello"), daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            board._write(
+                lambda con: con.execute(
+                    "UPDATE owned_agents SET state = 'stopped', stop_reason = 'service-down' "
+                    "WHERE handle = ?",
+                    (handle,),
+                )
+            )
+            view = service.snapshot()["owned"]
+            row = next(item for item in view if item["handle"] == handle)
+            self.assertEqual(row["state"], "running")
+            stopped = service.cancel(handle)
+            self.assertNotEqual(stopped["state"], "running")
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+
     def test_cursor_hook_uses_owned_handle_and_room_for_owned_chat(self):
         now = board._now_iso()
         board._write(

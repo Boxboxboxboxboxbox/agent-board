@@ -49,6 +49,11 @@ import sys
 import tempfile
 import threading
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
@@ -997,10 +1002,19 @@ def snapshot(
         return rows, active
 
     rows, active = board_module._read(db_read)
+    if service is not None and hasattr(service, "reconcile_live_turns"):
+        try:
+            service.reconcile_live_turns()
+            rows, active = board_module._read(db_read)
+        except Exception:
+            pass
     per_handle, tokens_hour = _tokens_last_hour(board_module)
     owned_views: list[dict[str, Any]] = []
     for row in rows:
         view = owned_public_view(row, per_handle.get(row["handle"], 0))
+        if service is not None and hasattr(service, "turn_is_live") and service.turn_is_live(row["handle"]):
+            view["state"] = "running"
+            view["stop_reason"] = None
         pending_question = None
         if service is not None and hasattr(service, "live_state"):
             try:
@@ -1052,6 +1066,76 @@ def agent_mcp_server(board_module=None, handle: str = "", room: str = "") -> dic
         "args": [str(Path(server_path).resolve())],
         "env": env,
     }
+
+
+# One master service owns a board database. A second process must not run
+# startup recovery, which marks every running agent service-down.
+_MASTER_LOCKS: dict[str, dict[str, Any]] = {}
+_MASTER_LOCKS_GUARD = threading.Lock()
+
+
+def _master_lock_key(board_module) -> str:
+    db_path = Path(getattr(board_module, "DB_PATH"))
+    try:
+        return str(db_path.expanduser().resolve())
+    except OSError:
+        return str(db_path)
+
+
+def acquire_master_lock(board_module) -> bool:
+    """Take the board's master lock. Return True when this call acquired it.
+
+    A later MasterService in the same process shares the lock and returns
+    False so it does not repeat startup recovery. Another process raises.
+    """
+    key = _master_lock_key(board_module)
+    with _MASTER_LOCKS_GUARD:
+        held = _MASTER_LOCKS.get(key)
+        if held is not None:
+            held["refs"] += 1
+            return False
+        lock_path = Path(key + ".master.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = open(lock_path, "a+", encoding="utf-8")
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fd.close()
+                raise MasterServiceError(
+                    "master service already running for this board", 409
+                ) from None
+        fd.seek(0)
+        fd.truncate()
+        fd.write(str(os.getpid()))
+        fd.flush()
+        _MASTER_LOCKS[key] = {"fd": fd, "refs": 1}
+        return True
+
+
+def release_master_lock(board_module) -> None:
+    release_master_lock_key(_master_lock_key(board_module))
+
+
+def release_master_lock_key(key: str) -> None:
+    with _MASTER_LOCKS_GUARD:
+        held = _MASTER_LOCKS.get(key)
+        if held is None:
+            return
+        held["refs"] -= 1
+        if held["refs"] > 0:
+            return
+        fd = held["fd"]
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fd.close()
+        except OSError:
+            pass
+        _MASTER_LOCKS.pop(key, None)
 
 
 OWNED_TURN_RULES = (
@@ -1673,6 +1757,8 @@ class MasterService:
         # Handles the wake loop leaves alone while a handoff owns them.
         self._wake_hold: set[str] = set()
         self._wake_paused = False
+        self._owns_master_lock = False
+        self._master_lock_key = ""
 
         def recover(con):
             interrupted = [
@@ -1686,10 +1772,21 @@ class MasterService:
             return interrupted
 
         # A turn cannot survive a service restart: clear stale running rows.
-        self.interrupted_at_start = self.board._write(recover)
-        import handoff_service  # noqa: PLC0415
+        # Only the process that owns the board lock may do that. A second
+        # board pointed at the same database must leave live turns alone.
+        acquired = acquire_master_lock(self.board)
+        self._owns_master_lock = True
+        self._master_lock_key = _master_lock_key(self.board)
+        try:
+            self.interrupted_at_start = self.board._write(recover) if acquired else []
+            import handoff_service  # noqa: PLC0415
 
-        self.handoffs = handoff_service.HandoffManager(self, sys.modules[__name__])
+            self.handoffs = handoff_service.HandoffManager(self, sys.modules[__name__])
+        except Exception:
+            self._owns_master_lock = False
+            release_master_lock_key(self._master_lock_key)
+            self._master_lock_key = ""
+            raise
 
     @staticmethod
     def _default_backend_factory(provider: str, settings: dict[str, Any]):
@@ -2204,11 +2301,40 @@ class MasterService:
             if time.time() >= deadline:
                 return cancelled_any
 
+    def turn_is_live(self, handle: str) -> bool:
+        """True while this service still has a prompt or wake in flight."""
+        active = self._active.get(handle)
+        if active is not None and not active["done"].is_set():
+            return True
+        return handle in self._waking
+
+    def reconcile_live_turns(self) -> None:
+        """Put a live turn back to running if another writer marked it stopped."""
+        with self._lock:
+            live = [
+                handle
+                for handle in set(self._active) | set(self._waking)
+                if self.turn_is_live(handle)
+            ]
+        if not live:
+            return
+
+        def restore(con):
+            for handle in live:
+                con.execute(
+                    "UPDATE owned_agents SET state = 'running', stop_reason = NULL "
+                    "WHERE handle = ? AND state = 'stopped'",
+                    (handle,),
+                )
+
+        self.board._write(restore)
+
     def cancel(self, handle: Any) -> dict[str, Any]:
         """Cancel the agent's current turn (used by the Stop buttons)."""
         handle = self._norm(self.board._normalise_author, handle)
         with self._lock:
             self._get_agent(handle)
+        self.reconcile_live_turns()
         self._interrupt_turn(handle, wait=True, wait_waking=True)
         with self._lock:
             return self._get_agent(handle)
@@ -2953,6 +3079,10 @@ class MasterService:
                 raise MasterServiceError(
                     f"owned agent {handle} is already running", 409
                 )
+            if self.turn_is_live(handle):
+                raise MasterServiceError(
+                    f"owned agent {handle} is already running", 409
+                )
             if row["state"] != "idle":
 
                 def revive(con):
@@ -3008,8 +3138,19 @@ class MasterService:
         )
 
     def agent_view(self, row: dict[str, Any]) -> dict[str, Any]:
+        self.reconcile_live_turns()
+        handle = row.get("handle")
+        if handle:
+            try:
+                row = self._get_agent(handle)
+            except MasterServiceError:
+                pass
         per_handle, _ = _tokens_last_hour(self.board)
-        return owned_public_view(row, per_handle.get(row["handle"], 0))
+        view = owned_public_view(row, per_handle.get(row["handle"], 0))
+        if handle and self.turn_is_live(handle):
+            view["state"] = "running"
+            view["stop_reason"] = None
+        return view
 
     def limits_public(self) -> dict[str, Any]:
         return limits_snapshot(self.board)
@@ -3053,6 +3194,7 @@ class MasterService:
 
     def wake_tick(self, *, background: bool = True) -> list[str]:
         """Wake every idle owned agent with due mail; returns the handles woken."""
+        self.reconcile_live_turns()
         with self._lock:
             if self._wake_paused:
                 return []
@@ -3139,11 +3281,17 @@ class MasterService:
                 self._waking_cancel.discard(handle)
 
     def close(self) -> None:
-        self.handoffs.stop()
-        self.stop_wake_loop()
-        with self._lock:
-            for handle in list(self._backends):
-                self._close_backend(handle)
+        try:
+            self.handoffs.stop()
+            self.stop_wake_loop()
+            with self._lock:
+                for handle in list(self._backends):
+                    self._close_backend(handle)
+        finally:
+            if self._owns_master_lock:
+                self._owns_master_lock = False
+                release_master_lock_key(self._master_lock_key)
+                self._master_lock_key = ""
 
     # -- internals -------------------------------------------------------
 
