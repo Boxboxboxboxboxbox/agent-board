@@ -102,10 +102,15 @@ const state = {
   codeFx: localStorage.getItem('ab-fx-code') !== 'off',
   glassBlur: localStorage.getItem('ab-fx-blur') !== 'off',
   editInComposer: localStorage.getItem('ab-edit-in-composer') === '1',
+  swarmCompact: localStorage.getItem('ab-swarm-compact') !== 'off',
+  notifyEnabled: localStorage.getItem('ab-notifications') !== 'off',
   msgHighlight: localStorage.getItem('ab-msg-highlight') || 'amber',
   voiceInputId: localStorage.getItem('ab-voice-mic') || '',
   voiceVolume: readStoredVoiceVolume(),
   inlineEdit: null,
+  notifySeq: null,
+  notifyTurn: null,
+  notifyQuestionKeys: new Set(),
   roomsSig: '',
   filtersSig: '',
   messagesSig: '',
@@ -1516,6 +1521,7 @@ function renderRooms(rooms, projects = []) {
       project.name,
       project.root_path,
       projectChanges.counts[project.id] || 0,
+      state.swarmCompact !== false ? 'swarm-compact' : 'swarm-row',
       state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
       state.controlOpen && state.controlProject === project.id ? 'control-open' : '',
       state.owned
@@ -1592,18 +1598,28 @@ function renderRooms(rooms, projects = []) {
         ? el('span', { class: 'project-running', role: 'img', 'aria-label': runningText, title: runningText }, String(runningCount))
         : null
     );
+    const compactSwarm = state.swarmCompact !== false;
     const swarmCountText = ownedAgents.length
       ? runningCount
         ? `${runningCount} running`
         : String(ownedAgents.length)
       : '';
+    const swarmTitle = [
+      `Swarm manager for ${label}`,
+      runningText,
+      ownedAgents.length
+        ? `${ownedAgents.length} owned agent${ownedAgents.length === 1 ? '' : 's'}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
     const swarmBtn = el(
       'button',
       {
         type: 'button',
-        class: 'project-swarm',
+        class: `project-swarm${compactSwarm ? ' is-compact' : ''}`,
         'aria-label': `Open swarm manager for ${label}`,
-        title: `Swarm manager for ${label}`,
+        title: swarmTitle,
         'aria-pressed': state.swarmOpen && state.swarmProject === project.id ? 'true' : 'false',
         onclick: (event) => {
           event.stopPropagation();
@@ -1611,9 +1627,10 @@ function renderRooms(rooms, projects = []) {
         },
       },
       icon('swarm', 'icon icon-sm'),
-      el('span', { class: 'project-swarm-label' }, 'Swarm'),
-      swarmCountText
-        ? el(
+      compactSwarm ? null : el('span', { class: 'project-swarm-label' }, 'Swarm'),
+      compactSwarm || !swarmCountText
+        ? null
+        : el(
             'span',
             {
               class: `project-swarm-count${runningCount ? ' is-running' : ''}`,
@@ -1621,7 +1638,6 @@ function renderRooms(rooms, projects = []) {
             },
             swarmCountText
           )
-        : null
     );
     const folderBtn = el(
       'button',
@@ -1674,8 +1690,18 @@ function renderRooms(rooms, projects = []) {
       el(
         'section',
         { class: 'project-group', dataset: { project: project.id } },
-        el('div', { class: 'project-head' }, toggle, folderBtn, editBtn, deleteBtn),
-        el('div', { class: 'project-swarm-row', hidden: collapsed || null }, swarmBtn),
+        el(
+          'div',
+          { class: 'project-head' },
+          toggle,
+          folderBtn,
+          compactSwarm ? swarmBtn : null,
+          editBtn,
+          deleteBtn
+        ),
+        compactSwarm
+          ? null
+          : el('div', { class: 'project-swarm-row', hidden: collapsed || null }, swarmBtn),
         roomList,
         createRow
       )
@@ -8990,8 +9016,9 @@ function closeSidebar({ restoreFocus = true } = {}) {
 }
 
 const SETTINGS_SECTIONS = {
-  appearance: { title: 'Appearance', subtitle: 'Theme, accent color and visual effects.' },
+  appearance: { title: 'Appearance', subtitle: 'Theme, accent color, visual effects and sidebar layout.' },
   chat: { title: 'Messages', subtitle: 'How messages are edited.' },
+  notifications: { title: 'Notifications', subtitle: 'Desktop alerts for @human mentions and master agent replies.' },
   voice: { title: 'Voice typing', subtitle: 'Local speech-to-text engine for the microphone buttons.' },
   network: { title: 'LAN access', subtitle: 'Open the board from other devices on your local network. No tunnels.' },
   server: { title: 'Server', subtitle: 'Providers and board server controls.' },
@@ -9018,6 +9045,7 @@ function setSettingsSection(section, { focus = false } = {}) {
   const subtitle = $('#settings-subtitle');
   if (title) title.textContent = info.title;
   if (subtitle) subtitle.textContent = info.subtitle;
+  if (name === 'notifications') renderNotifySettings();
   if (name === 'network') loadLanConfig();
   if (name === 'voice') {
     loadVoiceConfig();
@@ -9464,6 +9492,299 @@ function applyEditInComposer(enabled, persist = true) {
   if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
   if (on && state.inlineEdit) cancelInlineEdit(false);
   if (!on && state.editMessageSeq) cancelComposerEdit();
+}
+
+function applySwarmCompact(enabled, persist = true) {
+  const on = enabled !== false;
+  state.swarmCompact = on;
+  if (persist) localStorage.setItem('ab-swarm-compact', on ? 'on' : 'off');
+  const button = $('#swarm-compact-toggle');
+  if (button) button.setAttribute('aria-checked', on ? 'true' : 'false');
+  if (!persist) return;
+  state.roomsSig = '';
+  if (state.data) {
+    renderRooms(state.data.rooms || [], Array.isArray(state.data.projects) ? state.data.projects : []);
+  }
+}
+
+// --------------------------------------------------------------------------- desktop notifications
+
+function notificationSupport() {
+  const desktop = window.agentBoardDesktop;
+  if (desktop && typeof desktop.notify === 'function') return 'desktop';
+  if (typeof window.Notification === 'function') return 'browser';
+  return 'none';
+}
+
+function notificationPreview(text, max = 220) {
+  const clean = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_`>#]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+function notificationProjectName(projectId) {
+  const project = projectList().find((item) => item.id === projectId);
+  return (project && (project.name || project.id)) || projectId || 'Project';
+}
+
+function renderNotifySettings() {
+  const toggle = $('#notify-toggle');
+  if (toggle) toggle.setAttribute('aria-checked', state.notifyEnabled ? 'true' : 'false');
+  const hint = $('#notify-permission-hint');
+  const enableBtn = $('#notify-enable-btn');
+  const support = notificationSupport();
+  let text = '';
+  let showButton = false;
+  if (support === 'desktop') {
+    text = state.notifyEnabled
+      ? 'On. The desktop app shows a native notification for new @human mentions, direct messages and master agent replies or questions.'
+      : 'Off. Turn it on to get native notifications for new @human mentions, direct messages and master agent replies or questions.';
+  } else if (support === 'browser') {
+    const permission = window.Notification.permission;
+    if (!state.notifyEnabled) {
+      text = 'Off. Turn it on to get desktop notifications for new @human mentions, direct messages and master agent replies or questions.';
+    } else if (permission === 'granted') {
+      text = 'On. This browser allows notifications for the board.';
+    } else if (permission === 'denied') {
+      text = 'This browser blocked notifications for the board. Allow them for this site in the browser settings, then reload.';
+    } else {
+      text = 'This browser needs your permission before it can show notifications.';
+      showButton = true;
+    }
+  } else {
+    text = 'This app cannot show desktop notifications.';
+  }
+  if (hint) hint.textContent = text;
+  if (enableBtn) enableBtn.hidden = !showButton;
+}
+
+function requestNotifyPermission() {
+  if (notificationSupport() !== 'browser') {
+    renderNotifySettings();
+    return Promise.resolve(false);
+  }
+  const NotificationApi = window.Notification;
+  if (NotificationApi.permission !== 'default') {
+    renderNotifySettings();
+    return Promise.resolve(NotificationApi.permission === 'granted');
+  }
+  let request = null;
+  try {
+    request = NotificationApi.requestPermission();
+  } catch (err) {
+    request = null;
+  }
+  if (!request || typeof request.then !== 'function') {
+    renderNotifySettings();
+    return Promise.resolve(false);
+  }
+  return request
+    .then(() => {
+      renderNotifySettings();
+      return NotificationApi.permission === 'granted';
+    })
+    .catch(() => {
+      renderNotifySettings();
+      return false;
+    });
+}
+
+function applyNotify(enabled, persist = true) {
+  const on = enabled !== false;
+  state.notifyEnabled = on;
+  if (persist) localStorage.setItem('ab-notifications', on ? 'on' : 'off');
+  renderNotifySettings();
+  if (on && persist && notificationSupport() === 'browser') requestNotifyPermission();
+}
+
+function buildNotification(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.type === 'mention') {
+    const author = String(item.author || 'An agent');
+    const room = String(item.room || '');
+    const reason = String(item.reason || 'mention');
+    const title =
+      reason === 'to'
+        ? `${author} sent you a message in #${room}`
+        : reason === 'reply'
+          ? `${author} replied to you in #${room}`
+          : `${author} mentioned @human in #${room}`;
+    return {
+      title,
+      body: notificationPreview(item.body) || '(no text)',
+      tag: `ab-mention-${room}-${item.seq}`,
+      room,
+      project: String(item.project || ''),
+    };
+  }
+  if (item.type === 'master') {
+    const handle = String(item.handle || 'master');
+    const project = String(item.project || '');
+    return {
+      title: `@${handle} replied · ${notificationProjectName(project)}`,
+      body: notificationPreview(item.text) || '(no text)',
+      tag: `ab-master-${handle}-${item.id}`,
+      room: '',
+      project,
+    };
+  }
+  if (item.type === 'question') {
+    const handle = String(item.handle || 'master');
+    const project = String(item.project || '');
+    return {
+      title: `@${handle} asked you a question · ${notificationProjectName(project)}`,
+      body: notificationPreview(item.title) || 'Open the master chat to answer.',
+      tag: `ab-question-${handle}-${item.form_id}`,
+      room: '',
+      project,
+    };
+  }
+  return null;
+}
+
+function openNotificationTarget(room, project) {
+  if (state.brandOpen) {
+    state.brandOpen = false;
+    applyBrandView();
+  }
+  const targetRoom = String(room || '');
+  if (targetRoom) {
+    const known = ((state.data && state.data.rooms) || []).some((item) => item.id === targetRoom);
+    if (known) {
+      selectRoom(targetRoom);
+      return;
+    }
+  }
+  const targetProject = String(project || '');
+  if (targetProject) openControl(targetProject);
+  else if (targetRoom) selectRoom(targetRoom);
+}
+
+function notificationAlreadyVisible(item) {
+  if (typeof document === 'undefined') return false;
+  const focused = !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+  if (!focused) return false;
+  if (item.type === 'mention') {
+    const roomOpen = !state.brandOpen && !state.swarmOpen && !state.controlOpen && !state.providersOpen;
+    return roomOpen && state.selectedRoom === String(item.room || '');
+  }
+  if (item.type === 'master' || item.type === 'question') {
+    return state.controlOpen && state.controlProject === String(item.project || '');
+  }
+  return false;
+}
+
+function deliverNotification(item) {
+  if (notificationAlreadyVisible(item)) return;
+  const notice = buildNotification(item);
+  if (!notice) return;
+  const desktop = window.agentBoardDesktop;
+  if (desktop && typeof desktop.notify === 'function') {
+    try {
+      const pending = desktop.notify({
+        title: notice.title,
+        body: notice.body,
+        tag: notice.tag,
+        room: notice.room,
+        project: notice.project,
+      });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch (err) {
+      // A notification failure must never break the board.
+    }
+    return;
+  }
+  if (typeof window.Notification !== 'function') return;
+  if (window.Notification.permission !== 'granted') return;
+  try {
+    const note = new window.Notification(notice.title, {
+      body: notice.body,
+      tag: notice.tag,
+      icon: '/favicon.svg',
+    });
+    note.onclick = () => {
+      try {
+        window.focus();
+      } catch (err) {
+        // Focus is best effort.
+      }
+      openNotificationTarget(notice.room, notice.project);
+      try {
+        note.close();
+      } catch (err) {
+        // Already closed.
+      }
+    };
+  } catch (err) {
+    // Ignore notification failures.
+  }
+}
+
+function notificationQuestionKey(question) {
+  if (!question || typeof question !== 'object') return '';
+  const handle = String(question.handle || '');
+  const formId = String(question.form_id || '');
+  return handle && formId ? `${handle}:${formId}` : '';
+}
+
+function handleNotificationUpdate(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const first = state.notifySeq === null || state.notifyTurn === null;
+  const seq = Number(payload.seq);
+  const turn = Number(payload.turn);
+  if (Number.isFinite(seq)) state.notifySeq = seq;
+  if (Number.isFinite(turn)) state.notifyTurn = turn;
+  if (!(state.notifyQuestionKeys instanceof Set)) state.notifyQuestionKeys = new Set();
+  const freshQuestions = [];
+  const questions = Array.isArray(payload.questions) ? payload.questions : [];
+  for (const question of questions) {
+    const key = notificationQuestionKey(question);
+    if (!key || state.notifyQuestionKeys.has(key)) continue;
+    state.notifyQuestionKeys.add(key);
+    freshQuestions.push(question);
+  }
+  while (state.notifyQuestionKeys.size > 200) {
+    const oldest = state.notifyQuestionKeys.values().next().value;
+    if (oldest === undefined) break;
+    state.notifyQuestionKeys.delete(oldest);
+  }
+  if (first || state.notifyEnabled === false) return;
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  for (const item of items) deliverNotification(item);
+  for (const question of freshQuestions) deliverNotification(question);
+}
+
+const NOTIFY_POLL_MS = 2000;
+let notificationPollBusy = false;
+let notificationPollTimer = null;
+
+async function pollNotifications() {
+  if (notificationPollBusy) return;
+  notificationPollBusy = true;
+  try {
+    const params = new URLSearchParams();
+    if (state.notifySeq !== null) params.set('since', String(state.notifySeq));
+    if (state.notifyTurn !== null) params.set('turn', String(state.notifyTurn));
+    const query = params.toString();
+    const data = await api(`/api/notifications${query ? `?${query}` : ''}`);
+    handleNotificationUpdate(data);
+  } catch (err) {
+    // A missed poll is retried on the next tick.
+  } finally {
+    notificationPollBusy = false;
+  }
+}
+
+function startNotificationPoll() {
+  if (notificationPollTimer) return;
+  pollNotifications();
+  notificationPollTimer = window.setInterval(pollNotifications, NOTIFY_POLL_MS);
 }
 
 // --------------------------------------------------------------------------- owned agents: API
@@ -10189,12 +10510,17 @@ function renderSwarmAgents(agents, running, projectId) {
     const providerName = agent.provider || 'unknown';
     const modelName = agent.model ? modelDisplayName(agent.provider, agent.model) : 'default model';
     const isMaster = agent.role === 'master';
+    const linkedRooms = Array.isArray(agent.rooms)
+      ? agent.rooms
+      : agent.room
+        ? [agent.room]
+        : [];
     const stats = [
       ['Tokens this hour', formatTokens(tokens), tokens ? 'is-accent' : ''],
       ['Provider', providerName, ''],
       isMaster
         ? ['Room access', 'All project rooms', '']
-        : ['Home room', agent.room ? `#${agent.room}` : '—', ''],
+        : ['Linked rooms', linkedRooms.length ? linkedRooms.map((room) => `#${room}`).join(', ') : 'None', ''],
       ['Last run', agent.last_run_at ? relativeTime(agent.last_run_at) : 'never', ''],
     ];
     const stateBadge = el(
@@ -10267,31 +10593,42 @@ function renderSwarmAgents(agents, running, projectId) {
               `Restart failed: ${state.ownedRestartError.message}`
             )
           : null,
-        isMaster
-          ? null
-          : el(
-              'div',
-              { class: 'owned-room-access' },
-              el('label', { class: 'owned-room-label', for: `owned-room-${agent.handle}` }, 'Room access'),
-              (() => {
-                const rooms = projectRooms(projectId);
-                const select = el('select', {
-                  class: 'owned-room-select',
-                  id: `owned-room-${agent.handle}`,
-                  'aria-label': `Home room for @${agent.handle}`,
-                  disabled: state.ownedRoomBusy === agent.handle ? true : null,
+        (() => {
+          const rooms = projectRooms(projectId);
+          const busyRoom = state.ownedRoomBusy === agent.handle;
+          const box = el('div', { class: 'external-rooms owned-rooms' });
+          box.appendChild(el('div', { class: 'external-section-label' }, 'Linked rooms'));
+          if (!rooms.length) {
+            box.appendChild(el('p', { class: 'hint' }, 'This project has no rooms yet.'));
+          } else {
+            for (const room of rooms) {
+              const roomId = room.id || room;
+              const inputId = `owned-room-${agent.handle}-${roomId}`.replace(/[^A-Za-z0-9_-]/g, '-');
+              const checkbox = el('input', {
+                type: 'checkbox',
+                id: inputId,
+                dataset: { room: roomId },
+                checked: isMaster || linkedRooms.includes(roomId) ? true : null,
+                disabled: isMaster || busyRoom ? true : null,
+                title: isMaster ? 'The master sees all project rooms automatically' : undefined,
+              });
+              if (!isMaster) {
+                checkbox.addEventListener('change', () => {
+                  const cardEl = checkbox.closest('.owned-card');
+                  const chosen = cardEl
+                    ? Array.from(cardEl.querySelectorAll('input[type="checkbox"][data-room]')).filter((node) => node.checked).map((node) => node.dataset.room)
+                    : [roomId];
+                  updateOwnedRooms(agent.handle, chosen);
                 });
-                for (const room of rooms) {
-                  const roomId = room.id || room;
-                  select.appendChild(el('option', { value: roomId, selected: roomId === agent.room ? true : null }, `#${roomId}`));
-                }
-                if (agent.room && !rooms.some((room) => (room.id || room) === agent.room)) {
-                  select.appendChild(el('option', { value: agent.room, selected: true }, `#${agent.room}`));
-                }
-                select.addEventListener('change', () => updateOwnedRoom(agent.handle, select.value));
-                return select;
-              })()
-            ),
+              }
+              box.appendChild(el('label', { class: 'external-room-check', for: inputId }, checkbox, el('span', {}, `#${roomId}`)));
+            }
+          }
+          if (!isMaster && !linkedRooms.length) {
+            box.appendChild(el('p', { class: 'hint external-disconnected-hint' }, `No rooms linked — @${agent.handle} will not get messages or wake up.`));
+          }
+          return box;
+        })(),
         el(
           'div',
           { class: 'agent-actions' },
@@ -12368,21 +12705,24 @@ async function deleteExternalAgent(handle) {
   }
 }
 
-async function updateOwnedRoom(handle, room) {
-  if (!handle || !room) return;
+async function updateOwnedRooms(handle, rooms) {
+  if (!handle) return;
   state.ownedRoomBusy = handle;
   if (state.data) render();
   try {
-    const result = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/room`, {
+    const result = await ownedApi(`/api/owned/${encodeURIComponent(handle)}/rooms`, {
       method: 'POST',
-      body: { room },
+      body: { rooms },
     });
     const agent = result && result.agent;
     const entry = state.ownedMap[handle];
     if (entry && agent) Object.assign(entry, agent);
-    showToast(`@${handle} room access is now #${room}`, 'success');
+    showToast(
+      rooms.length ? `Updated linked rooms for @${handle}` : `Removed all rooms from @${handle}`,
+      'success'
+    );
   } catch (err) {
-    showToast(err.message || `Could not change the room for @${handle}.`, 'error');
+    showToast(err.message || `Could not change the rooms for @${handle}.`, 'error');
   } finally {
     state.ownedRoomBusy = '';
     await refreshOwned();
@@ -16145,6 +16485,21 @@ function bindEvents() {
   if (glassBlurToggle) glassBlurToggle.addEventListener('click', () => applyGlassBlur(!state.glassBlur));
   const editComposerToggle = $('#edit-composer-toggle');
   if (editComposerToggle) editComposerToggle.addEventListener('click', () => applyEditInComposer(!state.editInComposer));
+  const swarmCompactToggle = $('#swarm-compact-toggle');
+  if (swarmCompactToggle) {
+    swarmCompactToggle.addEventListener('click', () => applySwarmCompact(!state.swarmCompact));
+  }
+  const notifyToggle = $('#notify-toggle');
+  if (notifyToggle) notifyToggle.addEventListener('click', () => applyNotify(!state.notifyEnabled));
+  const notifyEnableBtn = $('#notify-enable-btn');
+  if (notifyEnableBtn) notifyEnableBtn.addEventListener('click', () => requestNotifyPermission());
+  const desktopBridge = window.agentBoardDesktop;
+  if (desktopBridge && typeof desktopBridge.onNotifyClick === 'function') {
+    desktopBridge.onNotifyClick((target) => {
+      if (!target || typeof target !== 'object') return;
+      openNotificationTarget(target.room, target.project);
+    });
+  }
   const msgHighlightPicker = $('#msg-highlight-picker');
   if (msgHighlightPicker) {
     msgHighlightPicker.addEventListener('click', (event) => {
@@ -17333,6 +17688,8 @@ function init() {
   applyCodeFx(state.codeFx, false);
   applyGlassBlur(state.glassBlur);
   applyEditInComposer(state.editInComposer, false);
+  applySwarmCompact(state.swarmCompact, false);
+  applyNotify(state.notifyEnabled, false);
   applyMsgHighlight(state.msgHighlight, false);
   renderVoiceAudioSettings();
   setConnectTab('agent', false);
@@ -17375,6 +17732,7 @@ function init() {
     loadHooks();
   }
   refreshState({ silent: false });
+  startNotificationPoll();
   window.setInterval(() => {
     if (!document.hidden) tickIdleTimers();
   }, 1000);
@@ -17382,8 +17740,12 @@ function init() {
     if (!document.hidden) refreshState({ silent: true });
   }, POLL_MS);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshState({ silent: true });
+    if (!document.hidden) {
+      refreshState({ silent: true });
+      pollNotifications();
+    }
   });
+  window.addEventListener('focus', () => pollNotifications());
 }
 
 if (document.readyState === 'loading') {

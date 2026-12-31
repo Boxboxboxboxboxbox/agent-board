@@ -1648,11 +1648,11 @@ def _owned_handle_known(con: sqlite3.Connection, author: str) -> bool:
     return con.execute("SELECT 1 FROM owned_agents WHERE handle = ?", (author,)).fetchone() is not None
 
 
-def _external_linked_rooms(con: sqlite3.Connection, project: str, author: str):
-    """Explicit linked rooms for an external author, or None when no link row exists."""
+def _link_row_rooms(con: sqlite3.Connection, project: str, handle: str):
+    """Rooms from an explicit project_agent_links row, or None when no row exists."""
     row = con.execute(
         "SELECT rooms FROM project_agent_links WHERE project = ? AND handle = ?",
-        (project, author),
+        (project, handle),
     ).fetchone()
     if row is None:
         return None
@@ -1665,14 +1665,96 @@ def _external_linked_rooms(con: sqlite3.Connection, project: str, author: str):
     valid = {
         room["id"] for room in con.execute("SELECT id FROM rooms WHERE project = ?", (project,))
     }
-    return [str(item) for item in items if str(item) in valid]
+    out: list[str] = []
+    for item in items:
+        name = str(item)
+        if name in valid and name not in out:
+            out.append(name)
+    return out
+
+
+def _external_linked_rooms(con: sqlite3.Connection, project: str, author: str):
+    """Explicit linked rooms for an external author, or None when no link row exists."""
+    return _link_row_rooms(con, project, author)
+
+
+def _owned_agent_access(con: sqlite3.Connection, author: str):
+    """project/room/role/state for an owned agent handle, or None."""
+    row = con.execute(
+        "SELECT project, room, role, state FROM owned_agents WHERE handle = ?", (author,)
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _owned_linked_rooms(con: sqlite3.Connection, agent: dict) -> list[str]:
+    """Linked rooms of an owned worker: explicit link row first, else its home room."""
+    project = str(agent.get("project") or "")
+    handle = str(agent.get("handle") or "")
+    explicit = _link_row_rooms(con, project, handle)
+    if explicit is not None:
+        return explicit
+    room = str(agent.get("room") or "")
+    if room and con.execute(
+        "SELECT 1 FROM rooms WHERE id = ? AND project = ?", (room, project)
+    ).fetchone() is not None:
+        return [room]
+    return []
+
+
+def _owned_public_rooms(con: sqlite3.Connection, agent: dict) -> list[str]:
+    """Rooms shown for an owned agent: masters see every room of their project."""
+    if str(agent.get("role") or "").strip().lower() == "master":
+        return [
+            row["id"]
+            for row in con.execute(
+                "SELECT id FROM rooms WHERE project = ? ORDER BY id", (agent.get("project"),)
+            )
+        ]
+    return _owned_linked_rooms(con, agent)
+
+
+def _caller_owned_worker(con: sqlite3.Connection, author: str | None = None):
+    """Owned worker row for the MCP caller (AGENT_BOARD_HANDLE), or (None, None)."""
+    caller = (author or os.environ.get("AGENT_BOARD_HANDLE") or "").strip()
+    if not caller or caller == "human":
+        return None, None
+    owned = _owned_agent_access(con, caller)
+    if owned is None or owned["state"] == "retired":
+        return None, None
+    if str(owned["role"] or "").strip().lower() == "master":
+        return None, None
+    return caller, {"handle": caller, **owned}
+
+
+def _check_caller_room_read(con: sqlite3.Connection, room: str) -> None:
+    """Block an owned worker's read tools from rooms outside its linked rooms."""
+    caller, agent = _caller_owned_worker(con)
+    if agent is None:
+        return
+    if room in _owned_linked_rooms(con, agent):
+        return
+    raise BoardError(
+        f'owned agent "{caller}" has no access to room {room}; link the room in the swarm panel'
+    )
 
 
 def _check_room_access(
     con: sqlite3.Connection, room: str, author: str, project: str | None = None
 ) -> None:
-    """Block an external author from a project room outside its explicit linked rooms."""
-    if author == "human" or _owned_handle_known(con, author):
+    """Block a linked author from a project room outside its linked rooms."""
+    if author == "human":
+        return
+    owned = _owned_agent_access(con, author)
+    if owned is not None:
+        # Retired handles and masters keep their old access; workers use linked rooms.
+        if owned["state"] == "retired" or str(owned["role"] or "").strip().lower() == "master":
+            return
+        if room in _owned_linked_rooms(con, {"handle": author, **owned}):
+            return
+        raise BoardError(
+            f'owned agent "{author}" has no access to room {room}; link the room in the swarm panel'
+        )
+    if _owned_handle_known(con, author):
         return
     project_id = project if project is not None else _project_for_room(con, room)
     if not project_id:
@@ -2168,6 +2250,7 @@ def _read_text(room: str, since: int, limit: int, filters: dict | None = None) -
 
 def board_read(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
+    _read(lambda con: _check_caller_room_read(con, room))
     limit = _int_arg(args, "limit", 50, minimum=1, maximum=200)
     full = _bool_arg(args, "full")
     seq_raw = args.get("seq")
@@ -2199,6 +2282,7 @@ def board_read(args: dict) -> tuple[str, dict]:
 
 def board_wait(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
+    _read(lambda con: _check_caller_room_read(con, room))
     if args.get("since") is None or args.get("since") == "":
         raise BoardError("since is required: pass the seq you last read (0 to wait for the first post)")
     since = _int_arg(args, "since", minimum=0)
@@ -2230,6 +2314,7 @@ def board_wait(args: dict) -> tuple[str, dict]:
 
 def board_asks(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
+    _read(lambda con: _check_caller_room_read(con, room))
     to = _optional_author(args, "to")
 
     def work(con: sqlite3.Connection):
@@ -2258,6 +2343,7 @@ def board_asks(args: dict) -> tuple[str, dict]:
 
 def board_tasks(args: dict) -> tuple[str, dict]:
     room = _normalise_room(args.get("room"))
+    _read(lambda con: _check_caller_room_read(con, room))
     claimed_by = _optional_author(args, "claimed_by")
     unclaimed = _bool_arg(args, "unclaimed")
 
@@ -2586,15 +2672,27 @@ def board_roster(args: dict) -> tuple[str, dict]:
             entry["presence"] = row["presence"]
             if entry["seen_at"] is None or (row["seen_at"] or "") > entry["seen_at"]:
                 entry["seen_at"] = row["seen_at"]
-        owned_map = {
-            row["handle"]: dict(row)
-            for row in con.execute(
-                "SELECT handle, project, room, role, provider, model, state, stop_reason, "
-                "created_at, last_run_at FROM owned_agents "
-                "WHERE room = ? AND state != 'retired'",
-                (room,),
-            )
-        }
+        owned_map: dict[str, dict] = {}
+        unlinked_owned: set[str] = set()
+        room_project_row = con.execute(
+            "SELECT project FROM rooms WHERE id = ?", (room,)
+        ).fetchone()
+        room_project = room_project_row["project"] if room_project_row is not None else ""
+        for row in con.execute(
+            "SELECT handle, project, room, role, provider, model, state, stop_reason, "
+            "created_at, last_run_at FROM owned_agents WHERE state != 'retired'"
+        ):
+            info = dict(row)
+            handle = info["handle"]
+            if str(info.get("role") or "").strip().lower() == "master":
+                # Masters see all project rooms, so they are listed in each one.
+                if info.get("project") == room_project:
+                    owned_map[handle] = info
+                continue
+            if room in _owned_linked_rooms(con, info):
+                owned_map[handle] = info
+            else:
+                unlinked_owned.add(handle)
         removed = {
             row["author"]
             for row in con.execute(
@@ -2615,7 +2713,7 @@ def board_roster(args: dict) -> tuple[str, dict]:
                 "SELECT handle FROM owned_agents WHERE state = 'retired'"
             )
         }
-        for author_name in removed | retired_owned | {SYSTEM_AUTHOR}:
+        for author_name in removed | retired_owned | unlinked_owned | {SYSTEM_AUTHOR}:
             authors.pop(author_name, None)
         # Owned agents are listed even before their first post, and their state
         # comes from the master service row rather than idle.py presence.
@@ -2812,18 +2910,34 @@ def _project_inbox(
             raise BoardError(
                 f'room {room_hint} does not exist; create it with board_join(room="{room_hint}", project="{project}")'
             )
-        if author != "human" and not _owned_handle_known(con, author):
-            linked = _external_linked_rooms(con, project, author)
-            if linked is not None:
-                if room_hint is not None and room_hint not in linked:
-                    raise BoardError(
-                        f'author "{author}" has no access to room {room_hint}; ask the human to link it in the swarm panel'
-                    )
-                room_ids = [rid for rid in room_ids if rid in linked]
-                if not room_ids:
-                    raise BoardError(
-                        f'author "{author}" has no linked rooms in project {project}; ask the human to link rooms in the swarm panel'
-                    )
+        if author != "human":
+            owned = _owned_agent_access(con, author)
+            if owned is not None and owned["state"] == "retired":
+                owned = None
+            if owned is not None:
+                if str(owned["role"] or "").strip().lower() != "master":
+                    linked = _owned_linked_rooms(con, {"handle": author, **owned})
+                    if room_hint is not None and room_hint in room_ids and room_hint not in linked:
+                        raise BoardError(
+                            f'owned agent "{author}" has no access to room {room_hint}; link the room in the swarm panel'
+                        )
+                    room_ids = [rid for rid in room_ids if rid in linked]
+                    if not room_ids:
+                        raise BoardError(
+                            f'owned agent "{author}" has no linked rooms in project {project}; link rooms in the swarm panel'
+                        )
+            elif not _owned_handle_known(con, author):
+                linked = _external_linked_rooms(con, project, author)
+                if linked is not None:
+                    if room_hint is not None and room_hint not in linked:
+                        raise BoardError(
+                            f'author "{author}" has no access to room {room_hint}; ask the human to link it in the swarm panel'
+                        )
+                    room_ids = [rid for rid in room_ids if rid in linked]
+                    if not room_ids:
+                        raise BoardError(
+                            f'author "{author}" has no linked rooms in project {project}; ask the human to link rooms in the swarm panel'
+                        )
 
         remaining = limit
         more = False
@@ -3056,9 +3170,24 @@ def board_search(args: dict) -> tuple[str, dict]:
             params.append(value)
 
     def work(con: sqlite3.Connection):
+        clause = list(where)
+        values = list(params)
+        if room is not None:
+            _check_caller_room_read(con, room)
+        else:
+            caller, agent = _caller_owned_worker(con)
+            if agent is not None:
+                linked = _owned_linked_rooms(con, agent)
+                if not linked:
+                    raise BoardError(
+                        f'owned agent "{caller}" has no linked rooms in this project; '
+                        "link rooms in the swarm panel"
+                    )
+                clause.append("room IN (" + ",".join("?" for _ in linked) + ")")
+                values.extend(linked)
         rows = con.execute(
-            f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY seq DESC LIMIT ?",
-            (*params, limit),
+            f"SELECT * FROM messages WHERE {' AND '.join(clause)} ORDER BY seq DESC LIMIT ?",
+            (*values, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 

@@ -210,6 +210,12 @@ contextBridge.exposeInMainWorld('agentBoardDesktop', {
     ipcRenderer.on('agent-board:window-state', listener);
     return () => ipcRenderer.removeListener('agent-board:window-state', listener);
   },
+  notify: (payload) => ipcRenderer.invoke('agent-board:notify', payload),
+  onNotifyClick: (callback) => {
+    const listener = (_event, target) => callback(target);
+    ipcRenderer.on('agent-board:notify-click', listener);
+    return () => ipcRenderer.removeListener('agent-board:notify-click', listener);
+  },
 });
 
 if (document.readyState === 'loading') {

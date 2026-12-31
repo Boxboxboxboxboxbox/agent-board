@@ -3288,6 +3288,270 @@ class OwnedFixesTest(MasterServiceTestCase):
         self.assertIn(f"joined as {handle}", text)
 
 
+class OwnedLinkedRoomsTest(MasterServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enable_fake()
+        self.service = self.make_service()
+        self.agent = self.service.spawn("proj", "room1", "fake", "fake-model")
+        self.handle = self.agent["handle"]
+        self.prompts = []
+        real_prompt = self.service.prompt
+
+        def recording_prompt(handle, text, **kwargs):
+            self.prompts.append((handle, text))
+            return real_prompt(handle, text, **kwargs)
+
+        self.service.prompt = recording_prompt
+        board.board_join({"room": "room2", "author": "human", "project": "proj"})
+
+    def post(self, room, author, body, kind="note", to=None):
+        args = {"room": room, "author": author, "kind": kind, "body": body}
+        if to:
+            args["to"] = to
+        board.board_post(args)
+
+    def tick(self):
+        return self.service.wake_tick(background=False)
+
+    def roster_handles(self, room):
+        _, payload = board.board_roster({"room": room})
+        return [entry["author"] for entry in payload["roster"]]
+
+    def test_new_worker_defaults_to_home_room(self):
+        self.assertEqual(self.service.agent_view(self.agent)["rooms"], ["room1"])
+        snap = self.service.snapshot(project="proj")
+        view = next(item for item in snap["owned"] if item["handle"] == self.handle)
+        self.assertEqual(view["rooms"], ["room1"])
+
+    def test_set_rooms_links_multiple_rooms_and_allows_empty(self):
+        result = self.service.set_rooms(self.handle, ["room2", "room1"])
+        self.assertEqual(result["rooms"], ["room2", "room1"])
+        self.assertEqual(result["room"], "room2")
+        result = self.service.set_rooms(self.handle, [])
+        self.assertEqual(result["rooms"], [])
+        self.assertEqual(result["room"], "room2")
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            self.service.set_rooms(self.handle, ["nope"])
+        self.assertEqual(getattr(caught.exception, "status", None), 400)
+        with self.assertRaises(ms.MasterServiceError) as caught:
+            self.service.set_rooms(self.handle, "room1")
+        self.assertEqual(getattr(caught.exception, "status", None), 400)
+
+    def test_removed_from_all_rooms_gets_no_mail_and_does_not_wake(self):
+        self.service.set_rooms(self.handle, [])
+        self.post("room1", "human", "ping", to=self.handle)
+        self.post("room2", "human", "ping too", to=self.handle)
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.prompts, [])
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": self.handle}):
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_inbox({"room": "room1", "author": self.handle})
+            with self.assertRaisesRegex(board.BoardError, "no linked rooms"):
+                board.board_inbox({"project": "proj", "author": self.handle})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post(
+                    {"room": "room1", "author": self.handle, "kind": "note", "body": "x"}
+                )
+
+    def test_linked_rooms_wake_and_tell_the_agent_where_the_mail_is(self):
+        self.service.set_rooms(self.handle, ["room1", "room2"])
+        self.post("room2", "human", "hello in room2", to=self.handle)
+        self.assertEqual(self.tick(), [self.handle])
+        text = self.prompts[-1][1]
+        self.assertIn("new mail for", text)
+        self.assertIn("in #room2", text)
+        self.assertIn("hello in room2", text)
+        self.assertIn('board_inbox(project="proj")', text)
+        self.assertEqual(self.tick(), [])
+
+        self.post("room1", "human", "first from room1", to=self.handle)
+        self.post("room2", "human", "then from room2", to=self.handle)
+        self.assertEqual(self.tick(), [self.handle])
+        text = self.prompts[-1][1]
+        self.assertIn("in #room1, #room2", text)
+        self.assertIn("#room1 #", text)
+        self.assertIn("#room2 #", text)
+
+    def test_unlinked_room_mail_does_not_wake(self):
+        self.post("room2", "human", "not for this worker", to=self.handle)
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.prompts, [])
+
+    def test_roster_lists_worker_only_in_linked_rooms(self):
+        self.assertIn(self.handle, self.roster_handles("room1"))
+        self.assertNotIn(self.handle, self.roster_handles("room2"))
+        self.service.set_rooms(self.handle, ["room2"])
+        self.assertNotIn(self.handle, self.roster_handles("room1"))
+        self.assertIn(self.handle, self.roster_handles("room2"))
+        self.service.set_rooms(self.handle, [])
+        self.assertNotIn(self.handle, self.roster_handles("room1"))
+        self.assertNotIn(self.handle, self.roster_handles("room2"))
+
+    def test_worker_access_is_limited_to_linked_rooms(self):
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": self.handle}):
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_join({"room": "room2", "author": self.handle})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_post(
+                    {"room": "room2", "author": self.handle, "kind": "note", "body": "x"}
+                )
+            self.service.set_rooms(self.handle, ["room1", "room2"])
+            text, _ = board.board_post(
+                {"room": "room2", "author": self.handle, "kind": "note", "body": "allowed"}
+            )
+            self.assertIn("posted", text)
+            text, payload = board.board_inbox({"project": "proj", "author": self.handle})
+            self.assertIn("in project proj", text)
+            self.assertEqual(
+                sorted(item["room"] for item in payload["rooms"]), ["room1", "room2"]
+            )
+            self.assertEqual(payload["author"], self.handle)
+
+    def test_worker_intro_mentions_linked_rooms_or_no_rooms(self):
+        multi = ms.agent_first_prompt(
+            "fake-1", "room1", "", role="worker", project="proj", rooms=["room1", "room2"]
+        )
+        self.assertIn("linked to rooms #room1, #room2", multi)
+        self.assertIn('board_inbox(project="proj")', multi)
+        none = ms.agent_first_prompt(
+            "fake-1", "room1", "", role="worker", project="proj", rooms=[]
+        )
+        self.assertIn("not linked to any room", none)
+        single = ms.agent_first_prompt(
+            "fake-1", "room1", "", role="worker", project="proj", rooms=["room1"]
+        )
+        self.assertIn("you are fake-1 in #room1, use board_inbox", single)
+
+    def test_rooms_http_endpoint_and_snapshot(self):
+        with self.running_server(with_master=True, service=self.service) as (base, httpd):
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{self.handle}/rooms", {"rooms": ["room1", "room2"]}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["rooms"], ["room1", "room2"])
+            self.assertEqual(data["agent"]["room"], "room1")
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{self.handle}/rooms", {"rooms": []}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["rooms"], [])
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{self.handle}/rooms", {"rooms": ["nope"]}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{self.handle}/rooms", {"rooms": ["room2"]}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(base, "GET", "/api/owned?project=proj")
+            self.assertEqual(status, 200, data)
+            agent = next(item for item in data["owned"] if item["handle"] == self.handle)
+            self.assertEqual(agent["rooms"], ["room2"])
+            # The older single-room endpoint still works and links just that room.
+            status, data = self.http_request(
+                base, "POST", f"/api/owned/{self.handle}/room", {"room": "room1"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["agent"]["room"], "room1")
+            self.assertEqual(data["agent"]["rooms"], ["room1"])
+
+    def test_unlinked_worker_cannot_read_room_messages(self):
+        self.post("room1", "human", "secret room1", to=self.handle)
+        msg_seq = self.query("SELECT MAX(seq) AS s FROM messages")[0]["s"]
+        self.service.set_rooms(self.handle, [])
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": self.handle}):
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_read({"room": "room1"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_read({"room": "room1", "seq": msg_seq})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_asks({"room": "room1"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_tasks({"room": "room1"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_search({"query": "secret", "room": "room1"})
+            with self.assertRaisesRegex(board.BoardError, "no access to room"):
+                board.board_wait({"room": "room1", "since": 0, "timeout_s": 0})
+            with self.assertRaisesRegex(board.BoardError, "no linked rooms"):
+                board.board_search({"query": "secret"})
+        self.service.set_rooms(self.handle, ["room1"])
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": self.handle}):
+            text, _ = board.board_read({"room": "room1"})
+            self.assertIn("secret room1", text)
+            text, _ = board.board_search({"query": "secret"})
+            self.assertIn("secret room1", text)
+
+    def test_relinking_does_not_deliver_mail_sent_while_unlinked(self):
+        self.service.set_rooms(self.handle, [])
+        self.assertEqual(self.tick(), [])
+        self.post("room1", "human", "while unlinked", to=self.handle)
+        self.assertEqual(self.tick(), [])
+        self.service.set_rooms(self.handle, ["room1"])
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.prompts, [])
+        self.post("room1", "human", "after relink", to=self.handle)
+        self.assertEqual(self.tick(), [self.handle])
+        text = self.prompts[-1][1]
+        self.assertIn("after relink", text)
+        self.assertNotIn("while unlinked", text)
+
+    def test_master_lists_and_wakes_in_every_project_room(self):
+        master = self.service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        master_handle = master["handle"]
+        self.assertEqual(self.service.agent_view(master)["rooms"], ["room1", "room2"])
+        self.assertIn(master_handle, self.roster_handles("room1"))
+        self.assertIn(master_handle, self.roster_handles("room2"))
+        self.post("room2", "human", f"@{master_handle} check room2")
+        self.assertIn(master_handle, self.tick())
+        text = next(text for handle, text in self.prompts if handle == master_handle)
+        self.assertIn("in #room2", text)
+        self.assertIn('board_inbox(project="proj")', text)
+
+    def test_retired_owned_handle_never_shows_as_external(self):
+        self.service.set_rooms(self.handle, ["room1", "room2"])
+        self.service.retire(self.handle)
+        with self.running_server(with_master=True, service=self.service) as (base, httpd):
+            status, data = self.http_request(base, "GET", "/api/projects/proj/agents")
+            self.assertEqual(status, 200, data)
+            self.assertNotIn(self.handle, [item["handle"] for item in data["external"]])
+            self.assertNotIn(self.handle, [item["handle"] for item in data["disconnected"]])
+            status, data = self.http_request(
+                base, "PUT", f"/api/projects/proj/agents/{self.handle}", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 400, data)
+            status, data = self.http_request(
+                base, "DELETE", f"/api/projects/proj/agents/{self.handle}"
+            )
+            self.assertEqual(status, 400, data)
+
+    def test_room_rename_updates_each_link_row_only(self):
+        other = self.service.spawn("proj", "room2", "fake", "fake-model")
+        other_handle = other["handle"]
+        self.service.set_rooms(self.handle, ["room1"])
+        self.service.set_rooms(other_handle, ["room2"])
+        board.board_join({"room": "room1", "author": "ext-1", "project": "proj"})
+        with self.running_server(with_master=True, service=self.service) as (base, httpd):
+            status, data = self.http_request(
+                base, "PUT", "/api/projects/proj/agents/ext-1", {"rooms": ["room1"]}
+            )
+            self.assertEqual(status, 200, data)
+            status, data = self.http_request(
+                base, "POST", "/api/rooms/room1/rename", {"name": "room9"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["data"]["new"], "room9")
+        links = {
+            row["handle"]: json.loads(row["rooms"])
+            for row in self.query("SELECT handle, rooms FROM project_agent_links")
+        }
+        self.assertEqual(links.get(self.handle), ["room9"])
+        self.assertEqual(links.get(other_handle), ["room2"])
+        self.assertEqual(links.get("ext-1"), ["room9"])
+        self.assertEqual(self.service.agent_view(self.agent)["rooms"], ["room9"])
+        self.assertEqual(self.service.agent_view(other)["rooms"], ["room2"])
+
+
 class ProviderWiringTest(MasterServiceTestCase):
     def setUp(self):
         super().setUp()
@@ -4031,8 +4295,10 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         service.prompt(agent["handle"], "hello")
         self.assertTrue(prompts)
         self.assertIn("550 / 1000", prompts[0])
-        self.assertIn("above 50%", prompts[0])
-        self.assertIn("stop and delegate", prompts[0])
+        # Below 80% there is no warning: agents must not be told to stop at 50%.
+        self.assertNotIn("above 50%", prompts[0])
+        self.assertNotIn("Warning:", prompts[0])
+        self.assertNotIn("stop and delegate", prompts[0])
         self.assertIn("550 / 1000", prompts[-1])
         self.assertNotIn("above 80%", prompts[-1])
 
@@ -4045,7 +4311,7 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         )
         service.prompt(agent["handle"], "hello again")
         self.assertIn("850 / 1000", prompts[-1])
-        self.assertIn("above 80%", prompts[-1])
+        self.assertIn("reached 80%", prompts[-1])
         self.assertIn("stop and delegate", prompts[-1])
 
         board.board_post(
@@ -4053,10 +4319,53 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         )
         service.wake_tick(background=False)
         self.assertIn("850 / 1000", prompts[-1])
-        self.assertIn("above 80%", prompts[-1])
+        self.assertIn("reached 80%", prompts[-1])
 
         wake = ms.wake_prompt(agent["handle"], "room1", [{"seq": 1, "kind": "note", "author": "human", "body": "hi"}])
         self.assertIn("850 / 1000", wake)
+
+    def test_budget_warning_starts_at_80_percent(self):
+        self.write_setting("tokens_per_hour", 1000)
+
+        def set_used(tokens):
+            def work(con):
+                con.execute("DELETE FROM token_usage")
+                con.execute(
+                    "INSERT INTO token_usage (at, handle, project, provider, model, tokens) "
+                    "VALUES (?, 'other', 'proj', 'fake', 'fake-model', ?)",
+                    (board._now_iso(), tokens),
+                )
+
+            board._write(work)
+
+        set_used(790)
+        text = ms.budget_prompt_text(board)
+        self.assertIn("790 / 1000 tokens used this hour (79%).", text)
+        self.assertNotIn("Warning", text)
+        self.assertNotIn("delegate", text)
+
+        # 79.6% must not show as 80%: display and threshold use the same floor.
+        set_used(796)
+        text = ms.budget_prompt_text(board)
+        self.assertIn("796 / 1000 tokens used this hour (79%).", text)
+        self.assertNotIn("80%", text)
+        self.assertNotIn("Warning", text)
+
+        set_used(800)
+        text = ms.budget_prompt_text(board)
+        self.assertIn("800 / 1000 tokens used this hour (80%).", text)
+        self.assertIn(
+            "Warning: token usage has reached 80% of the hourly budget (80%); "
+            "stop and delegate remaining work to other agents.",
+            text,
+        )
+        self.assertNotIn("50%", text)
+        wake = ms.wake_prompt(
+            "worker",
+            "room1",
+            [{"seq": 1, "kind": "note", "author": "human", "body": "hi"}],
+        )
+        self.assertIn("reached 80%", wake)
 
     def _blocking_backend(self, entered, first_run):
         outer = self

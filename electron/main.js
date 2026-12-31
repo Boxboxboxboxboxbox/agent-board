@@ -5,7 +5,7 @@
 // backend (../webui.py). This file only starts (or reuses) that backend and
 // shows it in a desktop window.
 
-const { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } = require('electron');
+const { app, BrowserWindow, Notification, dialog, ipcMain, Menu, session, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -224,7 +224,9 @@ function openExternal(url) {
 
 function configureSession() {
   const allowedPermission = (permission) =>
-    permission === 'media' || permission === 'clipboard-sanitized-write';
+    permission === 'media' ||
+    permission === 'clipboard-sanitized-write' ||
+    permission === 'notifications';
   session.defaultSession.setPermissionCheckHandler(
     (webContents, permission, requestingOrigin) => {
       if (!allowedPermission(permission)) return false;
@@ -256,6 +258,29 @@ function wireWindowActions() {
   ipcMain.handle('agent-board:window-state', (event) => {
     const target = BrowserWindow.fromWebContents(event.sender);
     return { maximized: Boolean(target && !target.isDestroyed() && target.isMaximized()) };
+  });
+}
+
+function wireNotifications() {
+  ipcMain.handle('agent-board:notify', (event, payload) => {
+    const target = BrowserWindow.fromWebContents(event.sender);
+    if (!target || target.isDestroyed()) return { ok: false };
+    if (!Notification.isSupported()) return { ok: false };
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const title = String(data.title || 'agent-board').slice(0, 200);
+    const body = String(data.body || '').slice(0, 500);
+    const room = String(data.room || '').slice(0, 200);
+    const project = String(data.project || '').slice(0, 200);
+    const note = new Notification({ title, body });
+    note.on('click', () => {
+      if (!target || target.isDestroyed()) return;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+      target.webContents.send('agent-board:notify-click', { room, project });
+    });
+    note.show();
+    return { ok: true };
   });
 }
 
@@ -294,6 +319,8 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
+      // Keep the notification poll running when the window is minimized or hidden.
+      backgroundThrottling: false,
     },
   });
   Menu.setApplicationMenu(null);
@@ -400,6 +427,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     configureSession();
     wireWindowActions();
+    wireNotifications();
     installLaunchers();
     createWindow();
     let ready = false;

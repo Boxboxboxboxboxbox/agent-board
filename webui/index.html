@@ -50,6 +50,7 @@
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a4 4 0 0 1-5.7-5.7l8.5-8.5a2.7 2.7 0 0 1 3.8 3.8l-8.3 8.3a1.4 1.4 0 0 1-2-2l7.6-7.6"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0c0 4 1.5 5.5 2 6H4c.5-.5 2-2 2-6z"/><path d="M10 20a2 2 0 0 0 4 0"/></symbol>
     <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 5 3.5 3.5V15H6.5v-2.5L10 9 9 4z"/><path d="M12 15v6"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14v12l-4 4H5z"/><path d="M15 20v-4h4M8.5 8.5h7M8.5 12.5h5"/></symbol>
     <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></symbol>
@@ -1265,6 +1266,10 @@
             <svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>
             <span>Messages</span>
           </button>
+          <button class="settings-nav-item" type="button" role="tab" id="settings-tab-notifications" aria-selected="false" aria-controls="settings-panel-notifications" data-settings-section="notifications" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
+            <span>Notifications</span>
+          </button>
           <button class="settings-nav-item" type="button" role="tab" id="settings-tab-voice" aria-selected="false" aria-controls="settings-panel-voice" data-settings-section="voice" tabindex="-1">
             <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
             <span>Voice typing</span>
@@ -1346,6 +1351,19 @@
               </div>
               <p class="hint">Turn effects off on slower machines. Both are on by default.</p>
             </div>
+            <div class="field">
+              <label>Swarm button</label>
+              <div class="effect-toggles">
+                <button class="effect-toggle" id="swarm-compact-toggle" type="button" role="switch" aria-checked="true">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">Icon next to the folder</span>
+                    <span class="effect-toggle-desc">A small swarm icon button in each project row. Off: the wide Swarm row under the project.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p class="hint">On by default. Turn it off for the Swarm row with the agent count.</p>
+            </div>
           </section>
           <section class="settings-panel" id="settings-panel-chat" role="tabpanel" aria-labelledby="settings-tab-chat" data-settings-panel="chat" hidden>
             <div class="field">
@@ -1387,6 +1405,22 @@
                 </button>
               </div>
               <p class="hint">Preset colors for amber highlights in messages: open tasks, unresolved asks and pins. Busy status marks always stay amber. Amber is the default.</p>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications" data-settings-panel="notifications" hidden>
+            <div class="field">
+              <label>Desktop notifications</label>
+              <div class="effect-toggles">
+                <button class="effect-toggle" id="notify-toggle" type="button" role="switch" aria-checked="true">
+                  <span class="effect-toggle-copy">
+                    <span class="effect-toggle-title">@human mentions and master replies</span>
+                    <span class="effect-toggle-desc">Show a desktop notification when a new message mentions @human or is sent to you, when a master agent replies to you, or when a master agent asks you a question.</span>
+                  </span>
+                  <span class="switch" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p class="hint" id="notify-permission-hint">On by default.</p>
+              <button class="btn btn-secondary" id="notify-enable-btn" type="button" hidden>Allow notifications</button>
             </div>
           </section>
           <section class="settings-panel" id="settings-panel-voice" role="tabpanel" aria-labelledby="settings-tab-voice" data-settings-panel="voice" hidden>

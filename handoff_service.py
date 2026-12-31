@@ -1049,6 +1049,17 @@ class HandoffManager:
                 claims = self.board._release_author_claims(con, job["project"], old_handle)
                 brief = self._handoff_brief(con, job, current, new, tasks, asks, claims)
                 now = self._now()
+                old_link = con.execute(
+                    "SELECT rooms FROM project_agent_links WHERE project = ? AND handle = ?",
+                    (job["project"], old_handle),
+                ).fetchone()
+                if old_link is not None:
+                    con.execute(
+                        "INSERT INTO project_agent_links (project, handle, rooms, updated_at) "
+                        "VALUES (?, ?, ?, ?) ON CONFLICT(project, handle) DO UPDATE SET "
+                        "rooms = excluded.rooms, updated_at = excluded.updated_at",
+                        (job["project"], new["handle"], old_link["rooms"], now),
+                    )
                 if current["state"] != "retired":
                     con.execute("UPDATE owned_agents SET state = 'retired', stop_reason = 'master' "
                                 "WHERE handle = ?", (old_handle,))

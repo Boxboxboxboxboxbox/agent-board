@@ -644,6 +644,178 @@ def _qs_bool(qs: dict, name: str) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+_MENTION_RE = re.compile(r"(?:^|[^A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]+)")
+
+
+def _mentions_human(body: object, to_author: object = None) -> bool:
+    """True when a message addresses the human directly or mentions @human."""
+    if str(to_author or "").strip().lower() == HUMAN_AUTHOR:
+        return True
+    for match in _MENTION_RE.finditer(str(body or "")):
+        if match.group(1).rstrip(".:-").lower() == HUMAN_AUTHOR:
+            return True
+    return False
+
+
+def notification_feed(board, qs: dict, service: object = None) -> dict:
+    """New @human mentions, master replies and pending master questions after the cursors."""
+
+    def read(con):
+        latest_seq = int(
+            con.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0]
+        )
+        owned_ready = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owned_turns'"
+            ).fetchone()
+            is not None
+            and con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owned_agents'"
+            ).fetchone()
+            is not None
+        )
+        latest_turn = 0
+        if owned_ready:
+            latest_turn = int(
+                con.execute(
+                    "SELECT COALESCE(MAX(t.id), 0) FROM owned_turns t "
+                    "JOIN owned_agents a ON a.handle = t.handle "
+                    "WHERE a.role = 'master' AND t.role = 'assistant'"
+                ).fetchone()[0]
+            )
+        items = []
+        since_raw = _first(qs, "since")
+        if since_raw is None:
+            seq_cursor = latest_seq
+        else:
+            try:
+                since = max(0, int(since_raw))
+            except (TypeError, ValueError):
+                since = latest_seq
+            author_master_sql = (
+                "EXISTS (SELECT 1 FROM owned_agents a WHERE a.handle = m.author AND a.role = 'master')"
+                if owned_ready
+                else "0"
+            )
+            params = [since, HUMAN_AUTHOR, HUMAN_AUTHOR]
+            master_reply_sql = ""
+            if owned_ready:
+                master_reply_sql = (
+                    "OR (m.reply_to IS NOT NULL AND EXISTS ("
+                    "SELECT 1 FROM messages p WHERE p.room = m.room AND p.seq = m.reply_to "
+                    "AND p.author = ?) AND EXISTS ("
+                    "SELECT 1 FROM owned_agents a WHERE a.handle = m.author AND a.role = 'master')) "
+                )
+                params.append(HUMAN_AUTHOR)
+            rows = con.execute(
+                "SELECT m.seq, m.room, m.author, m.kind, m.to_author, m.body, m.reply_to, m.created_at, "
+                "r.project, "
+                "(SELECT p.author FROM messages p WHERE p.room = m.room AND p.seq = m.reply_to) AS reply_author, "
+                f"{author_master_sql} AS author_is_master "
+                "FROM messages m LEFT JOIN rooms r ON r.id = m.room "
+                "WHERE m.seq > ? AND m.author != ? "
+                "AND (m.to_author = ? OR instr(lower(m.body), '@human') > 0 "
+                + master_reply_sql
+                + ") ORDER BY m.seq LIMIT 100",
+                tuple(params),
+            ).fetchall()
+            seq_cursor = (
+                max([since] + [int(row["seq"]) for row in rows]) if rows else latest_seq
+            )
+            for row in rows:
+                if str(row["to_author"] or "").strip().lower() == HUMAN_AUTHOR:
+                    reason = "to"
+                elif _mentions_human(row["body"]):
+                    reason = "mention"
+                elif (
+                    row["reply_to"] is not None
+                    and row["reply_author"] == HUMAN_AUTHOR
+                    and row["author_is_master"]
+                ):
+                    reason = "reply"
+                else:
+                    continue
+                items.append(
+                    {
+                        "type": "mention",
+                        "reason": reason,
+                        "seq": int(row["seq"]),
+                        "room": row["room"],
+                        "project": row["project"] or "",
+                        "author": row["author"],
+                        "kind": row["kind"],
+                        "body": str(row["body"] or "")[:500],
+                        "created_at": row["created_at"],
+                    }
+                )
+        turn_raw = _first(qs, "turn")
+        if turn_raw is None or not owned_ready:
+            turn_cursor = latest_turn
+        else:
+            try:
+                turn_since = max(0, int(turn_raw))
+            except (TypeError, ValueError):
+                turn_since = latest_turn
+            turn_rows = con.execute(
+                "SELECT t.id, t.handle, t.text, t.at, a.project FROM owned_turns t "
+                "JOIN owned_agents a ON a.handle = t.handle "
+                "WHERE a.role = 'master' AND t.role = 'assistant' AND t.id > ? "
+                "ORDER BY t.id LIMIT 100",
+                (turn_since,),
+            ).fetchall()
+            turn_cursor = (
+                max([turn_since] + [int(row["id"]) for row in turn_rows])
+                if turn_rows
+                else latest_turn
+            )
+            for row in turn_rows:
+                text = str(row["text"] or "").strip()
+                if not text:
+                    continue
+                items.append(
+                    {
+                        "type": "master",
+                        "id": int(row["id"]),
+                        "handle": row["handle"],
+                        "project": row["project"] or "",
+                        "text": text[:500],
+                        "at": row["at"],
+                    }
+                )
+        questions = []
+        if service is not None and owned_ready and hasattr(service, "live_state"):
+            master_rows = con.execute(
+                "SELECT handle, project FROM owned_agents "
+                "WHERE role = 'master' AND state != 'retired'"
+            ).fetchall()
+            for agent in master_rows:
+                try:
+                    live = service.live_state(agent["handle"])
+                except Exception:
+                    continue
+                question = live.get("pending_question") if isinstance(live, dict) else None
+                if not isinstance(question, dict):
+                    continue
+                form_id = str(question.get("id") or "").strip()
+                if not form_id:
+                    continue
+                questions.append(
+                    {
+                        "type": "question",
+                        "handle": agent["handle"],
+                        "project": agent["project"] or "",
+                        "form_id": form_id,
+                        "title": str(question.get("title") or "Question")[:300],
+                    }
+                )
+        return {"seq": seq_cursor, "turn": turn_cursor, "items": items, "questions": questions}
+
+    result = board._read(read)
+    if not isinstance(result, dict):
+        return {"seq": 0, "turn": 0, "items": [], "questions": []}
+    return result
+
+
 def _json_meta(board, port: int) -> dict:
     return {
         "version": board.VERSION,
@@ -1233,7 +1405,9 @@ class BoardHandler(BaseHTTPRequestHandler):
             con.execute("UPDATE room_removed_agents SET room = ? WHERE room = ?", (new_name, room))
             con.execute("UPDATE room_starred_agents SET room = ? WHERE room = ?", (new_name, room))
             con.execute("UPDATE owned_agents SET room = ? WHERE room = ?", (new_name, room))
-            for link in con.execute("SELECT project, rooms FROM project_agent_links").fetchall():
+            for link in con.execute(
+                "SELECT project, handle, rooms FROM project_agent_links"
+            ).fetchall():
                 try:
                     linked = json.loads(link["rooms"] or "[]")
                 except (TypeError, ValueError):
@@ -1248,8 +1422,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                     else:
                         updated.append(item)
                 con.execute(
-                    "UPDATE project_agent_links SET rooms = ? WHERE project = ?",
-                    (json.dumps(updated), link["project"]),
+                    "UPDATE project_agent_links SET rooms = ? WHERE project = ? AND handle = ?",
+                    (json.dumps(updated), link["project"], link["handle"]),
                 )
             con.execute("DELETE FROM rooms WHERE id = ?", (room,))
             return {"room": new_name, "old": room, "new": new_name, "moved": moved}
@@ -1571,9 +1745,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 board._read(
                     lambda con: [
                         row["handle"]
-                        for row in con.execute(
-                            "SELECT handle FROM owned_agents WHERE state != 'retired'"
-                        )
+                        for row in con.execute("SELECT handle FROM owned_agents")
                     ]
                 )
             )
@@ -1665,7 +1837,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 lambda con: [
                     row["handle"]
                     for row in con.execute(
-                        "SELECT handle FROM owned_agents WHERE state != 'retired' AND handle = ?",
+                        "SELECT handle FROM owned_agents WHERE handle = ?",
                         (handle,),
                     )
                 ]
@@ -1976,7 +2148,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             handle, action = parts[2], parts[3]
             if action not in (
-                "prompt", "retire", "cancel", "stop", "question", "room", "restart", "resume"
+                "prompt", "retire", "cancel", "stop", "question", "room", "rooms",
+                "restart", "resume",
             ):
                 raise ApiError(HTTPStatus.NOT_FOUND, "unknown API endpoint")
             body = self._read_json()
@@ -1985,6 +2158,10 @@ class BoardHandler(BaseHTTPRequestHandler):
             try:
                 if action == "room":
                     result = service.set_room(handle, body.get("room"))
+                    self._send_json(HTTPStatus.OK, {"ok": True, "agent": result})
+                    return
+                if action == "rooms":
+                    result = service.set_rooms(handle, body.get("rooms"))
                     self._send_json(HTTPStatus.OK, {"ok": True, "agent": result})
                     return
                 if action == "question":
@@ -2371,6 +2548,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             if method != "GET":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
             self._send_json(HTTPStatus.OK, self._build_state(qs))
+            return
+
+        if parts == ["api", "notifications"]:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+            service = getattr(self.server, "master", None)
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, **notification_feed(self.board, qs, service=service)},
+            )
             return
 
         if parts == ["api", "presence"]:

@@ -660,7 +660,8 @@ a {
 
 .project-open,
 .project-edit,
-.project-delete {
+.project-delete,
+.project-swarm.is-compact {
   display: grid;
   place-items: center;
   flex: none;
@@ -756,6 +757,17 @@ a {
 
 .project-swarm[aria-pressed="true"] .icon {
   color: var(--accent-text);
+}
+
+.project-swarm.is-compact:hover {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.project-swarm.is-compact[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
 }
 
 .project-delete:hover {

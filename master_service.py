@@ -606,8 +606,11 @@ def _tokens_last_hour(board_module) -> tuple[dict[str, int], int]:
     return board_module._read(work)
 
 
+BUDGET_WARNING_PERCENT = 80
+
+
 def budget_prompt_text(board_module=None) -> str:
-    """Current hourly token usage plus a warning past 50% and 80%."""
+    """Current hourly token usage plus a warning at 80%."""
     board_module = board_module or board
     try:
         limits = board_module._read(load_limits)
@@ -617,17 +620,12 @@ def budget_prompt_text(board_module=None) -> str:
         return ""
     if limit <= 0:
         return f"Token budget: {used} / no hourly limit tokens used this hour."
-    pct = used * 100.0 / limit
-    pct_text = f"{pct:.0f}"
-    lines = [f"Token budget: {used} / {limit} tokens used this hour ({pct_text}%)."]
-    if pct >= 80:
+    # Floor once so the shown percent and the warning threshold always agree.
+    pct = used * 100 // limit
+    lines = [f"Token budget: {used} / {limit} tokens used this hour ({pct}%)."]
+    if pct >= BUDGET_WARNING_PERCENT:
         lines.append(
-            f"Critical warning: token usage is above 80% of the hourly budget ({pct_text}%); "
-            "stop and delegate remaining work to other agents."
-        )
-    elif pct >= 50:
-        lines.append(
-            f"Warning: token usage is above 50% of the hourly budget ({pct_text}%); "
+            f"Warning: token usage has reached {BUDGET_WARNING_PERCENT}% of the hourly budget ({pct}%); "
             "stop and delegate remaining work to other agents."
         )
     return "\n".join(lines)
@@ -635,6 +633,11 @@ def budget_prompt_text(board_module=None) -> str:
 
 def owned_public_view(row: dict[str, Any], tokens_hour: int = 0) -> dict[str, Any]:
     view = {key: row.get(key) for key in OWNED_PUBLIC_FIELDS}
+    rooms = row.get("rooms")
+    if rooms is None:
+        is_master = str(row.get("role") or "").strip().lower() == "master"
+        rooms = [row["room"]] if row.get("room") and not is_master else []
+    view["rooms"] = list(rooms)
     view["tokens_hour"] = int(tokens_hour)
     return view
 
@@ -1030,7 +1033,11 @@ def snapshot(
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY created_at, handle"
-        rows = [dict(row) for row in con.execute(sql, tuple(params))]
+        rows = []
+        for row in con.execute(sql, tuple(params)):
+            info = dict(row)
+            info["rooms"] = board_module._owned_public_rooms(con, info)
+            rows.append(info)
         active = {
             row["provider"]: int(row["count"] or 0)
             for row in con.execute(
@@ -1190,7 +1197,12 @@ WAKE_BODY_PREVIEW = 200
 
 
 def agent_first_prompt(
-    handle: str, room: str, brief: Any = "", role: str = "worker", project: str = ""
+    handle: str,
+    room: str,
+    brief: Any = "",
+    role: str = "worker",
+    project: str = "",
+    rooms: list[str] | None = None,
 ) -> str:
     """The first prompt an owned agent gets: its brief plus its board identity."""
     if role == "master":
@@ -1210,6 +1222,19 @@ def agent_first_prompt(
             f"Regular room messages will not wake you. You need to be @{handle}. "
             f"{board.MASTER_IMAGE_INSTRUCTIONS} "
             f"{OWNED_TURN_RULES}"
+        )
+    elif rooms is not None and len(rooms) == 0:
+        intro = (
+            f"you are {handle}, and you are not linked to any room right now. "
+            "You will not get mail or wake until the human links a room in the swarm panel. "
+            f"{OWNED_TURN_RULES}"
+        )
+    elif rooms is not None and len(rooms) > 1:
+        listed = ", ".join(f"#{name}" for name in rooms)
+        inbox = f'board_inbox(project="{project}")' if project else "board_inbox"
+        intro = (
+            f"you are {handle} in #{rooms[0]}, linked to rooms {listed}, use {inbox} "
+            f"or pass room= to your board tools to read your messages. {OWNED_TURN_RULES}"
         )
     else:
         intro = f"you are {handle} in #{room}, use board_inbox to read your messages. {OWNED_TURN_RULES}"
@@ -1520,19 +1545,30 @@ def _turn_view(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def wake_prompt(
-    handle: str, room: str, due: list[dict[str, Any]], budget: str | None = None
+    handle: str,
+    room: str | list[str],
+    due: list[dict[str, Any]],
+    budget: str | None = None,
+    project: str = "",
+    multi_room: bool = False,
 ) -> str:
     """The prompt that wakes an idle owned agent: who it is plus a preview of its mail."""
-    lines = [f"agent-board: new mail for {handle} in #{room}."]
+    rooms = [str(item) for item in room] if isinstance(room, (list, tuple)) else [str(room or "")]
+    rooms = [name for name in rooms if name]
+    where = ", ".join(f"#{name}" for name in rooms) if rooms else "no rooms"
+    lines = [f"agent-board: new mail for {handle} in {where}."]
+    multiple = len(rooms) > 1
     for row in due[:WAKE_PREVIEW_LIMIT]:
         body = " ".join(str(row.get("body") or "").split())
         if len(body) > WAKE_BODY_PREVIEW:
             body = body[: WAKE_BODY_PREVIEW - 1] + "…"
         target = f" to {row['to_author']}" if row.get("to_author") else ""
-        lines.append(f"  #{row['seq']} {row['kind']} from {row['author']}{target}: {body}")
+        room_tag = f"#{row['room']} " if multiple and row.get("room") else ""
+        lines.append(f"  {room_tag}#{row['seq']} {row['kind']} from {row['author']}{target}: {body}")
     if len(due) > WAKE_PREVIEW_LIMIT:
         lines.append(f"  (+{len(due) - WAKE_PREVIEW_LIMIT} more)")
-    lines.append(f"Call board_inbox to read it in full and handle it. {OWNED_TURN_RULES}")
+    inbox = f'board_inbox(project="{project}")' if multi_room and project else "board_inbox"
+    lines.append(f"Call {inbox} to read it in full and handle it. {OWNED_TURN_RULES}")
     budget_text = budget_prompt_text() if budget is None else str(budget).strip()
     if budget_text:
         lines.append(budget_text)
@@ -1553,13 +1589,19 @@ def body_mentions_handle(body: Any, handle: str) -> bool:
     return False
 
 
-def due_mail(con, agent: dict[str, Any], after_seq: int = 0) -> list[dict[str, Any]]:
+def due_mail(
+    con,
+    agent: dict[str, Any],
+    after_seq: int = 0,
+    rooms: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Messages that should wake an owned agent, oldest first.
 
     Workers are due messages addressed to them, plus unaddressed asks, tasks and
-    human posts in their room. A master is due only when explicitly referenced:
-    addressed to it (to_author) or @mentioned by handle in the body; unaddressed
-    asks, tasks, human posts and @everyone do not wake a master.
+    human posts in their linked rooms. A worker with no linked rooms has no due
+    mail. A master is due only when explicitly referenced: addressed to it
+    (to_author) or @mentioned by handle in the body; unaddressed asks, tasks,
+    human posts and @everyone do not wake a master.
 
     Own posts, status posts (quiet), asks and tasks that already have an answer,
     and anything older than the agent or already delivered by board_inbox are
@@ -1567,43 +1609,51 @@ def due_mail(con, agent: dict[str, Any], after_seq: int = 0) -> list[dict[str, A
     """
     handle = agent["handle"]
     is_master = str(agent.get("role") or "").strip().lower() == "master"
-    member = con.execute(
-        "SELECT cursor FROM members WHERE room = ? AND author = ?",
-        (agent["room"], handle),
-    ).fetchone()
-    threshold = max(int(member["cursor"]) if member else 0, int(after_seq or 0))
-    sql = (
-        "SELECT m.seq, m.author, m.kind, m.to_author, m.body FROM messages m "
-        "WHERE m.room = ? AND m.seq > ? AND m.author != ? AND m.created_at >= ? "
-        "AND m.kind != 'status' "
-        "AND NOT (m.kind IN ('ask', 'task') AND EXISTS ("
-        "SELECT 1 FROM messages a WHERE a.room = m.room AND a.reply_to = m.seq "
-        "AND a.kind = 'answer')) "
-    )
-    params: list[Any] = [agent["room"], threshold, handle, agent["created_at"]]
-    if is_master:
-        sql += "AND (m.to_author = ? OR instr(lower(m.body), lower(?)) > 0) "
-        params.extend([handle, f"@{handle}"])
-    else:
-        sql += (
-            "AND (m.to_author = ? OR (m.to_author IS NULL AND "
-            "(m.kind IN ('ask', 'task') OR m.author = 'human'))) "
-        )
-        params.append(handle)
-    sql += "ORDER BY m.seq"
-    if not is_master:
-        sql += " LIMIT 50"
+    room_list = [str(agent.get("room") or "")] if rooms is None else [str(r) for r in rooms]
+    room_list = [name for name in room_list if name]
+    if not room_list:
+        return []
     due: list[dict[str, Any]] = []
-    for row in con.execute(sql, tuple(params)):
-        item = dict(row)
-        if is_master and item.get("to_author") != handle and not body_mentions_handle(
-            item.get("body"), handle
-        ):
-            continue
-        due.append(item)
-        if len(due) >= 50:
-            break
-    return due
+    for room in room_list:
+        member = con.execute(
+            "SELECT cursor FROM members WHERE room = ? AND author = ?",
+            (room, handle),
+        ).fetchone()
+        threshold = max(int(member["cursor"]) if member else 0, int(after_seq or 0))
+        sql = (
+            "SELECT m.seq, m.room, m.author, m.kind, m.to_author, m.body FROM messages m "
+            "WHERE m.room = ? AND m.seq > ? AND m.author != ? AND m.created_at >= ? "
+            "AND m.kind != 'status' "
+            "AND NOT (m.kind IN ('ask', 'task') AND EXISTS ("
+            "SELECT 1 FROM messages a WHERE a.room = m.room AND a.reply_to = m.seq "
+            "AND a.kind = 'answer')) "
+        )
+        params: list[Any] = [room, threshold, handle, agent["created_at"]]
+        if is_master:
+            sql += "AND (m.to_author = ? OR instr(lower(m.body), lower(?)) > 0) "
+            params.extend([handle, f"@{handle}"])
+        else:
+            sql += (
+                "AND (m.to_author = ? OR (m.to_author IS NULL AND "
+                "(m.kind IN ('ask', 'task') OR m.author = 'human'))) "
+            )
+            params.append(handle)
+        sql += "ORDER BY m.seq"
+        if not is_master:
+            sql += " LIMIT 50"
+        count = 0
+        for row in con.execute(sql, tuple(params)):
+            item = dict(row)
+            if is_master and item.get("to_author") != handle and not body_mentions_handle(
+                item.get("body"), handle
+            ):
+                continue
+            due.append(item)
+            count += 1
+            if not is_master and count >= 50:
+                break
+    due.sort(key=lambda item: item["seq"])
+    return due if is_master else due[:50]
 
 
 def agent_mcp_servers(board_module=None, handle: str = "", room: str = "") -> dict[str, Any]:
@@ -2034,8 +2084,98 @@ class MasterService:
                     f"@{handle} is busy — wait for its turn to end, then change its room", 409
                 )
 
+            now = self.board._now_iso()
+
             def save(con):
                 con.execute("UPDATE owned_agents SET room = ? WHERE handle = ?", (room, handle))
+                con.execute(
+                    "INSERT INTO project_agent_links (project, handle, rooms, updated_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(project, handle) DO UPDATE SET "
+                    "rooms = excluded.rooms, updated_at = excluded.updated_at",
+                    (current["project"], handle, json.dumps([room]), now),
+                )
+
+            self.board._write(save)
+            return self.agent_view(self._get_agent(handle))
+
+    def set_rooms(self, handle: Any, rooms: Any) -> dict[str, Any]:
+        """Replace an owned worker's linked rooms (must be rooms of its project).
+
+        An empty list is allowed: the agent then gets no mail and is not woken.
+        """
+        handle = self._norm(self.board._normalise_author, handle)
+        if not isinstance(rooms, list):
+            raise MasterServiceError("rooms must be a list of room ids", 400)
+        requested = [self._norm(self.board._normalise_room, room) for room in rooms]
+        with self._lock:
+            current = self._get_agent(handle)
+            if current.get("state") == "retired":
+                raise MasterServiceError(f"owned agent {handle} is retired", 404)
+            if str(current.get("role") or "").strip().lower() == "master":
+                raise MasterServiceError(
+                    "the master agent sees all project rooms; its rooms cannot be changed", 400
+                )
+            valid_rooms = self.board._read(
+                lambda con: {
+                    row["id"]
+                    for row in con.execute(
+                        "SELECT id FROM rooms WHERE project = ?", (current["project"],)
+                    )
+                }
+            )
+            picked: list[str] = []
+            for room in requested:
+                if room not in valid_rooms:
+                    raise MasterServiceError(
+                        f"room {room} is not in project {current['project']}", 400
+                    )
+                if room not in picked:
+                    picked.append(room)
+            if handle in self._active or handle in self._waking:
+                raise MasterServiceError(
+                    f"@{handle} is busy — wait for its turn to end, then change its rooms", 409
+                )
+            now = self.board._now_iso()
+
+            def save(con):
+                old = self.board._owned_linked_rooms(con, {"handle": handle, **current})
+                for name in [room for room in old if room not in picked]:
+                    con.execute(
+                        "DELETE FROM room_starred_agents WHERE room = ? AND author = ?",
+                        (name, handle),
+                    )
+                # A newly linked room starts fresh: mail sent before the link
+                # (for example while the worker had no rooms) is not delivered.
+                for name in [room for room in picked if room not in old]:
+                    latest = int(
+                        con.execute(
+                            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE room = ?", (name,)
+                        ).fetchone()[0]
+                    )
+                    member = con.execute(
+                        "SELECT 1 FROM members WHERE room = ? AND author = ?", (name, handle)
+                    ).fetchone()
+                    if member is None:
+                        con.execute(
+                            "INSERT INTO members (room, author, joined_at, seen_at, cursor) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (name, handle, now, now, latest),
+                        )
+                    else:
+                        con.execute(
+                            "UPDATE members SET cursor = MAX(cursor, ?) WHERE room = ? AND author = ?",
+                            (latest, name, handle),
+                        )
+                con.execute(
+                    "INSERT INTO project_agent_links (project, handle, rooms, updated_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(project, handle) DO UPDATE SET "
+                    "rooms = excluded.rooms, updated_at = excluded.updated_at",
+                    (current["project"], handle, json.dumps(picked), now),
+                )
+                if picked:
+                    con.execute(
+                        "UPDATE owned_agents SET room = ? WHERE handle = ?", (picked[0], handle)
+                    )
 
             self.board._write(save)
             return self.agent_view(self._get_agent(handle))
@@ -2691,9 +2831,16 @@ class MasterService:
                 )
             providers_map = load_providers(self.providers_file)
             settings, provider_creds = _provider_backend_settings(current["provider"], providers_map)
-            settings.update(owned_agent_settings(self.board, handle, current["room"]))
+            if str(current.get("role") or "").strip().lower() == "master":
+                linked_rooms = [current["room"]]
+            else:
+                linked_rooms = self.board._read(
+                    lambda con: self.board._owned_linked_rooms(con, current)
+                )
+            mcp_room = linked_rooms[0] if linked_rooms else ""
+            settings.update(owned_agent_settings(self.board, handle, mcp_room))
             settings["mcpServers"] = self._mcp_servers(
-                handle, current["room"], current["role"], current["project"]
+                handle, mcp_room, current["role"], current["project"]
             )
             backend = self._backends.get(handle)
             if backend is None:
@@ -2881,14 +3028,23 @@ class MasterService:
             cwd = proj.get("root_path") or str(HERE)
             providers_map = load_providers(self.providers_file)
             provider_creds = _provider_credentials(row["provider"])
+            worker_rooms = None
+            if str(row.get("role") or "").strip().lower() == "master":
+                linked_rooms = [row["room"]]
+            else:
+                linked_rooms = self.board._read(
+                    lambda con: self.board._owned_linked_rooms(con, row)
+                )
+                worker_rooms = linked_rooms
+            mcp_room = linked_rooms[0] if linked_rooms else ""
             backend = self._backends.get(handle)
             if backend is None:
                 settings, provider_creds = _provider_backend_settings(
                     row["provider"], providers_map
                 )
-                settings.update(owned_agent_settings(self.board, handle, row["room"]))
+                settings.update(owned_agent_settings(self.board, handle, mcp_room))
                 settings["mcpServers"] = self._mcp_servers(
-                    handle, row["room"], row["role"], row["project"]
+                    handle, mcp_room, row["role"], row["project"]
                 )
                 backend = self._make_backend(row["provider"], settings)
                 try:
@@ -2929,7 +3085,12 @@ class MasterService:
                 # The first turn carries the agent's identity; it is recorded as
                 # its own intro turn so the transcript shows the human's words alone.
                 intro = agent_first_prompt(
-                    handle, row["room"], "", role=row.get("role") or "worker", project=row["project"]
+                    handle,
+                    row["room"],
+                    "",
+                    role=row.get("role") or "worker",
+                    project=row["project"],
+                    rooms=worker_rooms,
                 )
                 self._record_turn(con, handle, "user", intro, source="intro")
                 self._record_turn(con, handle, "user", text, source=source)
@@ -2949,7 +3110,7 @@ class MasterService:
             model = row["model"]
             project = row["project"]
             provider_id = row["provider"]
-            room = row["room"]
+            room = mcp_room
             role = row["role"]
 
         # Provider turns can take minutes: never hold self._lock across them.
@@ -3186,6 +3347,13 @@ class MasterService:
                 row = self._get_agent(handle)
             except MasterServiceError:
                 pass
+        row = dict(row)
+        try:
+            row["rooms"] = self.board._read(
+                lambda con: self.board._owned_public_rooms(con, row)
+            )
+        except Exception:
+            row.setdefault("rooms", [])
         per_handle, _ = _tokens_last_hour(self.board)
         view = owned_public_view(row, per_handle.get(row["handle"], 0))
         if handle and self.turn_is_live(handle):
@@ -3239,14 +3407,31 @@ class MasterService:
         with self._lock:
             if self._wake_paused:
                 return []
+            def due_for(con, row):
+                agent = dict(row)
+                if str(agent.get("role") or "").strip().lower() == "master":
+                    # A master sees every room of its project.
+                    rooms = [
+                        item["id"]
+                        for item in con.execute(
+                            "SELECT id FROM rooms WHERE project = ? ORDER BY id", (agent["project"],)
+                        )
+                    ]
+                    if not rooms:
+                        rooms = [agent["room"]]
+                else:
+                    rooms = self.board._owned_linked_rooms(con, agent)
+                due = due_mail(con, agent, self._wake_seen.get(agent["handle"], 0), rooms=rooms)
+                return agent, due, rooms
+
             agents = self.board._read(
                 lambda con: [
-                    (dict(row), due_mail(con, dict(row), self._wake_seen.get(row["handle"], 0)))
+                    due_for(con, row)
                     for row in con.execute("SELECT * FROM owned_agents WHERE state = 'idle'")
                     if row["handle"] not in self._waking and row["handle"] not in self._wake_hold
                 ]
             )
-            due_agents = [(agent, due) for agent, due in agents if due]
+            due_agents = [(agent, due, rooms) for agent, due, rooms in agents if due]
             if not due_agents:
                 return []
             if self._over_budget():
@@ -3258,7 +3443,7 @@ class MasterService:
             woken = []
             handles = []
             limits = self.board._read(load_limits)
-            for agent, due in due_agents:
+            for agent, due, rooms in due_agents:
                 handle = agent["handle"]
                 provider_id = str(agent.get("provider") or "")
                 cfg = limits["providers"].get(provider_id) or {"max_agents": 0}
@@ -3282,10 +3467,20 @@ class MasterService:
                 self._waking.add(handle)
                 self._waking_cancel.discard(handle)
                 handles.append(handle)
+                due_rooms: list[str] = []
+                for item in due:
+                    item_room = str(item.get("room") or agent["room"])
+                    if item_room and item_room not in due_rooms:
+                        due_rooms.append(item_room)
                 woken.append((
                     handle,
                     wake_prompt(
-                        handle, agent["room"], due, budget=budget_prompt_text(self.board)
+                        handle,
+                        due_rooms or rooms,
+                        due,
+                        budget=budget_prompt_text(self.board),
+                        project=str(agent.get("project") or ""),
+                        multi_room=len(rooms) > 1,
                     ),
                 ))
             if handles:
