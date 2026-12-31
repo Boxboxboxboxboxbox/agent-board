@@ -616,26 +616,45 @@ a {
   transform: rotate(-90deg);
 }
 
-.project-name {
+.project-title {
+  display: flex;
   flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.project-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.project-count {
+/* --amber follows the highlight color picked in Settings. */
+.project-dirty {
   flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--amber);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--amber-soft);
+}
+
+.project-running {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  box-sizing: border-box;
   min-width: 18px;
-  padding: 1px 5px;
+  height: 18px;
+  padding: 0 5px;
   font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 1.5;
-  text-align: center;
-  color: var(--muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  color: #052e16;
+  background: #4ade80;
   border-radius: 999px;
 }
 
@@ -3820,6 +3839,25 @@ html[data-blur="off"] .image-focus-tool {
 
 .voice-btn.is-listening .icon {
   animation: voice-pulse 1.2s ease-in-out infinite;
+}
+
+.voice-btn.is-loading,
+.voice-btn.is-loading:hover {
+  color: var(--faint);
+  background: var(--surface-2);
+  border-color: var(--border);
+  opacity: 0.45;
+  cursor: progress;
+}
+
+.voice-btn.is-loading .icon {
+  animation: voice-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-btn.is-loading .icon {
+    animation: none;
+  }
 }
 
 .voice-dots-anchor {

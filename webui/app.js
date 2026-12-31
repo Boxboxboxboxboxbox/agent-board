@@ -1443,6 +1443,42 @@ function buildControlRoomItem(project, active) {
   );
 }
 
+// Uncommitted file counts per project, shown as a dot beside the project name.
+const PROJECT_CHANGES_MS = 20000;
+const projectChanges = { counts: {}, roots: '', at: 0, busy: false };
+
+function setProjectChanges(projectId, status) {
+  const count = status && status.repo !== false && Array.isArray(status.files) ? status.files.length : 0;
+  if ((projectChanges.counts[projectId] || 0) === count) return;
+  projectChanges.counts[projectId] = count;
+  if (state.data) renderRooms(state.data.rooms || [], projectList());
+}
+
+async function refreshProjectChanges() {
+  // A project without a folder falls back to the board's own repo; skip those.
+  const projects = projectList().filter((project) => project && project.root_path);
+  const roots = JSON.stringify(projects.map((project) => [project.id, project.root_path]));
+  if (projectChanges.busy || state.shutDown) return;
+  if (roots === projectChanges.roots && (document.hidden || Date.now() - projectChanges.at < PROJECT_CHANGES_MS)) return;
+  projectChanges.busy = true;
+  projectChanges.roots = roots;
+  projectChanges.at = Date.now();
+  try {
+    for (const project of projects) {
+      let status = null;
+      try {
+        status = await api(gitRoute(project.id, '/status'));
+      } catch (err) {
+        // Keep the last known state while the board is unreachable.
+        if (err && err.status === 0) return;
+      }
+      setProjectChanges(project.id, status);
+    }
+  } finally {
+    projectChanges.busy = false;
+  }
+}
+
 function renderRooms(rooms, projects = []) {
   if (state.controlOpen === undefined) state.controlOpen = false;
   const datalist = $('#room-options');
@@ -1479,6 +1515,7 @@ function renderRooms(rooms, projects = []) {
       project.id,
       project.name,
       project.root_path,
+      projectChanges.counts[project.id] || 0,
       state.swarmOpen && state.swarmProject === project.id ? 'swarm-open' : '',
       state.controlOpen && state.controlProject === project.id ? 'control-open' : '',
       state.owned
@@ -1495,6 +1532,7 @@ function renderRooms(rooms, projects = []) {
       ]),
     ])
   );
+  refreshProjectChanges();
   if (signature === state.roomsSig) return;
   state.roomsSig = signature;
 
@@ -1528,6 +1566,11 @@ function renderRooms(rooms, projects = []) {
         el('span', {}, 'Create room')
       )
     );
+    const ownedAgents = projectOwnedAgents(project.id);
+    const runningCount = ownedAgents.filter((agent) => ownedEffective(agent).state === 'running').length;
+    const changeCount = project.root_path ? projectChanges.counts[project.id] || 0 : 0;
+    const changeText = changeCount ? `${changeCount} uncommitted change${changeCount === 1 ? '' : 's'}` : '';
+    const runningText = runningCount ? `${runningCount} agent${runningCount === 1 ? '' : 's'} running` : '';
     const toggle = el(
       'button',
       {
@@ -1535,15 +1578,20 @@ function renderRooms(rooms, projects = []) {
         class: 'project-toggle',
         'aria-expanded': collapsed ? 'false' : 'true',
         'aria-controls': roomsId,
-        title: `Project ${project.id}`,
+        title: [`Project ${project.id}`, runningText, changeText].filter(Boolean).join(' · '),
         onclick: () => setProjectCollapsed(project.id, !state.collapsedProjects.has(project.id)),
       },
       icon('chevron', 'icon icon-sm project-chevron'),
-      el('span', { class: 'project-name' }, label),
-      el('span', { class: 'project-count' }, String((project.rooms || []).length))
+      el(
+        'span',
+        { class: 'project-title' },
+        el('span', { class: 'project-name' }, label),
+        changeCount ? el('span', { class: 'project-dirty', role: 'img', 'aria-label': changeText, title: changeText }) : null
+      ),
+      runningCount
+        ? el('span', { class: 'project-running', role: 'img', 'aria-label': runningText, title: runningText }, String(runningCount))
+        : null
     );
-    const ownedAgents = projectOwnedAgents(project.id);
-    const runningCount = ownedAgents.filter((agent) => ownedEffective(agent).state === 'running').length;
     const swarmCountText = ownedAgents.length
       ? runningCount
         ? `${runningCount} running`
@@ -4710,6 +4758,84 @@ async function loadVoiceConfig() {
   }
 }
 
+// Model loads this page asked for, keyed by engine. /api/voice/warm answers
+// only once the model is ready, and covers the sidecar startup that
+// service.loading does not report.
+const voiceModelLoads = new Map();
+
+function selectedLocalVoiceEngine(data) {
+  const engine = (data && (data.engine || data.default_engine)) || 'browser';
+  if (engine !== 'granite' && engine !== 'cohere') return '';
+  const entry = ((data && data.engines) || []).find((item) => item && item.id === engine);
+  return entry && entry.installed ? engine : '';
+}
+
+function voiceModelReady(data, engine) {
+  const service = (data && data.service) || {};
+  return Boolean(service.running && !service.loading && service.engine === engine);
+}
+
+function voiceModelLoading() {
+  const data = VOICE_LOCAL_CONFIG.data;
+  const engine = selectedLocalVoiceEngine(data);
+  if (!engine) return false;
+  return voiceModelLoads.has(engine) || Boolean(data.service && data.service.loading);
+}
+
+// aria-disabled keeps the tooltip and leaves the master chat's own disabled state alone.
+function syncVoiceButtons() {
+  const loading = voiceModelLoading();
+  for (const btn of document.querySelectorAll('.voice-btn')) {
+    const blocked = loading && !btn.classList.contains('is-listening');
+    if (blocked === btn.classList.contains('is-loading')) continue;
+    btn.classList.toggle('is-loading', blocked);
+    if (blocked) {
+      btn.setAttribute('aria-disabled', 'true');
+      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-label', 'Voice model is loading');
+      btn.title = 'Loading voice model…';
+    } else {
+      btn.removeAttribute('aria-disabled');
+      btn.removeAttribute('aria-busy');
+      if (!btn.classList.contains('is-listening')) {
+        btn.setAttribute('aria-label', 'Start voice typing');
+        btn.title = 'Voice typing';
+      }
+    }
+  }
+}
+
+function loadVoiceModel(engine) {
+  const running = voiceModelLoads.get(engine);
+  if (running) return running;
+  const load = (async () => {
+    try {
+      const res = await fetch('/api/voice/warm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok === false) {
+        throw new Error((data && data.error) || `Voice typing failed (${res.status})`);
+      }
+      // Drop any status read that began before the load finished.
+      if (VOICE_LOCAL_CONFIG.loading) await VOICE_LOCAL_CONFIG.loading;
+      if (data.config && data.config.ok) {
+        VOICE_LOCAL_CONFIG.data = data.config;
+        VOICE_LOCAL_CONFIG.loaded = true;
+      }
+    } finally {
+      voiceModelLoads.delete(engine);
+      renderVoiceSettings();
+      loadVoiceConfig();
+    }
+  })();
+  voiceModelLoads.set(engine, load);
+  syncVoiceButtons();
+  return load;
+}
+
 function voiceEngineLabel(engine, data) {
   const list = (data && data.engines) || [];
   const found = list.find((item) => item && item.id === engine);
@@ -4848,6 +4974,7 @@ async function startVoiceEngineInstall(engine) {
 }
 
 function renderVoiceSettings() {
+  syncVoiceButtons();
   const data = VOICE_LOCAL_CONFIG.data;
   const select = $('#voice-engine-select');
   const status = $('#voice-engine-status');
@@ -4930,13 +5057,7 @@ async function setVoiceEngine(engine) {
     }
     startVoiceStatusPolling();
     // Warm the model in the background so the first mic click is fast.
-    fetch('/api/voice/warm', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ engine }),
-    })
-      .then(() => loadVoiceConfig())
-      .catch(() => {});
+    loadVoiceModel(engine).catch(() => {});
   } catch (err) {
     showToast(err.message || 'Could not change the voice provider.', 'error');
   }
@@ -5553,13 +5674,18 @@ function createVoiceTyping(options) {
   };
 
   const setButton = (listening) => {
+    if (voice.starting && voice.starting.loading) listening = false;
     if (typeof onState === 'function') onState(listening);
     if (button) {
       button.classList.toggle('is-listening', listening);
-      button.classList.toggle('is-starting', Boolean(voice.starting));
+      button.classList.toggle('is-starting', Boolean(voice.starting) && !voice.starting.loading);
       button.setAttribute('aria-pressed', listening ? 'true' : 'false');
       button.setAttribute('aria-label', listening ? 'Stop voice typing' : 'Start voice typing');
       button.title = voice.starting ? 'Starting voice typing…' : listening ? 'Stop voice typing' : 'Voice typing';
+      button.classList.remove('is-loading');
+      button.removeAttribute('aria-disabled');
+      button.removeAttribute('aria-busy');
+      syncVoiceButtons();
     }
   };
 
@@ -5667,7 +5793,8 @@ function createVoiceTyping(options) {
   voice._input = input;
 
   const start = async (attempt) => {
-    const config = VOICE_LOCAL_CONFIG.loaded ? VOICE_LOCAL_CONFIG.data : await loadVoiceConfig();
+    // Read fresh status: the model may have been loaded or dropped since the last look.
+    const config = await loadVoiceConfig();
     if (voice.starting !== attempt) return;
     const engineId = (config && (config.engine || config.default_engine)) || 'browser';
     const engines = (config && config.engines) || [];
@@ -5680,8 +5807,18 @@ function createVoiceTyping(options) {
           'error'
         );
       } else {
-        if (entry.installing) {
-          showToast(`${voiceEngineLabel(engineId, config)} is still installing. Your first words appear when the model is ready.`);
+        if (!voiceModelReady(config, engineId)) {
+          attempt.loading = true;
+          const load = loadVoiceModel(engineId);
+          setButton(false);
+          showToast(`Loading ${voiceEngineLabel(engineId, config)}. Voice typing starts when it is ready.`);
+          await load;
+          if (voice.starting !== attempt) return;
+          attempt.loading = false;
+          if (selectedLocalVoiceEngine(VOICE_LOCAL_CONFIG.data) !== engineId) return;
+          // Never open the microphone for a box the user has since left.
+          if (button && !button.getClientRects().length) return;
+          setButton(true);
         }
         await startLocalDictation(voice, engineId, attempt);
         return;
@@ -5757,6 +5894,8 @@ function createVoiceTyping(options) {
     active: () => Boolean(voice.recognition || voice.local || voice.starting),
     sendingAfterVoice: () => voice.sendAfterVoice,
     toggle: async () => {
+      const listening = Boolean(voice.local || voice.recognition || (voice.starting && !voice.starting.loading));
+      if (!listening && voiceModelLoading()) return;
       if (voice.starting) {
         clear();
         return;
@@ -10739,6 +10878,7 @@ async function loadGit(projectId, { silent = false, force = false } = {}) {
     const status = await api(gitRoute(pid, '/status'));
     if (token !== gitLoadToken || gitProject() !== pid) return;
     state.git.status = status || null;
+    setProjectChanges(pid, status);
     const repo = Boolean(status && (status.repo === true || (status.repo !== false && (status.branch || status.root))));
     const limit = Math.max(20, Number(state.git.graphLimit) || 150);
     const results = await Promise.all([
@@ -17229,6 +17369,7 @@ function init() {
   updateOnboardPreview();
   loadVoiceConfig();
   loadLanConfig();
+  window.setInterval(refreshProjectChanges, PROJECT_CHANGES_MS + 500);
   if (state.providersOpen) {
     loadProvidersSettings();
     loadHooks();
