@@ -4103,39 +4103,82 @@ function clearComposerError() {
   $('#composer-body').removeAttribute('aria-invalid');
 }
 
-function renderAttachments() {
-  const box = $('#composer-attachments');
-  if (!box) return;
-  clear(box);
-  if (!state.attachments.length) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  state.attachments.forEach((item, index) => {
-    box.appendChild(
-      el(
-        'span',
-        { class: 'attachment-chip' },
-        icon(item.kind === 'image' ? 'file' : 'paperclip', 'icon icon-sm'),
-        el('span', { class: 'attachment-name', title: item.name }, item.name),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'attachment-remove',
-            'aria-label': `Remove ${item.name}`,
-            title: 'Remove attachment',
-            onclick: () => {
-              state.attachments.splice(index, 1);
-              renderAttachments();
-            },
-          },
-          '×'
-        )
-      )
+// One node per pending attachment, reused across renders so previews don't flicker.
+const attachmentNodes = new WeakMap();
+
+function attachmentNode(item, onRemove) {
+  const cached = attachmentNodes.get(item);
+  if (cached) return cached;
+  const remove = el(
+    'button',
+    {
+      type: 'button',
+      class: 'attachment-remove',
+      'aria-label': `Remove ${item.name}`,
+      title: 'Remove attachment',
+      onclick: onRemove,
+    },
+    '×'
+  );
+  const chip = () =>
+    el(
+      'span',
+      { class: 'attachment-chip' },
+      icon(item.kind === 'image' ? 'file' : 'paperclip', 'icon icon-sm'),
+      el('span', { class: 'attachment-name', title: item.name }, item.name),
+      remove
     );
+  let node;
+  if (item.kind === 'image' && item.url) {
+    const img = el('img', { class: 'attachment-thumb', src: item.url, alt: item.name, draggable: 'false' });
+    node = el(
+      'span',
+      { class: 'attachment-preview' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'attachment-open',
+          'aria-label': `View ${item.name}`,
+          title: `${item.name} — click to view`,
+          onclick: (event) => openImageViewer(item.url, item.name, event.currentTarget),
+        },
+        img
+      ),
+      remove
+    );
+    img.addEventListener('error', () => {
+      const fallback = chip();
+      node.replaceWith(fallback);
+      attachmentNodes.set(item, fallback);
+    });
+  } else {
+    node = chip();
+  }
+  attachmentNodes.set(item, node);
+  return node;
+}
+
+function renderAttachmentTray(box, items, onChange) {
+  if (!box) return;
+  box.hidden = !items.length;
+  const nodes = items.map((item) =>
+    attachmentNode(item, () => {
+      const index = items.indexOf(item);
+      if (index >= 0) items.splice(index, 1);
+      onChange();
+    })
+  );
+  for (const child of Array.from(box.children)) {
+    if (!nodes.includes(child)) child.remove();
+  }
+  nodes.forEach((node, index) => {
+    if (box.children[index] !== node) box.insertBefore(node, box.children[index] || null);
   });
+}
+
+function renderAttachments() {
+  renderAttachmentTray($('#composer-attachments'), state.attachments, renderAttachments);
 }
 
 function clearAttachments() {
@@ -5846,35 +5889,7 @@ function startVoiceTyping() {
 function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, voiceNames, voiceDots, voiceWrap, onVoiceState, onError }) {
   const extras = { attachments: [], uploading: 0, recognition: null };
 
-  const render = () => {
-    if (!tray) return;
-    clear(tray);
-    tray.hidden = !extras.attachments.length;
-    extras.attachments.forEach((item, index) => {
-      tray.appendChild(
-        el(
-          'span',
-          { class: 'attachment-chip' },
-          icon(item.kind === 'image' ? 'file' : 'paperclip', 'icon icon-sm'),
-          el('span', { class: 'attachment-name', title: item.name }, item.name),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'attachment-remove',
-              'aria-label': `Remove ${item.name}`,
-              title: 'Remove attachment',
-              onclick: () => {
-                extras.attachments.splice(index, 1);
-                render();
-              },
-            },
-            '×'
-          )
-        )
-      );
-    });
-  };
+  const render = () => renderAttachmentTray(tray, extras.attachments, render);
 
   extras.upload = async (files) => {
     const room = roomId();
@@ -5891,7 +5906,12 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
       extras.uploading += 1;
       try {
         const data = await uploadToRoom(room, file);
-        extras.attachments.push({ kind: data.kind || 'file', id: data.id, name: data.name || file.name || 'file' });
+        extras.attachments.push({
+          kind: data.kind || 'file',
+          id: data.id,
+          name: data.name || file.name || 'file',
+          url: data.url,
+        });
         render();
       } catch (err) {
         onError(err.message || 'Could not upload the file.');
@@ -5952,15 +5972,6 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
       event.preventDefault();
       extras.upload(files);
     });
-    input.addEventListener('dragover', (event) => {
-      if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('Files')) event.preventDefault();
-    });
-    input.addEventListener('drop', (event) => {
-      const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
-      if (!files.length) return;
-      event.preventDefault();
-      extras.upload(files);
-    });
   }
   if (voiceBtn && voiceSupported()) {
     voiceBtn.hidden = false;
@@ -5968,6 +5979,109 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
     voiceBtn.addEventListener('click', () => extras.toggleVoice());
   }
   return extras;
+}
+
+// --------------------------------------------------------------------------- drop files to attach
+
+// Where files dropped anywhere on the window go: the chat that is on screen.
+function fileDropTarget() {
+  if (document.querySelector('dialog[open]')) return { blocked: 'Close this dialog before dropping files.' };
+  const shown = (node) => Boolean(node && node.getClientRects().length);
+  const masterInput = $('#master-input');
+  if (state.masterExtras && shown(masterInput)) {
+    if (masterInput.disabled) return { blocked: masterInput.placeholder || 'The master chat cannot take files right now.' };
+    return { panel: $('.control-master'), input: masterInput, upload: state.masterExtras.upload };
+  }
+  const body = $('#composer-body');
+  if (currentRoom() && shown(body)) {
+    if (state.editMessageSeq) return { blocked: 'Finish editing this message before attaching files.' };
+    return { panel: $('.feed-panel'), input: body, upload: uploadFiles };
+  }
+  return { blocked: 'Open a room or the Control room to attach files.' };
+}
+
+function bindFileDrop() {
+  const overlay = el('div', { class: 'file-drop', 'aria-hidden': 'true', hidden: true },
+    el('div', { class: 'file-drop-label' }, icon('paperclip'), el('span', {}, 'Drop to attach')));
+  document.body.appendChild(overlay);
+  let internal = false;
+  let hideTimer = 0;
+  const hide = () => {
+    window.clearTimeout(hideTimer);
+    overlay.hidden = true;
+  };
+  const isFileDrag = (event) =>
+    !internal && Boolean(event.dataTransfer) && Array.from(event.dataTransfer.types || []).includes('Files');
+
+  // Dragging an image out of the page can also report Files; leave those drags alone.
+  window.addEventListener('dragstart', () => { internal = true; }, true);
+  window.addEventListener('dragend', () => { internal = false; }, true);
+  window.addEventListener('pointerdown', () => { internal = false; }, true);
+
+  const over = (event) => {
+    if (!isFileDrag(event)) return;
+    // Always claim the drop so the browser never navigates away to the file.
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    const target = fileDropTarget();
+    if (!target.panel) {
+      hide();
+      return;
+    }
+    const rect = target.panel.getBoundingClientRect();
+    const top = Math.max(0, rect.top);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+    overlay.style.left = `${rect.left}px`;
+    overlay.style.top = `${top}px`;
+    overlay.style.width = `${rect.width}px`;
+    overlay.style.height = `${Math.max(0, bottom - top)}px`;
+    overlay.hidden = false;
+    window.clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(hide, 1000);
+  };
+  window.addEventListener('dragenter', over, true);
+  window.addEventListener('dragover', over, true);
+  window.addEventListener('dragleave', (event) => {
+    if (event.relatedTarget) return;
+    const { clientX: x, clientY: y } = event;
+    if (x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) hide();
+  }, true);
+  window.addEventListener('drop', (event) => {
+    hide();
+    if (!isFileDrag(event)) {
+      internal = false;
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const target = fileDropTarget();
+    if (target.blocked) {
+      showToast(target.blocked, 'error');
+      return;
+    }
+    const transfer = event.dataTransfer;
+    const items = Array.from(transfer.items || []).filter((item) => item.kind === 'file');
+    const files = [];
+    let folders = 0;
+    if (items.length) {
+      for (const item of items) {
+        const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
+        if (entry && entry.isDirectory) {
+          folders += 1;
+          continue;
+        }
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    } else {
+      files.push(...Array.from(transfer.files || []));
+    }
+    if (folders) showToast('Folders cannot be attached. Drop the files inside instead.', 'error');
+    if (!files.length) return;
+    closeImageViewer();
+    target.input.focus({ preventScroll: true });
+    target.upload(files);
+  }, true);
 }
 
 // --------------------------------------------------------------------------- pinned messages
@@ -16547,6 +16661,7 @@ function bindEvents() {
     event.preventDefault();
     uploadFiles(files);
   });
+  bindFileDrop();
 
   // deep link and Back/Forward changes
   window.addEventListener('hashchange', () => {

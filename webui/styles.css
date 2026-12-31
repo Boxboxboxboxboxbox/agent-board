@@ -3888,7 +3888,46 @@ html[data-blur="off"] .image-focus-tool {
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  max-height: 172px;
+  overflow-y: auto;
+}
+
+.attachment-preview {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  margin: 0 2px 2px 0;
+}
+
+.attachment-open {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  cursor: zoom-in;
+}
+
+.attachment-open:hover {
+  border-color: var(--accent-border);
+}
+
+.attachment-open:focus-visible,
+.attachment-preview .attachment-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.attachment-thumb {
+  display: block;
+  width: auto;
+  height: 76px;
+  min-width: 64px;
+  max-width: 140px;
+  object-fit: cover;
 }
 
 .composer-attachments[hidden] {
@@ -3938,6 +3977,53 @@ html[data-blur="off"] .image-focus-tool {
 .attachment-remove:hover {
   color: var(--rose);
   background: var(--rose-soft);
+}
+
+/* Sits on top of arbitrary image pixels, so it keeps fixed colors in both themes. */
+.attachment-preview .attachment-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  color: #ffffff;
+  background: rgba(8, 10, 14, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 50%;
+}
+
+.attachment-preview .attachment-remove:hover {
+  color: #ffffff;
+  background: #c81e1e;
+}
+
+.file-drop {
+  position: fixed;
+  z-index: 140;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--tour-bg) 82%, transparent);
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius);
+  pointer-events: none;
+}
+
+.file-drop[hidden] {
+  display: none;
+}
+
+.file-drop-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.file-drop-label .icon {
+  color: var(--accent-text);
 }
 
 .field textarea {
