@@ -271,7 +271,8 @@ def identity(
         "author with the board_* tools (or client/board.py --as). Start a turn with "
         f"{inbox}, claim a file only right before you edit it and board_release it as "
         "soon as that edit is done (never claim files for later work), "
-        "and board_post findings, asks (to=<author>) and decisions before you answer."
+        "and board_post findings, asks (to=<author>) and decisions before you answer. "
+        "Do not open windows or use the human's desktop, keyboard, or mouse unless the human tells you to."
     )
 
 

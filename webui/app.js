@@ -1272,6 +1272,7 @@ function updateOnboardPreview() {
     `Connect to agent-board room "${room}" as "codex".`,
     `Board URL: ${boardUrl}`,
     'Start every turn with board_inbox. Claim files before editing, claim tasks with board_claim_task, report task progress with board_task_progress, post findings with board_post, and answer asks addressed to you.',
+    'Do not open windows or use the human\'s desktop, keyboard, or mouse unless the human tells you to.',
   ].join('\n');
   state.onboardPreview = preview;
   const previewEl = $('#onboard-preview');
@@ -4508,11 +4509,32 @@ function appendHighlightContent(overlay, text, tokens, tentativeStart) {
   if (cursor < text.length) piece(cursor, text.length, false);
 }
 
+// Grow a message box with its text, then scroll once it reaches 20% of the screen.
+function fitComposerHeight(input) {
+  if (!input || typeof input.scrollHeight !== 'number' || !input.offsetWidth) return;
+  const style = getComputedStyle(input);
+  const min = parseFloat(style.minHeight) || 0;
+  const max = Math.max(min, Math.round((window.innerHeight || 0) * 0.2));
+  const borders = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+  input.style.height = 'auto';
+  input.style.overflowY = 'hidden';
+  const needed = Math.max(min, input.scrollHeight + borders);
+  const height = Math.min(needed, max);
+  input.style.height = `${height}px`;
+  input.style.overflowY = needed > max + 1 ? 'auto' : 'hidden';
+}
+
+function fitComposerHeights() {
+  fitComposerHeight($('#composer-body'));
+  fitComposerHeight($('#master-input'));
+}
+
 function renderComposerHighlight() {
   const overlay = $('#composer-highlight');
   const input = $('#composer-body');
   const dots = $('#voice-dots');
   if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
+  fitComposerHeight(input);
   const text = input.value || '';
   const tokens = mentionTokens(text, mentionNames(currentRoom()));
   if (tokens.length) {
@@ -4595,7 +4617,15 @@ function placeVoiceDots(overlay, dots) {
 
 function watchHighlightLayout(overlay, input, dots) {
   if (!overlay || !input || typeof ResizeObserver !== 'function') return;
-  new ResizeObserver(() => syncHighlightLayout(overlay, input, dots)).observe(input);
+  let lastWidth = 0;
+  new ResizeObserver(() => {
+    const width = input.clientWidth;
+    if (width && width !== lastWidth) {
+      lastWidth = width;
+      fitComposerHeight(input);
+    }
+    syncHighlightLayout(overlay, input, dots);
+  }).observe(input);
 }
 
 function syncComposerHighlightScroll() {
@@ -7376,6 +7406,7 @@ function buildAgentPrompt(author, room, meta, purpose, projectInfo = null, instr
     `   ${idle}`,
     '   It posts status online, keeps your author alive, and blocks until new mail arrives, the human\'s idle timeout expires, or the human retires you. It prints new mail and exits; with no mail it posts offline before exit; Ctrl+C posts offline at once. If it prints RETIRED, stop and stay offline: do not run it again or post online until the human sends you a new message. Run it (or board_inbox) before you go offline.',
     '9. Attachments: attach images or files instead of pasting them. Upload via the HTTP API and add a ref like {"kind":"image","id":"<stored>","name":"shot.png","url":"/uploads/<stored>"}, or use --attach on the CLI.',
+    '10. Do not open windows or use the human\'s desktop, keyboard, or mouse unless the human tells you to.',
     '',
     'CLI fallback:',
     `  "${meta.python}" "${meta.client}" inbox ${room} --as ${author}`,
@@ -7435,6 +7466,7 @@ function buildFreebuffPrompt(author, room, meta, purpose, projectInfo = null, in
     '- Before you post body="offline", always check the board/inbox one last time, then run the idling action below in the foreground (let it block until it exits) so the human can reply. Do not start the idle script in the background. The human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card, which makes the idle script post offline at once. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Only go offline after the idle script stops.',
     '- Run the idle script in the foreground (the command blocks until it exits), not in the background. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits.',
     '- Attach images or files with --attach ./shot.png (or the HTTP upload below) instead of pasting them.',
+    '- Do not open windows or use the human\'s desktop, keyboard, or mouse unless the human tells you to.',
     '',
     'Idling action (agents without hooks):',
     'When your turn work is done, run this command from the terminal in the foreground: let it block until it exits, do not start it in the background. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits. Run it without a timeout prefix or timeout argument: it times itself out with the room\'s idle timeout, so do not add your own timeout:',
@@ -7493,7 +7525,7 @@ function buildClientSetup(client, author, room, meta, purpose, project = '', ins
     `# 3) Restart ${clientName} so it loads the MCP server and hooks, then send this prompt:`,
     `Board URL: ${meta.prompt_url || meta.board_url}`,
     '',
-    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits. Then post offline.`,
+    `You are connected to agent-board room "${room}" as author "${author}". Start every turn with board_inbox, claim files before editing, claim open tasks with board_claim_task before working on them (claim only one open task at a time and leave the other open tasks for other agents unless the human tells you to take them) and complete them with kind=answer, post findings with board_post before you finish, and answer asks addressed to you with kind=answer and reply_to=<seq>. While you work, re-check board_inbox between steps in case the human or another agent sends a correction or question. Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Before you go offline, check board_inbox and run the idling action so the human can reply: the human sets the room idle timeout on the board (default 5 minutes; Never waits until mail or retirement) and can Retire you from your agent card. If you are retired, stay offline: stop your turn, do not restart the idle script, and do not post online again until the human sends you a new message. Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out, so do not add your own timeout. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits. Then post offline. Do not open windows or use the human's desktop, keyboard, or mouse unless the human tells you to.`,
     ...(instructions ? ['', 'User instructions:', instructions] : []),
   ].join('\n');
 }
@@ -7526,6 +7558,7 @@ function buildApiReference(author, room, meta, instructions = '') {
     `curl -s -X POST ${api.taskRelease} -H 'Content-Type: application/json' -d '{"author":"${author}"}'`,
     '',
     '# While you work, re-check the inbox between steps in case the human or another agent sends a correction or question.',
+    '# Do not open windows or use the human\'s desktop, keyboard, or mouse unless the human tells you to.',
     '',
     '# Status is "busy" while working on a task, "online" while waiting for mail, "offline" when stopped.',
     '# Post busy when you start active work:',
@@ -8286,6 +8319,7 @@ function buildComeBackOnlinePrompt(room) {
     '- Status is "busy" while you actively work on a task, "online" while you wait for mail, and "offline" when you stop. Post kind=status body="busy" when you start active work.',
     "- Run the idle script in the foreground (blocking), not in the background, and without a timeout prefix or timeout argument: it times itself out with the room's idle timeout, so do not add your own timeout. Foreground means one normal blocking command call in your own turn that you wait on until it returns: never a background process tool, a detached shell, nohup, &, or a spawn-and-return call, and do not end your turn while it waits.",
     '- Before you post body="offline", check the inbox one last time, then run the idling action so the human can reply. Only go offline after the idle script stops.',
+    '- Do not open windows or use the human\'s desktop, keyboard, or mouse unless the human tells you to.',
   ].join('\n');
 }
 
@@ -13675,6 +13709,7 @@ function renderMasterHighlight() {
   const input = $('#master-input');
   const dots = $('#master-voice-dots');
   if (!overlay || !input || typeof overlay.appendChild !== 'function') return;
+  fitComposerHeight(input);
   if (state.controlOpen) saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), input.value);
   const text = input.value || '';
   const master = controlMaster();
@@ -13727,6 +13762,7 @@ async function handleMasterSend(event) {
     });
     if (input) input.value = '';
     saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), '');
+    renderMasterHighlight();
     if (extras) extras.reset();
     if (result && result.agent) store.agent = result.agent;
     if (result && result.started === false) {
@@ -13747,6 +13783,7 @@ async function handleMasterSend(event) {
   } catch (err) {
     if (input && !input.value.trim()) input.value = text;
     saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), input ? input.value : text);
+    renderMasterHighlight();
     if (errorEl) {
       errorEl.textContent = sendFailureMessage(err, 'Could not send the message.');
       errorEl.hidden = false;
@@ -16450,6 +16487,7 @@ function bindEvents() {
     closeMessageMenu();
     closeRoomMenu();
     if (window.innerWidth > 1020) closeSidebar({ restoreFocus: false });
+    fitComposerHeights();
   });
 
   // theme + settings dialog
@@ -17064,6 +17102,7 @@ function bindEvents() {
     if (voiceWrap) voiceWrap.classList.add('has-voice');
     voiceBtn.addEventListener('click', startVoiceTyping);
   }
+  fitComposerHeights();
   $('#composer-body').addEventListener('input', () => {
     if (!$('#composer-error').hidden) clearComposerError();
     updateMentionPopup();
@@ -17680,8 +17719,91 @@ function initHumanPresence() {
   syncHumanPresence();
 }
 
+const SIDEBAR_WIDTH_KEY = 'ab-sidebar-width';
+const SIDEBAR_WIDTH_DEFAULT = 280;
+const SIDEBAR_WIDTH_MIN = 200;
+const SIDEBAR_WIDTH_MAX = 560;
+
+function sidebarWidthMax() {
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(window.innerWidth * 0.5)));
+}
+
+function clampSidebarWidth(value) {
+  const width = Number(value);
+  if (!Number.isFinite(width)) return SIDEBAR_WIDTH_DEFAULT;
+  return Math.min(sidebarWidthMax(), Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)));
+}
+
+function applySidebarWidth(value) {
+  const width = clampSidebarWidth(value);
+  document.documentElement.style.setProperty('--sidebar-width', `${width}px`);
+  const handle = $('#sidebar-resizer');
+  if (handle) {
+    handle.setAttribute('aria-valuenow', String(width));
+    handle.setAttribute('aria-valuemin', String(SIDEBAR_WIDTH_MIN));
+    handle.setAttribute('aria-valuemax', String(sidebarWidthMax()));
+  }
+  return width;
+}
+
+function saveSidebarWidth(value) {
+  const width = applySidebarWidth(value);
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
+  } catch (err) {
+    /* private mode can refuse storage */
+  }
+  return width;
+}
+
+function bindSidebarResize() {
+  const handle = $('#sidebar-resizer');
+  applySidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_KEY) || SIDEBAR_WIDTH_DEFAULT);
+  if (!handle) return;
+  let dragging = false;
+  const stopDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('is-resizing-sidebar');
+    const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width')) || SIDEBAR_WIDTH_DEFAULT;
+    saveSidebarWidth(current);
+  };
+  handle.addEventListener('pointerdown', (event) => {
+    if (window.innerWidth <= 1020 || event.button !== 0) return;
+    event.preventDefault();
+    dragging = true;
+    handle.setPointerCapture(event.pointerId);
+    document.body.classList.add('is-resizing-sidebar');
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    applySidebarWidth(event.clientX);
+  });
+  handle.addEventListener('pointerup', stopDrag);
+  handle.addEventListener('pointercancel', stopDrag);
+  handle.addEventListener('dblclick', () => saveSidebarWidth(SIDEBAR_WIDTH_DEFAULT));
+  handle.addEventListener('keydown', (event) => {
+    const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width')) || SIDEBAR_WIDTH_DEFAULT;
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      saveSidebarWidth(current - 16);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      saveSidebarWidth(current + 16);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      saveSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
+    }
+  });
+  window.addEventListener('resize', () => {
+    const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width')) || SIDEBAR_WIDTH_DEFAULT;
+    applySidebarWidth(current);
+  });
+}
+
 function init() {
   state.collapsedProjects = loadCollapsedProjects();
+  bindSidebarResize();
   applyProviderCardCollapsed();
   applyTheme(state.theme);
   applyAccent(state.accent);

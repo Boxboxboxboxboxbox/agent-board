@@ -343,7 +343,8 @@ INSTRUCTIONS = (
     "busy means working, online means ready for new messages, and "
     "offline means stopped until the user wakes the agent. While you work, re-check "
     "board_inbox between steps in case the human or another agent sends a correction "
-    "or question. Keep bodies short: post a path or a link, not the artifact."
+    "or question. Keep bodies short: post a path or a link, not the artifact. "
+    "Do not open windows or use the human's desktop, keyboard, or mouse unless the human tells you to."
 )
 
 OWNED_INSTRUCTIONS = (
@@ -369,7 +370,8 @@ OWNED_INSTRUCTIONS = (
     "other agents; never claim every open task. board_search finds earlier findings; "
     "board_read pages a room by seq. "
     "When the work in your inbox is handled, end your turn. Keep bodies short: post a "
-    "path or a link, not the artifact."
+    "path or a link, not the artifact. "
+    "Do not open windows or use the human's desktop, keyboard, or mouse unless the human tells you to."
 )
 OWNED_HIDDEN_TOOLS = frozenset({"board_wait"})
 # Author of notices the master service writes for handoffs. Nobody can post as it.

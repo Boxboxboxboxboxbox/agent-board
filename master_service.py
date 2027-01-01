@@ -1190,7 +1190,8 @@ OWNED_TURN_RULES = (
     "board_wait. If an ask already has an answer, ignore it and never post another "
     "answer. Claim a file only right before you edit it and board_release it as soon as "
     "that edit is done (never claim files for later work); answering or releasing a task "
-    "releases your claims. Post what you did with board_post, then end your turn."
+    "releases your claims. Post what you did with board_post, then end your turn. "
+    "Do not open windows or use the human's desktop, keyboard, or mouse unless the human tells you to."
 )
 WAKE_PREVIEW_LIMIT = 10
 WAKE_BODY_PREVIEW = 200

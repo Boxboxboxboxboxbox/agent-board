@@ -401,7 +401,7 @@ a {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, 280px) minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
 }
@@ -417,6 +417,45 @@ a {
   overflow-y: auto;
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   backdrop-filter: blur(12px) saturate(140%);
+}
+
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-width, 280px) - 4px);
+  z-index: 6;
+  width: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer:focus-visible::after,
+body.is-resizing-sidebar .sidebar-resizer::after {
+  background: var(--accent-border);
+}
+
+.sidebar-resizer:focus-visible {
+  outline: none;
+}
+
+body.is-resizing-sidebar {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .main {
@@ -645,17 +684,19 @@ a {
   display: inline-grid;
   flex: none;
   place-items: center;
-  box-sizing: border-box;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
+  font-size: 9px;
+  font-weight: 650;
   line-height: 1;
-  color: #052e16;
-  background: #4ade80;
+  text-align: center;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid var(--green);
   border-radius: 999px;
+  font-variant-numeric: tabular-nums;
 }
 
 .project-open,
@@ -3722,11 +3763,13 @@ html[data-blur="off"] .image-focus-tool {
 
 .composer-row textarea {
   min-height: 46px;
-  max-height: 180px;
+  max-height: 20vh;
+  max-height: 20dvh;
   padding: 10px 12px;
   font-size: 13.5px;
   line-height: 1.45;
-  resize: vertical;
+  overflow-y: hidden;
+  resize: none;
 }
 
 .attach-btn {
@@ -5471,6 +5514,10 @@ html[data-blur="off"] .image-focus-tool {
     z-index: 60;
     display: block;
     background: var(--scrim);
+  }
+
+  .sidebar-resizer {
+    display: none;
   }
 
   .menu-btn {
@@ -8989,7 +9036,8 @@ html[data-blur="off"] .brand-badge {
 .master-composer textarea {
   flex: 1;
   min-height: 40px;
-  max-height: 160px;
+  max-height: 20vh;
+  max-height: 20dvh;
   padding: 9px 11px;
   font-size: 13px;
   line-height: 1.45;
@@ -8997,7 +9045,8 @@ html[data-blur="off"] .brand-badge {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 10px;
-  resize: vertical;
+  overflow-y: hidden;
+  resize: none;
 }
 
 .master-composer textarea:focus-visible {
