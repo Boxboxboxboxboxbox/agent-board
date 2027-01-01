@@ -138,6 +138,7 @@ const state = {
   lastRenderedSeq: 0,
   firstMessageRender: true,
   connectTab: 'agent',
+  connectKind: 'external',
   connectOpener: null,
   roomOpener: null,
   roomMenu: null,
@@ -622,6 +623,9 @@ function initCustomSelects() {
     'spawn-room',
     'spawn-provider',
     'spawn-model',
+    'connect-owned-room',
+    'connect-owned-provider',
+    'connect-owned-model',
     'voice-engine-select',
     'voice-mic-select',
   ]) {
@@ -7620,13 +7624,207 @@ function setConnectTab(tab, updatePrompt = true) {
   if (updatePrompt && tab === 'freebuff' && $('#connect-author').value.trim() === 'codex') {
     $('#connect-author').value = 'freebuff';
   }
-  for (const button of $$('.tab-btn')) {
+  for (const button of $$('.tab-btn[data-tab]')) {
     const active = button.dataset.tab === tab;
     button.classList.toggle('is-active', active);
     button.setAttribute('aria-selected', active ? 'true' : 'false');
     button.tabIndex = active ? 0 : -1;
   }
   if (updatePrompt) updateConnectPrompt();
+}
+
+function connectOwnedProject() {
+  const room = ($('#connect-room') && $('#connect-room').value.trim()) || state.selectedRoom || '';
+  return promptProject(room) || (currentRoom() && currentRoom().project) || '';
+}
+
+function readConnectOwnedModel() {
+  const custom = $('#connect-owned-model-custom');
+  if (custom && !custom.hidden) return (custom.value || '').trim();
+  const select = $('#connect-owned-model');
+  return select ? String(select.value || '').trim() : '';
+}
+
+function populateConnectOwnedModels() {
+  const providerSelect = $('#connect-owned-provider');
+  const modelSelect = $('#connect-owned-model');
+  const customInput = $('#connect-owned-model-custom');
+  const hint = $('#connect-owned-model-hint');
+  const provider = providerSelect ? providerSelect.value : '';
+  const info = (state.owned && state.owned.providers && state.owned.providers[provider]) || null;
+  const models = info && Array.isArray(info.allowed_models) ? info.allowed_models : [];
+  const anyModel = models.includes('*');
+  const wrapper = modelSelect && modelSelect.closest ? modelSelect.closest('.dropdown') : null;
+  if (anyModel || !models.length) {
+    if (wrapper) wrapper.hidden = true;
+    if (customInput) {
+      customInput.hidden = false;
+      customInput.placeholder = anyModel ? 'any model, e.g. opencode/gpt-5' : 'provider/model';
+    }
+    if (hint) {
+      hint.textContent = anyModel
+        ? 'This provider allows any model its backend lists. Enter the model name (for example provider/model).'
+        : 'No allowed models for this provider. Set allowed models in the Provider manager.';
+    }
+  } else {
+    if (customInput) {
+      customInput.hidden = true;
+      customInput.value = '';
+    }
+    if (wrapper) wrapper.hidden = false;
+    setSelectOptions(modelSelect, models.map((model) => ({ value: model, label: modelDisplayName(provider, model) })), null);
+    if (hint) hint.textContent = 'Models are limited to the provider\'s allowed models in the Provider manager.';
+  }
+  updateConnectOwnedAvailability();
+}
+
+function connectOwnedBlock() {
+  if (!state.owned) return 'Owned agents are not loaded yet.';
+  if (!ownedServiceRunning()) return 'Master service is not running — start the board with ./run.sh.';
+  const project = connectOwnedProject();
+  if (!project) return 'Open a project room first, then connect an owned agent.';
+  if (!projectRooms(project).length) return 'This project has no rooms yet — create a room first.';
+  const providerId = ($('#connect-owned-provider') && $('#connect-owned-provider').value) || '';
+  const providers = state.owned.providers || {};
+  if (!providerId || !providers[providerId]) return 'Choose a provider that has credentials and a free slot.';
+  const block = providerSpawnBlock(providers[providerId]);
+  if (!block) return '';
+  if (block === 'no credentials') {
+    return `Provider ${providerId} is not ready — check its install and credentials in the Provider manager.`;
+  }
+  if (block.startsWith('at max agents') || block.startsWith('Reached max concurrent')) {
+    return `Provider ${providerId} is ${block}. Wait for a busy agent to finish, or raise the busy limit in the Provider manager.`;
+  }
+  return `Provider ${providerId} cannot spawn: ${block}.`;
+}
+
+function updateConnectOwnedAvailability() {
+  const submit = $('#connect-owned-submit');
+  const reasonEl = $('#connect-owned-reason');
+  const reason = connectOwnedBlock();
+  if (reasonEl) {
+    reasonEl.hidden = !reason;
+    reasonEl.textContent = reason;
+  }
+  if (submit && !state.spawningOwned) submit.disabled = Boolean(reason);
+}
+
+function fillConnectOwnedForm() {
+  const project = connectOwnedProject();
+  const projectInfo = projectList().find((item) => item.id === project);
+  const label = $('#connect-owned-project');
+  if (label) {
+    const name = (projectInfo && (projectInfo.name || projectInfo.id)) || project;
+    label.textContent = project ? `Project: ${name}` : 'Open a project room to connect an owned agent.';
+  }
+  const rooms = project ? projectRooms(project) : [];
+  const preferredRoom = ($('#connect-room') && $('#connect-room').value.trim()) || state.selectedRoom || '';
+  setSelectOptions(
+    $('#connect-owned-room'),
+    rooms.length
+      ? rooms.map((room) => ({ value: room.id, label: `#${room.id}` }))
+      : [{ value: '', label: 'No rooms in this project', disabled: true }],
+    preferredRoom
+  );
+  const entries = providerEntries((state.owned && state.owned.providers) || {});
+  const providerOptions = entries.map(([id, info]) => {
+    const block = providerSpawnBlock(info);
+    return { value: id, label: block ? `${id} (${block})` : id, disabled: Boolean(block) };
+  });
+  if (!providerOptions.length) providerOptions.push({ value: '', label: 'No providers configured', disabled: true });
+  setSelectOptions($('#connect-owned-provider'), providerOptions, null);
+  populateConnectOwnedModels();
+}
+
+function setConnectKind(kind) {
+  const owned = kind === 'owned';
+  state.connectKind = owned ? 'owned' : 'external';
+  for (const button of $$('[data-connect-kind]')) {
+    const active = button.dataset.connectKind === state.connectKind;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  const external = $('#connect-external');
+  const ownedForm = $('#connect-owned');
+  if (external) external.hidden = owned;
+  if (ownedForm) ownedForm.hidden = !owned;
+  const subtitle = $('#connect-subtitle');
+  if (subtitle) {
+    subtitle.textContent = owned
+      ? 'Start an owned agent in this project and give it a prompt. The board wakes it when it gets mail.'
+      : 'Pick an agent handle and room, then copy the prompt or setup commands into an AI chat.';
+  }
+  if (owned) {
+    fillConnectOwnedForm();
+    const prompt = $('#connect-owned-prompt');
+    if (prompt) prompt.focus();
+  }
+}
+
+async function handleConnectOwnedSubmit(event) {
+  event.preventDefault();
+  if (state.spawningOwned) return;
+  const errorEl = $('#connect-owned-error');
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  const showError = (message) => {
+    if (!errorEl) return;
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  };
+  const project = connectOwnedProject();
+  const room = ($('#connect-owned-room') && $('#connect-owned-room').value) || '';
+  const provider = ($('#connect-owned-provider') && $('#connect-owned-provider').value) || '';
+  const model = readConnectOwnedModel();
+  const prompt = (($('#connect-owned-prompt') && $('#connect-owned-prompt').value) || '').trim();
+  if (!project) {
+    showError('Open a project room first, then connect an owned agent.');
+    return;
+  }
+  if (!room) {
+    showError('Choose a room for the agent.');
+    return;
+  }
+  if (!provider) {
+    showError('Choose a provider.');
+    return;
+  }
+  if (!model) {
+    showError('Enter or choose a model.');
+    return;
+  }
+  if (!prompt) {
+    showError('Write a prompt for the owned agent.');
+    $('#connect-owned-prompt').focus();
+    return;
+  }
+  const handleInput = $('#connect-owned-handle');
+  const handle = handleInput ? handleInput.value.trim() : '';
+  if (handle && !/^[A-Za-z0-9_.:-]+$/.test(handle)) {
+    showError('Handle must be one token without spaces, for example builder-1.');
+    return;
+  }
+  const body = { project, room, provider, model, brief: prompt, wait: false };
+  if (handle) body.handle = handle;
+  const button = $('#connect-owned-submit');
+  state.spawningOwned = true;
+  setButtonBusy(button, true, 'Connecting…');
+  try {
+    const result = await ownedApi('/api/owned', { method: 'POST', body });
+    const agent = (result && (result.agent || result.owned || (result.data && result.data.agent) || result.data)) || {};
+    closeConnectDialog();
+    showToast(`Connected @${agent.handle || handle || 'agent'} (${provider}/${model})`, 'success');
+    await refreshOwned();
+    await refreshState({ silent: true });
+  } catch (err) {
+    showError(err.message || 'Could not connect the owned agent.');
+  } finally {
+    state.spawningOwned = false;
+    setButtonBusy(button, false);
+    updateConnectOwnedAvailability();
+  }
 }
 
 function openConnectDialog(options = {}) {
@@ -7652,8 +7850,23 @@ function openConnectDialog(options = {}) {
   setConnectTab(options.tab || 'agent', false);
   syncConnectAuthor(currentRoom());
   updateConnectPrompt();
+  const ownedPrompt = $('#connect-owned-prompt');
+  if (ownedPrompt) ownedPrompt.value = '';
+  const ownedHandle = $('#connect-owned-handle');
+  if (ownedHandle) ownedHandle.value = '';
+  const ownedError = $('#connect-owned-error');
+  if (ownedError) {
+    ownedError.hidden = true;
+    ownedError.textContent = '';
+  }
+  setConnectKind(options.kind === 'owned' ? 'owned' : 'external');
   if (!dialog.open) dialog.showModal();
-  window.setTimeout(() => authorInput.focus(), 0);
+  window.setTimeout(() => {
+    if (state.connectKind === 'owned') {
+      const prompt = $('#connect-owned-prompt');
+      if (prompt) prompt.focus();
+    } else authorInput.focus();
+  }, 0);
 }
 
 function closeConnectDialog() {
@@ -17010,10 +17223,30 @@ function bindEvents() {
   $('#connect-author').addEventListener('input', updateConnectPrompt);
   $('#connect-room').addEventListener('input', updateConnectPrompt);
   $('#connect-instructions').addEventListener('input', updateConnectPrompt);
-  for (const button of $$('.tab-btn')) {
+  for (const button of $$('[data-connect-kind]')) {
+    button.addEventListener('click', () => setConnectKind(button.dataset.connectKind));
+  }
+  const ownedForm = $('#connect-owned');
+  if (ownedForm) {
+    ownedForm.addEventListener('submit', handleConnectOwnedSubmit);
+    const ownedCancel = $('#connect-owned-cancel');
+    if (ownedCancel) ownedCancel.addEventListener('click', closeConnectDialog);
+    for (const id of ['#connect-owned-room', '#connect-owned-provider', '#connect-owned-model']) {
+      const node = $(id);
+      if (!node) continue;
+      node.addEventListener('change', () => {
+        if (id === '#connect-owned-provider') populateConnectOwnedModels();
+        else updateConnectOwnedAvailability();
+      });
+    }
+    const customModel = $('#connect-owned-model-custom');
+    if (customModel) customModel.addEventListener('input', updateConnectOwnedAvailability);
+  }
+  for (const button of $$('#connect-external .tab-btn')) {
     button.addEventListener('click', () => setConnectTab(button.dataset.tab));
   }
-  $('.tabs').addEventListener('keydown', (event) => {
+  const methodTabs = $('#connect-external .tabs');
+  if (methodTabs) methodTabs.addEventListener('keydown', (event) => {
     const current = TABS.indexOf(state.connectTab);
     let next = null;
     if (event.key === 'ArrowRight') next = (current + 1) % TABS.length;

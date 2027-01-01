@@ -5124,6 +5124,21 @@ html[data-blur="off"] .image-focus-tool {
   gap: 12px;
 }
 
+.connect-kind {
+  margin-bottom: 4px;
+}
+
+#connect-owned {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#connect-owned[hidden],
+#connect-external[hidden] {
+  display: none;
+}
+
 .tabs {
   display: inline-flex;
   align-self: flex-start;

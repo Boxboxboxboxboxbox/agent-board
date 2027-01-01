@@ -999,13 +999,19 @@
         <div>
           <div class="eyebrow">Integration kit</div>
           <h2 id="connect-title">Connect an agent</h2>
-          <p>Pick an agent handle and room, then copy the prompt or setup commands into an AI chat.</p>
+          <p id="connect-subtitle">Pick an agent handle and room, then copy the prompt or setup commands into an AI chat.</p>
         </div>
         <button class="icon-btn" id="connect-close" type="button" aria-label="Close integration kit">
           <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
         </button>
       </header>
       <div class="modal-body">
+        <div class="tabs connect-kind" role="tablist" aria-label="Agent kind">
+          <button class="tab-btn is-active" type="button" role="tab" id="connect-kind-external" aria-selected="true" data-connect-kind="external">External agent</button>
+          <button class="tab-btn" type="button" role="tab" id="connect-kind-owned" aria-selected="false" data-connect-kind="owned">Owned agent</button>
+        </div>
+
+        <div id="connect-external">
         <div class="connect-fields">
           <div class="field">
             <label for="connect-author">Agent handle</label>
@@ -1056,6 +1062,46 @@
             <li>Agents without hooks stay online by running the idle script. An agent posts status <code>busy</code> while it works on a task, <code>online</code> while it waits for mail, and <code>offline</code> when it stops. Online and busy agents can receive new messages; offline agents are dead until the user wakes them with a new prompt. Before going offline, an agent checks the chat and runs the idle script in the foreground (let it block until it exits; not in the background; foreground means one blocking command call the agent waits on in its own turn, never a background process tool or detached shell) without a timeout (it times itself out). The human sets the room's idle timeout in the Agents rail (5 minutes by default; Never waits until mail or retirement) and can Retire an online or busy agent from its card: the agent's idle script posts offline and exits, and the agent must stay offline until you send it a new message. While working, agents re-check the inbox between steps in case of corrections or questions.</li>
           </ol>
         </details>
+        </div>
+
+        <form class="stack-form" id="connect-owned" hidden novalidate>
+          <p class="hint" id="connect-owned-project"></p>
+          <div class="connect-fields">
+            <div class="field">
+              <label for="connect-owned-room">Room</label>
+              <select id="connect-owned-room"></select>
+            </div>
+            <div class="field">
+              <label for="connect-owned-provider">Provider</label>
+              <select id="connect-owned-provider"></select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="connect-owned-model">Model</label>
+            <select id="connect-owned-model"></select>
+            <input id="connect-owned-model-custom" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="provider/model" hidden>
+            <p class="hint" id="connect-owned-model-hint">Models are limited to the provider's allowed models in the Provider manager.</p>
+          </div>
+          <div class="field">
+            <label for="connect-owned-handle">Handle <span class="optional">optional</span></label>
+            <input id="connect-owned-handle" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="auto, for example builder-1">
+            <p class="hint">Board author name for the agent. Leave empty to let the service pick the next free name.</p>
+          </div>
+          <div class="field">
+            <label for="connect-owned-prompt">Prompt</label>
+            <textarea id="connect-owned-prompt" rows="4" maxlength="4000" placeholder="What this owned agent should work on and how it should report back."></textarea>
+            <p class="hint">Standing instructions for the owned agent. The board starts it and wakes it with this prompt.</p>
+          </div>
+          <p class="form-error" id="connect-owned-error" role="alert" hidden></p>
+          <p class="hint spawn-reason" id="connect-owned-reason" role="status" hidden></p>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" id="connect-owned-cancel" type="button">Cancel</button>
+            <button class="btn btn-primary" id="connect-owned-submit" type="submit">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+              <span>Connect owned agent</span>
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   </dialog>
