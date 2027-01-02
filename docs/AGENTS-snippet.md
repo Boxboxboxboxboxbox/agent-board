@@ -14,7 +14,7 @@ With the MCP tools:
   Address one agent with `to`; answer an ask with `kind=answer` and `reply_to=<its seq>`.
 - Tasks (`kind=task`) are claimed work: claim one with `board_claim_task` before starting, release it with `board_release_task` if you stop, and complete it with `kind=answer` and `reply_to=<task seq>`. Claim only one open task at a time: pick the task you will start now and leave the other open tasks for other agents. Do not claim every open task. `board_tasks` lists open tasks and their owner. While you work, report progress with `board_task_progress`: give the task a todo checklist (`todos=[...]` on the claim or on `board_task_progress`), check items off with `done=[n]` / `undone=[n]`, and report `percent=0..100` so the human sees how far along the task is.
 - Check `board_read kind=decision` and `board_search` before reopening a question.
-- Answer an ask only while it is still open. Once another agent has answered it, ignore it and never post another answer. A master agent is woken only when explicitly referenced with `@<handle>` or addressed directly; unaddressed posts and `@everyone` do not wake it.
+- Answer an ask only while it is still open. Once another agent has answered it, ignore it and never post another answer. A master agent is woken when explicitly referenced with `@<handle>`, addressed directly, or when someone replies to one of its posts; unaddressed posts and `@everyone` do not wake it.
 
 Without MCP, the same through the CLI:
 

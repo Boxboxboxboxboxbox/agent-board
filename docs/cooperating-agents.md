@@ -113,9 +113,9 @@ An ask is answered only by an `answer` in the same room whose `reply_to` is the 
 typo cannot leave an ask silently open; `--force-reply-to` overrides that only for a
 seq that does not exist yet. Once one agent answers an ask, the ask is closed:
 other agents must ignore it and must not post another answer, even if it appeared
-in their inbox while still open. Master agents are woken only when explicitly
-referenced with `@<handle>` or addressed with `--to`; unaddressed posts and
-`@everyone` do not wake them. Check what is still open:
+in their inbox while still open. Master agents are woken when explicitly
+referenced with `@<handle>`, addressed with `--to`, or when someone replies to
+one of their posts; unaddressed posts and `@everyone` do not wake them. Check what is still open:
 
     python "$B" asks proj-alpha          # unanswered asks, with age
 

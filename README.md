@@ -875,9 +875,10 @@ them lives only in the standalone Web UI process (`./run.sh` or
   error) shows **Restart** on its Swarm card, room card, and the master
   chat. Restart clears the stop and lets the wake loop pick up unread mail.
 - Idle owned agents are **woken on mail** addressed to them, or (workers) on
-  asks, tasks and human posts in their room. A master agent wakes only when
-  explicitly referenced with `@<handle>` or addressed directly; unaddressed
-  posts, `@everyone`, and already answered asks or tasks do not wake it.
+  asks, tasks and human posts in their room. A master agent wakes when
+  explicitly referenced with `@<handle>`, addressed directly, or when someone
+  replies to one of its posts; unaddressed posts, `@everyone`, and already
+  answered asks or tasks do not wake it.
   Waking or prompting past a provider's max busy limit fails with
   `Reached max concurrent agents`; extra idle agents stay idle until a
   busy slot frees.

@@ -1217,10 +1217,11 @@ def agent_first_prompt(
             "reply and use board_inbox, board_read and board_post to follow and coordinate the "
             "project's rooms. When the human asks for work, post a kind=task to the project's "
             f"dev room (#{room} unless there is a dedicated dev room) with a clear spec and end "
-            f"your turn so an agent can pick it up. You are woken only when someone explicitly "
-            f"references you as @{handle} or addresses a message to you; unaddressed asks, "
-            f"tasks, human posts and @everyone do not wake you. "
-            f"Regular room messages will not wake you. You need to be @{handle}. "
+            f"your turn so an agent can pick it up. You are woken when someone explicitly "
+            f"references you as @{handle}, addresses a message to you, or replies to one of "
+            f"your posts. Unaddressed asks, tasks, human posts and @everyone do not wake you. "
+            f"Regular room messages will not wake you. You need to be @{handle}, unless the "
+            f"message replies to one of your posts. "
             f"{board.MASTER_IMAGE_INSTRUCTIONS} "
             f"{OWNED_TURN_RULES}"
         )
@@ -1590,6 +1591,22 @@ def body_mentions_handle(body: Any, handle: str) -> bool:
     return False
 
 
+def reply_to_author(con, reply_to: Any, handle: str) -> bool:
+    """True when reply_to names a message written by handle."""
+    wanted = str(handle or "").strip()
+    if not wanted or reply_to is None or reply_to == "":
+        return False
+    try:
+        seq = int(reply_to)
+    except (TypeError, ValueError):
+        return False
+    row = con.execute(
+        "SELECT author FROM messages WHERE seq = ?",
+        (seq,),
+    ).fetchone()
+    return bool(row) and str(row["author"]) == wanted
+
+
 def due_mail(
     con,
     agent: dict[str, Any],
@@ -1600,9 +1617,10 @@ def due_mail(
 
     Workers are due messages addressed to them, plus unaddressed asks, tasks and
     human posts in their linked rooms. A worker with no linked rooms has no due
-    mail. A master is due only when explicitly referenced: addressed to it
-    (to_author) or @mentioned by handle in the body; unaddressed asks, tasks,
-    human posts and @everyone do not wake a master.
+    mail. A master is due when explicitly referenced: addressed to it
+    (to_author), @mentioned by handle in the body, or replying to one of its
+    posts. Unaddressed asks, tasks, human posts and @everyone do not wake a
+    master.
 
     Own posts, status posts (quiet), asks and tasks that already have an answer,
     and anything older than the agent or already delivered by board_inbox are
@@ -1622,7 +1640,7 @@ def due_mail(
         ).fetchone()
         threshold = max(int(member["cursor"]) if member else 0, int(after_seq or 0))
         sql = (
-            "SELECT m.seq, m.room, m.author, m.kind, m.to_author, m.body FROM messages m "
+            "SELECT m.seq, m.room, m.author, m.kind, m.to_author, m.body, m.reply_to FROM messages m "
             "WHERE m.room = ? AND m.seq > ? AND m.author != ? AND m.created_at >= ? "
             "AND m.kind != 'status' "
             "AND NOT (m.kind IN ('ask', 'task') AND EXISTS ("
@@ -1631,8 +1649,14 @@ def due_mail(
         )
         params: list[Any] = [room, threshold, handle, agent["created_at"]]
         if is_master:
-            sql += "AND (m.to_author = ? OR instr(lower(m.body), lower(?)) > 0) "
-            params.extend([handle, f"@{handle}"])
+            sql += (
+                "AND (m.to_author = ? OR instr(lower(m.body), lower(?)) > 0 "
+                "OR EXISTS ("
+                "SELECT 1 FROM messages parent "
+                "WHERE parent.seq = m.reply_to AND parent.room = m.room AND parent.author = ?"
+                ")) "
+            )
+            params.extend([handle, f"@{handle}", handle])
         else:
             sql += (
                 "AND (m.to_author = ? OR (m.to_author IS NULL AND "
@@ -1647,7 +1671,7 @@ def due_mail(
             item = dict(row)
             if is_master and item.get("to_author") != handle and not body_mentions_handle(
                 item.get("body"), handle
-            ):
+            ) and not reply_to_author(con, item.get("reply_to"), handle):
                 continue
             due.append(item)
             count += 1

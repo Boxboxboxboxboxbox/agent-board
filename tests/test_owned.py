@@ -1849,6 +1849,47 @@ class WakeLoopTest(MasterServiceTestCase):
         self.post("human", "direct ping", to=master_handle)
         self.assertEqual(self.tick(), [master_handle])
 
+    def test_master_wakes_on_reply_to_its_post(self):
+        master = self.service.spawn("proj", "room1", "fake", "fake-model", role="master")
+        master_handle = master["handle"]
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HANDLE": master_handle}):
+            board.board_post(
+                {
+                    "room": "room1",
+                    "author": master_handle,
+                    "kind": "note",
+                    "body": "workers: check the tunnel config",
+                }
+            )
+        self.post("worker-2", "unrelated note")
+        self.assertEqual(self.tick(), [])
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "worker-2",
+                "kind": "note",
+                "body": "checked, config looks fine",
+                "reply_to": self.query(
+                    "SELECT MAX(seq) AS s FROM messages WHERE author = ?",
+                    (master_handle,),
+                )[0]["s"],
+            }
+        )
+        self.assertEqual(self.tick(), [master_handle])
+        worker_seq = self.query(
+            "SELECT MAX(seq) AS s FROM messages WHERE author = 'worker-2' AND reply_to IS NULL"
+        )[0]["s"]
+        board.board_post(
+            {
+                "room": "room1",
+                "author": "human",
+                "kind": "note",
+                "body": "thanks",
+                "reply_to": worker_seq,
+            }
+        )
+        self.assertNotIn(master_handle, self.tick())
+
     def test_answered_asks_are_not_wake_mail(self):
         master = self.service.spawn("proj", "room1", "fake", "fake-model", role="master")
         master_handle = master["handle"]
@@ -4249,6 +4290,7 @@ class PromptInterruptBudgetTest(MasterServiceTestCase):
         self.assertIn("coordinate", text)
         self.assertIn("regular room messages will not wake you", text)
         self.assertIn("you need to be @master-agent", text)
+        self.assertIn("replies to one of your posts", text)
 
     def test_every_prompt_and_wake_prompt_includes_budget_and_warnings(self):
         self.write_providers('[providers.fake]\nreplies = ["one", "two", "three"]\ntotal_tokens = 0\n')
