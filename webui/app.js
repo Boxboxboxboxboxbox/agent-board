@@ -1722,6 +1722,7 @@ function selectRoom(roomId) {
     applySwarmView();
   }
   if (state.controlOpen) {
+    leaveMasterAttachments();
     state.controlOpen = false;
     state.controlSig = '';
     stopMasterPoll();
@@ -1743,6 +1744,7 @@ function selectRoom(roomId) {
     closeMentionPopup();
     state.inlineEdit = null;
   }
+  stashRoomAttachments();
   state.selectedRoom = roomId;
   state.filterKind = 'all';
   state.search = '';
@@ -1750,6 +1752,7 @@ function selectRoom(roomId) {
   state.replyAuthor = '';
   state.composerKind = 'task';
   clearAttachments();
+  state.composerAttachRoom = '';
   state.firstMessageRender = true;
   resetRenderSignatures();
   const search = $('#feed-search');
@@ -1838,6 +1841,7 @@ function render() {
   renderTasks(room);
   renderClaims(room);
   restoreComposerDraft(room);
+  restoreRoomAttachments(room);
   syncComposer(room);
   syncConnectAuthor(room);
   maybeAutoMarkRoomRead(room);
@@ -3775,15 +3779,109 @@ async function releaseFileClaim(claim, button) {
 
 // --------------------------------------------------------------------------- composer
 
-// Unsent prompt text is saved per composer in localStorage. A failed send, a
-// board restart or a page reload restores it; it is cleared only after the
-// server confirms the post.
+// Unsent prompt text and uploaded attachments are saved per composer in
+// localStorage. A failed send, leaving the chat, a board restart or a page
+// reload restores them; they are cleared only after the server confirms the post.
 function composerDraftKey(roomId) {
   return `ab-draft-room:${roomId || ''}`;
 }
 
 function masterDraftKey(projectId) {
   return `ab-draft-master:${projectId || ''}`;
+}
+
+function roomAttachmentDraftKey(roomId) {
+  return `ab-attach-room:${roomId || ''}`;
+}
+
+function masterAttachmentDraftKey(projectId) {
+  return `ab-attach-master:${projectId || ''}`;
+}
+
+function cleanAttachmentDraft(item) {
+  if (!item || !item.id) return null;
+  return {
+    kind: item.kind || 'file',
+    id: item.id,
+    name: item.name || 'file',
+    url: item.url || '',
+    size: item.size || 0,
+  };
+}
+
+function readAttachmentDraft(key) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(cleanAttachmentDraft).filter(Boolean);
+  } catch (err) {
+    return [];
+  }
+}
+
+function saveAttachmentDraft(key, items) {
+  try {
+    const clean = (items || []).map(cleanAttachmentDraft).filter(Boolean);
+    if (clean.length) localStorage.setItem(key, JSON.stringify(clean));
+    else localStorage.removeItem(key);
+  } catch (err) {
+    /* storage is optional */
+  }
+}
+
+function saveRoomAttachmentDraft(roomId) {
+  if (!roomId || state.editMessageSeq) return;
+  saveAttachmentDraft(roomAttachmentDraftKey(roomId), state.attachments);
+}
+
+function stashRoomAttachments() {
+  if (state.composerAttachRoom) saveRoomAttachmentDraft(state.composerAttachRoom);
+}
+
+function restoreRoomAttachments(room) {
+  if (!room) return;
+  const roomId = room.id || state.selectedRoom || '';
+  if (state.composerAttachRoom === roomId) return;
+  if (state.composerAttachRoom) saveRoomAttachmentDraft(state.composerAttachRoom);
+  state.composerAttachRoom = roomId;
+  if (state.editMessageSeq) {
+    state.attachments = [];
+    state.uploading = 0;
+    renderAttachments();
+    return;
+  }
+  state.attachments = readAttachmentDraft(roomAttachmentDraftKey(roomId));
+  state.uploading = 0;
+  renderAttachments();
+}
+
+function discardRoomAttachments(roomId) {
+  state.attachments = [];
+  state.uploading = 0;
+  if (roomId) saveAttachmentDraft(roomAttachmentDraftKey(roomId), []);
+  renderAttachments();
+}
+
+function stashMasterAttachments() {
+  const extras = state.masterExtras;
+  if (!extras || !state.masterAttachKey) return;
+  saveAttachmentDraft(state.masterAttachKey, extras.attachments);
+}
+
+function leaveMasterAttachments() {
+  stashMasterAttachments();
+  state.masterAttachKey = '';
+  if (state.masterExtras) state.masterExtras.reset();
+}
+
+function restoreMasterAttachments(projectId) {
+  const extras = state.masterExtras;
+  if (!extras || !projectId || typeof extras.setAttachments !== 'function') return;
+  const key = masterAttachmentDraftKey(projectId);
+  if (state.masterAttachKey === key) return;
+  if (state.masterAttachKey && typeof extras.persist === 'function') extras.persist();
+  state.masterAttachKey = key;
+  extras.setAttachments(readAttachmentDraft(key));
 }
 
 function readComposerDraft(key) {
@@ -4267,7 +4365,10 @@ function renderAttachmentTray(box, items, onChange) {
 }
 
 function renderAttachments() {
-  renderAttachmentTray($('#composer-attachments'), state.attachments, renderAttachments);
+  renderAttachmentTray($('#composer-attachments'), state.attachments, () => {
+    saveRoomAttachmentDraft(state.composerAttachRoom || state.selectedRoom || '');
+    renderAttachments();
+  });
 }
 
 function clearAttachments() {
@@ -4340,6 +4441,7 @@ async function uploadToRoom(roomId, file) {
 async function uploadFiles(files) {
   const room = currentRoom();
   if (!room) return;
+  const roomId = room.id;
   for (const file of Array.from(files || [])) {
     if (!file) continue;
     if (file.size > 8 * 1024 * 1024) {
@@ -4348,18 +4450,26 @@ async function uploadFiles(files) {
     }
     state.uploading += 1;
     try {
-      const data = await uploadToRoom(room.id, file);
-      state.attachments.push({
+      const data = await uploadToRoom(roomId, file);
+      const item = {
         kind: data.kind || 'file',
         id: data.id,
         name: data.name || file.name || 'file',
         url: data.url,
         size: data.size || file.size,
-      });
-      renderAttachments();
-      clearComposerError();
+      };
+      if (state.selectedRoom === roomId && !state.editMessageSeq) {
+        state.attachments.push(item);
+        renderAttachments();
+        saveRoomAttachmentDraft(roomId);
+        clearComposerError();
+      } else {
+        const saved = readAttachmentDraft(roomAttachmentDraftKey(roomId));
+        saved.push(item);
+        saveAttachmentDraft(roomAttachmentDraftKey(roomId), saved);
+      }
     } catch (err) {
-      showComposerError(err.message || 'Could not upload the file.');
+      if (state.selectedRoom === roomId) showComposerError(err.message || 'Could not upload the file.');
     } finally {
       state.uploading = Math.max(0, state.uploading - 1);
     }
@@ -4431,7 +4541,7 @@ async function handleComposerSubmit(event) {
     cancelVoiceTyping();
     bodyEl.value = '';
     saveComposerDraft(composerDraftKey(room.id), '');
-    clearAttachments();
+    discardRoomAttachments(room.id);
     closeMentionPopup();
     state.replyTo = null;
     state.replyAuthor = '';
@@ -6096,10 +6206,25 @@ function startVoiceTyping() {
 
 // Attach/paste files and voice typing for an owned-agent prompt box. Uploads land in
 // the agent's home room; the server turns them into file paths the agent can open.
-function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, voiceNames, voiceDots, voiceWrap, onVoiceState, onError }) {
+function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId, draftKey, voiceNames, voiceDots, voiceWrap, onVoiceState, onError }) {
   const extras = { attachments: [], uploading: 0, recognition: null };
 
-  const render = () => renderAttachmentTray(tray, extras.attachments, render);
+  const currentDraftKey = () => (typeof draftKey === 'function' ? draftKey() : draftKey || '');
+  const persist = () => {
+    const key = currentDraftKey();
+    if (key) saveAttachmentDraft(key, extras.attachments);
+  };
+  const render = () =>
+    renderAttachmentTray(tray, extras.attachments, () => {
+      persist();
+      render();
+    });
+
+  extras.persist = persist;
+  extras.setAttachments = (items) => {
+    extras.attachments = (items || []).map(cleanAttachmentDraft).filter(Boolean);
+    render();
+  };
 
   extras.upload = async (files) => {
     const room = roomId();
@@ -6107,6 +6232,7 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
       onError('This agent has no home room to upload into.');
       return;
     }
+    const uploadKey = currentDraftKey();
     for (const file of Array.from(files || [])) {
       if (!file) continue;
       if (file.size > 8 * 1024 * 1024) {
@@ -6116,13 +6242,22 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
       extras.uploading += 1;
       try {
         const data = await uploadToRoom(room, file);
-        extras.attachments.push({
+        const item = {
           kind: data.kind || 'file',
           id: data.id,
           name: data.name || file.name || 'file',
           url: data.url,
-        });
-        render();
+          size: data.size || file.size,
+        };
+        if (!uploadKey || currentDraftKey() === uploadKey) {
+          extras.attachments.push(item);
+          render();
+          persist();
+        } else {
+          const saved = readAttachmentDraft(uploadKey);
+          saved.push(item);
+          saveAttachmentDraft(uploadKey, saved);
+        }
       } catch (err) {
         onError(err.message || 'Could not upload the file.');
       } finally {
@@ -6164,7 +6299,14 @@ function createChatExtras({ input, tray, attachBtn, fileInput, voiceBtn, roomId,
   extras.reset = () => {
     extras.stopVoice();
     extras.attachments = [];
+    extras.uploading = 0;
     render();
+  };
+
+  extras.discard = () => {
+    extras.reset();
+    const key = currentDraftKey();
+    if (key) saveAttachmentDraft(key, []);
   };
 
   if (attachBtn && fileInput) {
@@ -6842,6 +6984,7 @@ function startComposerEdit(msg) {
   cancelVoiceTyping();
   state.replyTo = null;
   state.replyAuthor = '';
+  stashRoomAttachments();
   clearAttachments();
   clearComposerError();
   state.editMessageSeq = msg.seq;
@@ -6879,6 +7022,10 @@ function cancelComposerEdit() {
   const body = $('#composer-body');
   const room = currentRoom();
   if (body) body.value = room ? readComposerDraft(composerDraftKey(room.id)) : '';
+  if (room) {
+    state.composerAttachRoom = '';
+    restoreRoomAttachments(room);
+  }
   clearComposerError();
   closeMentionPopup();
   if (room) syncComposer(room);
@@ -7762,13 +7909,13 @@ function setConnectKind(kind) {
   const subtitle = $('#connect-subtitle');
   if (subtitle) {
     subtitle.textContent = owned
-      ? 'Start an owned agent in this project and give it a prompt. The board wakes it when it gets mail.'
+      ? 'Start an owned agent in this project. A brief is optional; the board uses the default instructions when it is empty.'
       : 'Pick an agent handle and room, then copy the prompt or setup commands into an AI chat.';
   }
   if (owned) {
     fillConnectOwnedForm();
-    const prompt = $('#connect-owned-prompt');
-    if (prompt) prompt.focus();
+    const brief = $('#connect-owned-brief');
+    if (brief) brief.focus();
   }
 }
 
@@ -7789,7 +7936,7 @@ async function handleConnectOwnedSubmit(event) {
   const room = ($('#connect-owned-room') && $('#connect-owned-room').value) || '';
   const provider = ($('#connect-owned-provider') && $('#connect-owned-provider').value) || '';
   const model = readConnectOwnedModel();
-  const prompt = (($('#connect-owned-prompt') && $('#connect-owned-prompt').value) || '').trim();
+  const brief = (($('#connect-owned-brief') && $('#connect-owned-brief').value) || '').trim();
   if (!project) {
     showError('Open a project room first, then connect an owned agent.');
     return;
@@ -7806,18 +7953,13 @@ async function handleConnectOwnedSubmit(event) {
     showError('Enter or choose a model.');
     return;
   }
-  if (!prompt) {
-    showError('Write a prompt for the owned agent.');
-    $('#connect-owned-prompt').focus();
-    return;
-  }
   const handleInput = $('#connect-owned-handle');
   const handle = handleInput ? handleInput.value.trim() : '';
   if (handle && !/^[A-Za-z0-9_.:-]+$/.test(handle)) {
     showError('Handle must be one token without spaces, for example builder-1.');
     return;
   }
-  const body = { project, room, provider, model, brief: prompt, wait: false };
+  const body = { project, room, provider, model, brief, wait: false };
   if (handle) body.handle = handle;
   const button = $('#connect-owned-submit');
   state.spawningOwned = true;
@@ -7861,8 +8003,8 @@ function openConnectDialog(options = {}) {
   setConnectTab(options.tab || 'agent', false);
   syncConnectAuthor(currentRoom());
   updateConnectPrompt();
-  const ownedPrompt = $('#connect-owned-prompt');
-  if (ownedPrompt) ownedPrompt.value = '';
+  const ownedBrief = $('#connect-owned-brief');
+  if (ownedBrief) ownedBrief.value = '';
   const ownedHandle = $('#connect-owned-handle');
   if (ownedHandle) ownedHandle.value = '';
   const ownedError = $('#connect-owned-error');
@@ -7874,8 +8016,8 @@ function openConnectDialog(options = {}) {
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => {
     if (state.connectKind === 'owned') {
-      const prompt = $('#connect-owned-prompt');
-      if (prompt) prompt.focus();
+      const brief = $('#connect-owned-brief');
+      if (brief) brief.focus();
     } else authorInput.focus();
   }, 0);
 }
@@ -9222,6 +9364,7 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
       purposeInput.value = '';
     }
     expandProject(createdProject);
+    stashRoomAttachments();
     state.selectedRoom = createdId;
     state.filterKind = 'all';
     state.search = '';
@@ -9229,6 +9372,7 @@ async function createRoom({ input, purposeInput, projectInput, errorEl, button, 
     state.replyAuthor = '';
     state.composerKind = 'task';
     clearAttachments();
+    state.composerAttachRoom = '';
     state.firstMessageRender = true;
     resetRenderSignatures();
     writeHash(createdId, { push: true });
@@ -9403,6 +9547,7 @@ function openProvidersView({ returnTo = '', focus = true } = {}) {
     applySwarmView();
   } else if (state.controlOpen) {
     state.providersReturn = returnTo || 'control';
+    leaveMasterAttachments();
     state.controlOpen = false;
     state.controlSig = '';
     stopMasterPoll();
@@ -10502,6 +10647,7 @@ function openControl(projectId, { focus = true } = {}) {
     applySwarmView();
   }
   const changed = !state.controlOpen || state.controlProject !== pid;
+  if (changed) leaveMasterAttachments();
   state.controlOpen = true;
   state.controlProject = pid;
   closeSidebar({ restoreFocus: false });
@@ -10512,7 +10658,6 @@ function openControl(projectId, { focus = true } = {}) {
     state.controlMode = 'git';
     state.masterNoteRoom = '';
     closeTerminalSession();
-    if (state.masterExtras) state.masterExtras.reset();
     state.masterHandle = '';
     state.terminal.result = null;
     state.terminal.error = '';
@@ -10533,6 +10678,7 @@ function openControl(projectId, { focus = true } = {}) {
 
 function closeControl() {
   if (!state.controlOpen) return;
+  leaveMasterAttachments();
   state.controlOpen = false;
   state.controlSig = '';
   stopGitPoll();
@@ -10572,6 +10718,7 @@ function renderControl() {
   restoreMasterDraft(pid);
   applyControlPanelMode();
   renderMasterDock(pid);
+  restoreMasterAttachments(pid);
   renderTerminal();
   // Keep the focused input while typing instead of rebuilding the panel.
   if (!gitFocusedInput()) renderGitPanel();
@@ -13856,7 +14003,7 @@ function renderMasterDock(projectId) {
     if (tool) tool.disabled = Boolean(block);
   }
   if (state.masterHandle !== master.handle) {
-    if (state.masterExtras) state.masterExtras.reset();
+    if (state.masterExtras) state.masterExtras.stopVoice();
     state.masterHandle = master.handle;
     const log = $('#master-log');
     if (log) delete log.dataset.sig;
@@ -13987,7 +14134,7 @@ async function handleMasterSend(event) {
     if (input) input.value = '';
     saveComposerDraft(masterDraftKey(state.controlProject || state.swarmProject), '');
     renderMasterHighlight();
-    if (extras) extras.reset();
+    if (extras) extras.discard();
     if (result && result.agent) store.agent = result.agent;
     if (result && result.started === false) {
       store.pending = false;
@@ -16309,6 +16456,7 @@ function bindSwarmEvents() {
         const master = controlMaster();
         return (master && master.room) || '';
       },
+      draftKey: () => masterAttachmentDraftKey(state.controlProject || ''),
       voiceNames: () => {
         const master = controlMaster();
         return projectVoiceNames(master && master.project, master && master.handle);
@@ -17495,6 +17643,7 @@ function handleLocationHashChange() {
       return;
     }
     if (state.controlOpen) {
+      leaveMasterAttachments();
       state.controlOpen = false;
       state.controlSig = '';
       stopMasterPoll();
@@ -17523,8 +17672,11 @@ function handleLocationHashChange() {
     const room = readHashRoom();
     if (room) {
       if (room !== state.selectedRoom) {
+        stashRoomAttachments();
         state.selectedRoom = room;
         localStorage.setItem('ab-room', room);
+        clearAttachments();
+        state.composerAttachRoom = '';
         state.filterKind = 'all';
         state.search = '';
         state.replyTo = null;

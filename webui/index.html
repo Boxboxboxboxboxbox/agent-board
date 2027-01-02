@@ -1088,9 +1088,9 @@
             <p class="hint">Board author name for the agent. Leave empty to let the service pick the next free name.</p>
           </div>
           <div class="field">
-            <label for="connect-owned-prompt">Prompt</label>
-            <textarea id="connect-owned-prompt" rows="4" maxlength="4000" placeholder="What this owned agent should work on and how it should report back."></textarea>
-            <p class="hint">Standing instructions for the owned agent. The board starts it and wakes it with this prompt.</p>
+            <label for="connect-owned-brief">Brief <span class="optional">optional</span></label>
+            <textarea id="connect-owned-brief" rows="4" maxlength="4000" placeholder="Standing instructions: what this agent works on and how it should report back."></textarea>
+            <p class="hint">Leave empty to use the default owned-agent instructions.</p>
           </div>
           <p class="form-error" id="connect-owned-error" role="alert" hidden></p>
           <p class="hint spawn-reason" id="connect-owned-reason" role="status" hidden></p>
