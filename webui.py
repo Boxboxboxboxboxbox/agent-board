@@ -2998,7 +2998,15 @@ class BoardHandler(BaseHTTPRequestHandler):
                 for key in ("author", "kind", "body", "refs", "reply_to", "to", "session", "takeover"):
                     if key in body:
                         args[key] = body[key]
-                self._send_json(HTTPStatus.CREATED, self._tool("board_post", args))
+                posted = self._tool("board_post", args)
+                # Wake owned agents now instead of waiting for the next poll.
+                service = getattr(self.server, "master", None)
+                if service is not None and str(args.get("kind") or "") != "status":
+                    try:
+                        service.wake_tick(background=True)
+                    except Exception:
+                        pass
+                self._send_json(HTTPStatus.CREATED, posted)
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
 

@@ -4,6 +4,7 @@
 
 const HUMAN = 'human';
 const POLL_MS = 2000;
+const OWNED_POLL_MS = 500;
 const HUMAN_SESSION = browserSession();
 const MAX_BODY_BYTES = 8192;
 const MAX_SPILL_BYTES = 8 * 1024 * 1024;
@@ -1256,7 +1257,7 @@ function applyState(data) {
   $('#board-status').title = `Last sync ${new Date().toLocaleTimeString()}`;
   render();
   if (state.tutorialOpen) renderTutorial();
-  if (state.swarmOpen || state.providersOpen || state.controlOpen || !state.owned) refreshOwned();
+  refreshOwned();
 }
 
 // --------------------------------------------------------------------------- onboarding / room list
@@ -2667,22 +2668,31 @@ function renderStatusCard(msg) {
 
 function linkTokens(text) {
   const tokens = [];
-  const pattern = /https?:\/\/[^\s<>"']+/gi;
+  // Stop at backticks so a Markdown code span does not become part of the URL.
+  const pattern = /https?:\/\/[^\s<>"'`]+/gi;
   let match;
   while ((match = pattern.exec(text))) {
     let raw = match[0];
     let end = match.index + raw.length;
-    while (/[.,;:!?]/.test(raw.slice(-1))) {
-      raw = raw.slice(0, -1);
-      end -= 1;
-    }
-    while (raw.endsWith(')') && (raw.match(/\(/g) || []).length < (raw.match(/\)/g) || []).length) {
-      raw = raw.slice(0, -1);
-      end -= 1;
-    }
-    while (raw.endsWith(']') && (raw.match(/\[/g) || []).length < (raw.match(/\]/g) || []).length) {
-      raw = raw.slice(0, -1);
-      end -= 1;
+    let trimmed = true;
+    while (raw && trimmed) {
+      const last = raw.slice(-1);
+      if (/[.,;:!?`*_~]/.test(last)) {
+        raw = raw.slice(0, -1);
+        end -= 1;
+        continue;
+      }
+      if (last === ')' && (raw.match(/\(/g) || []).length < (raw.match(/\)/g) || []).length) {
+        raw = raw.slice(0, -1);
+        end -= 1;
+        continue;
+      }
+      if (last === ']' && (raw.match(/\[/g) || []).length < (raw.match(/\]/g) || []).length) {
+        raw = raw.slice(0, -1);
+        end -= 1;
+        continue;
+      }
+      trimmed = false;
     }
     if (raw) tokens.push({ type: 'url', start: match.index, end, url: raw });
   }
@@ -4429,6 +4439,7 @@ async function handleComposerSubmit(event) {
     syncComposer(room);
     showToast(seq ? `Posted #${seq}` : 'Message posted', 'success');
     await refreshState({ silent: true });
+    await refreshOwned();
     bodyEl.focus();
   } catch (err) {
     if (!bodyEl.value.trim()) bodyEl.value = body;
@@ -18094,6 +18105,9 @@ function init() {
   window.setInterval(() => {
     if (!document.hidden) refreshState({ silent: true });
   }, POLL_MS);
+  window.setInterval(() => {
+    if (!document.hidden) refreshOwned();
+  }, OWNED_POLL_MS);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       refreshState({ silent: true });
