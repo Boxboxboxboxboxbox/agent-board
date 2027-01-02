@@ -6,6 +6,14 @@
 // shows it in a desktop window.
 
 const { app, BrowserWindow, Notification, dialog, ipcMain, Menu, session, shell } = require('electron');
+const {
+  appIconPath,
+  concealWindow,
+  destroyTray,
+  revealWindow,
+  syncTaskbarBadge,
+  syncTray,
+} = require('./tray');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -34,6 +42,9 @@ let backend = null; // Python child we started; null when we reuse a running boa
 let win = null;
 let quitting = false;
 let boardReady = false;
+let unreadCount = 0;
+let unreadTimer = null;
+const START_HIDDEN = process.env.AGENT_BOARD_ELECTRON_HIDDEN === '1';
 
 app.setName('agent-board');
 if (process.platform === 'linux') app.setDesktopName(DESKTOP_FILE);
@@ -274,9 +285,7 @@ function wireNotifications() {
     const note = new Notification({ title, body });
     note.on('click', () => {
       if (!target || target.isDestroyed()) return;
-      if (target.isMinimized()) target.restore();
-      target.show();
-      target.focus();
+      revealWindow(target);
       target.webContents.send('agent-board:notify-click', { room, project });
     });
     note.show();
@@ -302,7 +311,93 @@ function installLaunchers() {
   }
 }
 
+function windowIsInFront() {
+  return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused());
+}
+
+function showMainWindow() {
+  revealWindow(win, () => {
+    createWindow();
+    if (boardReady) loadBoard();
+  });
+}
+
+function toggleMainWindow() {
+  // Only conceal when agent-board is already the focused front window.
+  // If another app has focus, tray click should raise us — not hide.
+  if (windowIsInFront()) {
+    concealWindow(win);
+    return;
+  }
+  showMainWindow();
+}
+
+function quitFromTray() {
+  quitting = true;
+  app.setBadgeCount(0);
+  destroyTray();
+  app.quit();
+}
+
+function refreshTray() {
+  if (quitting) {
+    destroyTray();
+    return;
+  }
+  syncTaskbarBadge(unreadCount, win);
+  syncTray(
+    true,
+    {
+      onShow: showMainWindow,
+      onToggle: toggleMainWindow,
+      onQuit: quitFromTray,
+    },
+    unreadCount,
+  );
+}
+
+function unreadFromState(payload) {
+  const rooms = payload && Array.isArray(payload.rooms) ? payload.rooms : [];
+  return rooms.reduce((total, room) => total + Math.max(0, Number(room && room.unread) || 0), 0);
+}
+
+function pollUnread() {
+  const req = http.get(`${BASE_URL}/api/state`, { timeout: HEALTH_TIMEOUT_MS }, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume();
+      return;
+    }
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => {
+      body += chunk;
+    });
+    res.on('end', () => {
+      try {
+        const data = JSON.parse(body);
+        const next = unreadFromState(data && data.data ? data.data : data);
+        if (next !== unreadCount) {
+          unreadCount = next;
+          refreshTray();
+        }
+      } catch {
+        // Unread is optional tray decoration.
+      }
+    });
+  });
+  req.on('timeout', () => req.destroy());
+  req.on('error', () => {});
+}
+
+function startUnreadPoll() {
+  if (unreadTimer) return;
+  pollUnread();
+  unreadTimer = setInterval(pollUnread, 2000);
+  if (unreadTimer.unref) unreadTimer.unref();
+}
+
 function createWindow() {
+  const icon = appIconPath();
   win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -313,6 +408,7 @@ function createWindow() {
     frame: false,
     autoHideMenuBar: true,
     show: false,
+    ...(icon ? { icon } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -324,7 +420,15 @@ function createWindow() {
     },
   });
   Menu.setApplicationMenu(null);
-  win.once('ready-to-show', () => win.show());
+  if (icon) win.setIcon(icon);
+  win.once('ready-to-show', () => {
+    if (!START_HIDDEN) win.show();
+  });
+  win.on('close', (event) => {
+    if (quitting) return;
+    event.preventDefault();
+    concealWindow(win);
+  });
   win.on('closed', () => {
     win = null;
   });
@@ -418,10 +522,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    showMainWindow();
   });
 
   app.whenReady().then(async () => {
@@ -430,6 +531,7 @@ if (!app.requestSingleInstanceLock()) {
     wireNotifications();
     installLaunchers();
     createWindow();
+    refreshTray();
     let ready = false;
     try {
       ready = await ensureBackend();
@@ -443,24 +545,26 @@ if (!app.requestSingleInstanceLock()) {
     if (!ready) return;
     boardReady = true;
     loadBoard();
+    startUnreadPoll();
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length !== 0) return;
-    createWindow();
-    if (boardReady) loadBoard();
+    showMainWindow();
   });
 
   app.on('before-quit', () => {
     quitting = true;
+    destroyTray();
   });
 
   app.on('will-quit', () => {
+    if (unreadTimer) clearInterval(unreadTimer);
+    unreadTimer = null;
     stopBackend();
   });
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    // The tray keeps the app alive after the window is hidden.
   });
 
   for (const signal of ['SIGINT', 'SIGTERM']) {
