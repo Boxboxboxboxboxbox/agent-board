@@ -17,10 +17,17 @@ function quoteDesktop(value) {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+function unpackedAppDir() {
+  // Always the folder that contains this file, even if Electron was started
+  // with a temporary script path. app.getAppPath() would follow that path and
+  // rewrite the desktop launcher to a directory that later disappears.
+  return __dirname;
+}
+
 function linuxLaunchCommand() {
   const exe = process.env.APPIMAGE || process.execPath;
   if (app.isPackaged || process.env.APPIMAGE) return quoteDesktop(exe);
-  return `${quoteDesktop(exe)} ${quoteDesktop(app.getAppPath())}`;
+  return `${quoteDesktop(exe)} ${quoteDesktop(unpackedAppDir())}`;
 }
 
 function desktopIconPath() {
@@ -74,7 +81,7 @@ function windowsLaunch() {
   return {
     target: process.execPath,
     cwd: path.dirname(process.execPath),
-    args: [app.getAppPath()],
+    args: [unpackedAppDir()],
   };
 }
 
